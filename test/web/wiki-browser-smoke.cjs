@@ -21,7 +21,7 @@ const { start } = require('./session-smoke-helper.cjs');
         for (const width of [1280, 390]) for (const theme of ['dark', 'light']) {
           await page.setViewportSize({ width, height: 900 });
           await page.goto(url + '/#/' + route); await page.getByRole('heading', { name: { wiki: 'Common pool', edit: 'Edit “Common pool”', join: 'Start taking part in Governance', challenge: 'Challenge lark.eth in Governance' }[screen], exact: true }).waitFor();
-          if (await page.locator('html').getAttribute('data-theme') !== theme) await page.locator('#theme').click();
+          if (await page.locator('html').getAttribute('data-theme') !== theme) await page.evaluate(choice => document.querySelector(`[data-theme-choice="${choice}"]`).click(), theme);
           if (screen === 'join') { await page.locator('[name=agree]').check(); await page.locator('[name=risk]').check(); await page.getByRole('button', { name: 'Join topic', exact: true }).click(); await page.getByText('Practice only', { exact: true }).waitFor(); }
           await page.screenshot({ path: `${dir}/${screen}-${width}-${theme}.png`, fullPage: true });
           assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${screen} ${width} overflow`);

@@ -24,7 +24,7 @@ const { chromium } = require('playwright');
       assert.equal(await page.locator('#main button[type=submit]').count(), 0);
       if (process.env.HONEY_SCREENSHOT_DIR && ['pending', 'ready-to-finalize', 'verified'].includes(key)) for (const width of [1280, 390]) for (const theme of ['light', 'dark']) {
         await page.setViewportSize({ width, height: 900 });
-        if (await page.locator('html').getAttribute('data-theme') !== theme) await page.locator('#theme').click();
+        if (await page.locator('html').getAttribute('data-theme') !== theme) await page.evaluate(choice => document.querySelector(`[data-theme-choice="${choice}"]`).click(), theme);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, `${key} ${route} ${width}`);
         fs.mkdirSync(process.env.HONEY_SCREENSHOT_DIR, { recursive: true });
         await page.screenshot({ path: `${process.env.HONEY_SCREENSHOT_DIR}/${route ? 'attestation' : 'profile'}-${key}-${width}-${theme}.png`, fullPage: true });
