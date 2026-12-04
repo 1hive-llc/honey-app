@@ -13,7 +13,9 @@
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
     "test:browser": "node test/web/run-browser.mjs",
-    "test:leaks": "node scripts/test-leaks.mjs"
+    "test:leaks": "node scripts/test-leaks.mjs",
+    "demo": "node bin/honey-demo.mjs",
+    "test:local-dao": "python3 -B -m unittest discover -s local-dao/test -p \"*_test.py\""
   },
   "dependencies": {
     "@1hive/honey-sdk": "git+https://github.com/1hive-llc/honey-sdk.git#v0.1.0",

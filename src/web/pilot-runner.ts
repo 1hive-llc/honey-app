@@ -1,0 +1,24 @@
+import { MessageChannel, Worker } from 'node:worker_threads';
+import { once } from 'node:events';
+import { QueryFailure, type Profile } from './profile.js';
+import type { Runner } from './server.js';
+
+export async function pilotRunner(profile: Profile, fresh: Runner) {
+  const worker = new Worker(new URL('./list-worker.mjs', import.meta.url), {
+    workerData: profile, env: profile.env, execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 128 }
+  });
+  await once(worker, 'message');
+  const run: Runner = async (request, signal) => {
+    if (!['list','decisions','detail','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','stake','stake-preview','stake-allowance','identity-flow','conviction-preview','challenge','challenge-preview','challenge-approval','escalation','escalation-preview','escalation-approval','settle-preview'].includes(request.op)) return fresh(request, signal);
+    signal.throwIfAborted();
+    const { port1, port2 } = new MessageChannel();
+    try {
+      const reply = once(port1, 'message', { signal });
+      worker.postMessage({ request, port: port2 }, [port2]);
+      const [message] = await reply;
+      if (message.error) throw new QueryFailure(message.error === true ? 'unavailable' : message.error);
+      return message.data;
+    } finally { port1.close(); }
+  };
+  return { run, close: () => worker.terminate() };
+}

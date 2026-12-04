@@ -1,0 +1,81 @@
+{
+  "sections": [
+    {
+      "name": "Home",
+      "pages": [
+        "welcome-to-1hive"
+      ]
+    },
+    {
+      "name": "About the pilot",
+      "pages": [
+        "what-this-app-is",
+        "demo-honey",
+        "create-a-proposal",
+        "how-support-works",
+        "decisions",
+        "become-a-keeper",
+        "disputes",
+        "what-isn-t-finished-yet",
+        "how-to-give-feedback"
+      ]
+    },
+    {
+      "name": "About 1Hive",
+      "pages": [
+        "our-mission-and-values",
+        "why-now",
+        "why-honey"
+      ]
+    },
+    {
+      "name": "Contribute",
+      "pages": [
+        "how-you-can-contribute",
+        "first-contribution-launchpad",
+        "propose-a-contribution",
+        "communications-and-narrative",
+        "core-infrastructure",
+        "tangible-public-goods",
+        "explain-one-governance-term",
+        "prepare-a-bounded-public-digest",
+        "reproduce-the-contributor-setup",
+        "review-one-proposed-website-change",
+        "test-five-newcomer-searches",
+        "test-the-keyboard-contribution-path",
+        "try-the-wiki-improvement-workflow",
+        "verify-one-infrastructure-reference"
+      ]
+    },
+    {
+      "name": "Governance",
+      "pages": [
+        "improvement-proposals",
+        "a-honey-decision-brief-example",
+        "navigating-core-community-infrastructure"
+      ]
+    },
+    {
+      "name": "Community",
+      "pages": [
+        "join-the-community",
+        "curating-community-contributions",
+        "practice-and-maintenance",
+        "knowledge-commons"
+      ]
+    },
+    {
+      "name": "Agents",
+      "pages": [
+        "participate-with-your-agent"
+      ]
+    }
+  ],
+  "threads": [
+    {
+      "id": "e377d715-ab03-4ed9-bc3e-a4a1ace0e810",
+      "file": "forum-welcome",
+      "pinned": true
+    }
+  ]
+}
