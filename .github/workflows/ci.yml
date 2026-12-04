@@ -1,0 +1,28 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Authenticate to the private SDK repository
+        env:
+          GH_TOKEN: ${{ secrets.HONEY_SDK_READ_TOKEN }}
+        run: |
+          test -n "$GH_TOKEN"
+          gh auth setup-git --hostname github.com
+        shell: bash
+      - run: npm ci
+        env:
+          GH_TOKEN: ${{ secrets.HONEY_SDK_READ_TOKEN }}
+      - run: npm run check
+      - run: npm audit --audit-level=high --omit=dev
+      - run: npm run test:leaks
+        env:
+          LEAK_DENYLIST: ${{ secrets.LEAK_DENYLIST }}

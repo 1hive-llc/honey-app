@@ -1,0 +1,39 @@
+# Local operation
+
+`npm start` binds to loopback, prints the URL and serves the synthetic
+fixture. Use `npm start -- --port 0` to choose a free port. The synthetic
+source offers read-only community pages and simulated protocol previews.
+
+## Approved deployment
+
+Use `npm start -- --manifest "$HONEY_MANIFEST" --rpc-url "$HONEY_RPC_URL"`.
+The operator chooses an approved version 1 JSON manifest and a matching
+HTTPS or loopback HTTP RPC. Startup diagnostics omit the configured path,
+URL and RPC error body.
+
+| Field | JSON shape |
+| --- | --- |
+| `version` | `1` |
+| `dao` | DAO kernel address |
+| `deployment.label` | `"production"` |
+| `deployment.chainId` | `100` or `10200` |
+| `deployment.checkpoint` | Object with a decimal string `blockNumber` and a 32-byte hex `blockHash` |
+| `deployment.contracts` | SDK contract names mapped to pins. Include `Agreement`, `ConvictionVoting`, `DecisionVoting` and `Honey`. A pin has an `address` and the SDK-required `proxy` or `uupsImplementation` when applicable. |
+| `deployment.agreementArbitrators` | Array of approved Agreement arbitrator addresses |
+| `deployment.collateralSpender` | Address of the pinned collateral spender |
+| `deployment.tokens`, `deployment.agreementStakingFactory` | Optional SDK token address mapping and staking factory address |
+| `disputes` | Optional object with the approved `adapter`, decimal string `fromBlock` and optional decimal string `keeperGroupId` |
+| `indexUrl` | Optional compatible deployment index URL |
+
+An Aragon `proxy` pin has `kernel`, `appId` and `implementation` fields.
+The three required Aragon apps must use the configured DAO kernel.
+Pin `IdentityRegistry` to enable community writes and identity reads.
+On-chain wallet actions stay disabled for production deployments with the
+pinned SDK.
+A Keeper group requires pinned `KeeperCore` and `DisputeKit` contracts.
+
+Set `HONEY_APP_DATA_DIR` to an operator-owned directory to persist content
+across restarts. For a local HTTPS reverse proxy, set `HONEY_APP_PUBLIC_ORIGIN`
+to the exact HTTPS origin and forward one client IP from loopback. When
+configured, `HONEY_APP_MODERATORS` lists comma-delimited member addresses
+whose moderation calls also require verified standing.

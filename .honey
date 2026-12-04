@@ -1,0 +1,43 @@
+# Contributing to Honey App
+
+## Honey standards
+
+Follow layer 1 [Principles](https://github.com/1hive-llc/honey-standards/blob/main/principles.md), layer 2 [Protocol layer](https://github.com/1hive-llc/honey-standards/blob/main/protocol-layer.md) and the layer 3 [Web apps guide](https://github.com/1hive-llc/honey-standards/blob/main/guides/web-app.md). Use the [Honey glossary](https://github.com/1hive-llc/honey-standards/blob/main/glossary.md) for member-facing copy. This guide supplies layer 4.
+
+## Local rules
+
+- Keep browser, HTTP and wallet presentation here. Use the pinned `@1hive/honey-sdk` for reads, action building, policy and receipts. Wallets handle keys and signatures.
+- Main starts with offline synthetic data. An approved deployment must be selected explicitly and verified before enabling writes. Keep launch content, preview configuration and local DAO seeding on `demo`.
+- Use synthetic fixtures. Keep credentials, configuration containing operator details, browser captures and generated deployment data out of Git. Preserve bundled asset notices.
+
+## Set up and run checks
+
+Use Node.js 22+ and npm. While the SDK is private, fetch it with your authorised GitHub read access. For a clean checkout:
+
+```sh
+npm ci
+npm start
+```
+
+Use the loopback URL printed by the dev server. Run the checks against the bundled fixture with no RPC or wallet.
+
+```sh
+npm run check
+npm run test:leaks
+npm audit --audit-level=high --omit=dev
+nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#chromium \
+  -c sh -c 'CHROMIUM_PATH="$(command -v chromium)" npm run test:browser'
+```
+
+Set `HONEY_SCREENSHOT_DIR` to an absolute output directory outside the checkout.
+Browser checks use synthetic responses and a loopback app. See the
+[web app standard](https://github.com/1hive-llc/honey-standards/blob/main/guides/web-app.md)
+for integration and release evidence requiring a separately approved deployment.
+
+## Propose a change
+
+Open a pull request that names the member journey and explains the goal, entry, steps, success and recovery states. For journey changes, link the approved design and copy. Include the commands run, rendered phone and desktop states in both themes, and any SDK or subgraph change it depends on. Keep screenshots out of Git.
+
+## Security reporting
+
+Use the private channel in [SECURITY.md](SECURITY.md). Include the affected revision, the observed impact and steps reproducible with synthetic input. Keep credentials, account details and sensitive evidence out of public issues and pull requests.

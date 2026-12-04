@@ -1,0 +1,30 @@
+{
+  "name": "honey-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node bin/honey-web.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm test",
+    "test:browser": "node test/web/run-browser.mjs",
+    "test:leaks": "node scripts/test-leaks.mjs"
+  },
+  "dependencies": {
+    "@1hive/honey-sdk": "git+https://github.com/1hive-llc/honey-sdk.git#v0.1.0",
+    "tsx": "^4.22.4",
+    "viem": "2.58.10",
+    "zod": "^4.6.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "playwright": "^1.65.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.9"
+  }
+}
