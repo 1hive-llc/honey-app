@@ -43,7 +43,7 @@ const records = [
 const setting = parseAbi(['function getSetting(uint256) view returns (address,address,string,bytes)']);
 export function fixture(options: { convictionStates?: boolean; chain?: number; linked?: boolean; failCore?: boolean; ruled?: boolean; resolved?: boolean; badIndex?: boolean; noCases?: boolean; empty?: boolean; hidden?: boolean; paused?: boolean; badReverse?: boolean; badOwner?: boolean; evidenceFails?: boolean; ballotFails?: boolean; appeal?: 'known' | 'other-token'; appealTime?: bigint; roundCount?: bigint; escalation?: 'waiting' | 'expired' | 'underfunded'; partyEvidence?: boolean; challenge?: boolean; zeroAllowance?: boolean; stakePhase?: 0 | 2 } = {}, contracts: {agreement: Address; conviction: Address; decision: Address; honey: Address} = {
   agreement: ONEHIVE.AGREEMENT, conviction: ONEHIVE.CONVICTION_VOTING, decision: ONEHIVE.DISPUTABLE_VOTING, honey: TOKENS.HNY,
-}) {
+}, voteTiming = { start: 100n, duration: 100n }) {
   const escalationCalls: { from: string; actionId: bigint; finished: boolean }[] = [];
   const evidenceCalls: { from: string; disputeId: bigint; reference: string; finished: boolean }[] = [];
   const challenges: { from: string; actionId: bigint; offer: bigint; finished: boolean; context: string }[] = [];
@@ -181,8 +181,8 @@ export function fixture(options: { convictionStates?: boolean; chain?: number; l
       if (functionName === 'vote' && tx.from === actor && typeof args?.[1] === 'boolean') return '0x';
     }
     if (functionName === 'votesLength') return result(1n);
-    if (functionName === 'getVote' && id === 0n) return result([300n, 50n, 1000n, 100n, block - 5n, 0, 2n, 81n, 0n, 0n, 0n, 0, '0x' + '00'.repeat(32)]);
-    if (functionName === 'getSetting' && to === contracts.decision) return result([100n, 500n, 300n, 0n, 0n, 0n, 40n]);
+    if (functionName === 'getVote' && id === 0n) return result([300n, 50n, 1000n, voteTiming.start, block - 5n, 0, 2n, 81n, 0n, 0n, 0n, 0, '0x' + '00'.repeat(32)]);
+    if (functionName === 'getSetting' && to === contracts.decision) return result([voteTiming.duration, 500n, 300n, 0n, 0n, 0n, 40n]);
     if (functionName === 'canExecute') return result(false);
     if (functionName === 'isVoteOpenForVoting') return result(true);
     if (functionName === 'getCurrentSettingId') return result(1n);

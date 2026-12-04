@@ -324,6 +324,7 @@ type AppOptions = {
   standing?: StandingSource;
   accounts?: Readonly<Record<string, keyof typeof participants>>;
   fixtureWrites?: boolean;
+  fixtureTime?: number;
 };
 
 // Production writes depend on a verified deployment supplied by the server entry point.
@@ -357,7 +358,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   const accountNames = options?.accounts ?? fixtureAccounts;
   const fixtureAuth = new Sessions();
   const chainAuth = new Sessions();
-  const fixtureStore = !isolated && mode === 'fixture' ? new ContentStore(options?.dataDir ?? null) : undefined;
+  const fixtureStore = !isolated && mode === 'fixture' ? new ContentStore(options?.dataDir ?? null, 'fixture', Infinity, options?.fixtureTime) : undefined;
   const standing = options?.standing ?? new FixtureStandingSource();
   const fixtureLinks = fixtureStore ? new AgentLinks(fixtureStore, standing) : undefined;
   const fixtureWrites = fixtureStore && fixtureLinks ? new ContentWrites(fixtureStore, fixtureLinks, standing, accountNames) : undefined;
@@ -428,7 +429,11 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       }
       if (path === '/api/networks' && req.method === 'GET' && !url.search) {
         const selected = isolated ? 'deployment' : 'offline';
-        send(res, 200, { selected, communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled), networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }] });
+        send(res, 200, {
+          selected, communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
+          networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }],
+          ...(fixtureStore && options?.fixtureTime !== undefined && { fixtureTime: options.fixtureTime }),
+        });
         return;
       }
       // The browser cannot choose the data source; it is fixed for this server's lifetime.

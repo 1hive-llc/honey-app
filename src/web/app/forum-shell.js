@@ -39,9 +39,9 @@ export function postAuthor(post, actor, e, options) {
   return username(post, actor, e, options) + pending;
 }
 
-export function relativeTime(timestamp, fallback = '') {
+export function relativeTime(timestamp, fallback = '', now = Date.now()) {
   if (!timestamp || !Number.isFinite(Number(timestamp))) return fallback;
-  const seconds = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
+  const seconds = Math.max(0, Math.floor((now - timestamp) / 1000));
   if (seconds < 60) return 'Just now';
   const [size, label] = seconds < 3600 ? [60, 'minute'] : seconds < 86400 ? [3600, 'hour'] : [86400, 'day'];
   const count = Math.floor(seconds / size);
