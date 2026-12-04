@@ -22,6 +22,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HONEY_SDK_READ_TOKEN }}
       - run: npm run check
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.7.1
+      - run: npm run test:local-dao
       - run: npm audit --audit-level=high --omit=dev
       - run: npm run test:leaks
         env:

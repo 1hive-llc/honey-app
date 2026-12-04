@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: docker.io/library/postgres:16.15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: graph-node
+      POSTGRES_PASSWORD: ${GRAPH_POSTGRES_PASSWORD:?Set GRAPH_POSTGRES_PASSWORD}
+      POSTGRES_DB: graph-node
+      POSTGRES_INITDB_ARGS: --encoding=UTF8 --locale=C
+    command: ["postgres", "-c", "shared_buffers=256MB", "-c", "max_connections=100"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "graph-node", "-d", "graph-node"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    cpus: 0.75
+    mem_limit: 1536m
+
+  ipfs:
+    image: docker.io/ipfs/kubo:v0.32.1
+    restart: unless-stopped
+    command: ["daemon", "--offline", "--migrate=true"]
+    ports:
+      - "127.0.0.1:${HONEY_IPFS_PORT:?Set HONEY_IPFS_PORT}:5001"
+    volumes:
+      - ipfs:/data/ipfs
+    cpus: 0.25
+    mem_limit: 512m
+
+  graph-node:
+    image: docker.io/graphprotocol/graph-node:v0.40.0
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ipfs:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${HONEY_GRAPH_QUERY_PORT:?Set HONEY_GRAPH_QUERY_PORT}:8000"
+      - "127.0.0.1:${HONEY_GRAPH_ADMIN_PORT:?Set HONEY_GRAPH_ADMIN_PORT}:8020"
+      - "127.0.0.1:${HONEY_GRAPH_STATUS_PORT:?Set HONEY_GRAPH_STATUS_PORT}:8030"
+    environment:
+      postgres_host: postgres
+      postgres_user: graph-node
+      postgres_pass: ${GRAPH_POSTGRES_PASSWORD:?Set GRAPH_POSTGRES_PASSWORD}
+      postgres_db: graph-node
+      ipfs: ipfs:5001
+      ethereum: gnosis:${GRAPH_ETHEREUM_RPC:?Set GRAPH_ETHEREUM_RPC}
+      GRAPH_LOG: info
+    cpus: 2.0
+    mem_limit: 3072m
+
+volumes:
+  postgres:
+  ipfs:

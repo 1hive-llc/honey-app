@@ -4,3 +4,5 @@ coverage/
 .test-state/
 *.tsbuildinfo
 *.tgz
+
+!deploy/*.env.example

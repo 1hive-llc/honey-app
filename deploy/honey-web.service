@@ -1,0 +1,24 @@
+[Unit]
+Description=Honey preview web app
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=honey-web
+Group=honey-web
+WorkingDirectory=/operator/release
+EnvironmentFile=/operator/config/honey-web.env
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/env node bin/honey-demo.mjs serve --test-dao-manifest ${HONEY_TEST_DAO_MANIFEST} --port ${HONEY_WEB_PORT}
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/operator/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

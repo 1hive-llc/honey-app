@@ -1,0 +1,56 @@
+{
+	servers {
+		max_header_size 8KB
+		timeouts {
+			read_header 6s
+			read_body 8s
+			write 45s
+			idle 15s
+		}
+		# Operator-managed Cloudflare trust directives, kept outside the release.
+		import {$HONEY_CADDY_TRUST_FILE}
+	}
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+}
+
+{$HONEY_PREVIEW_HOST} {
+	# For Cloudflare Origin CA, uncomment tls and install the certificate and key.
+	# tls {$HONEY_TLS_CERT_FILE} {$HONEY_TLS_KEY_FILE}
+	header Strict-Transport-Security "max-age=31536000"
+	encode zstd gzip
+	log {
+		output stderr
+		format filter {
+			wrap json
+			fields {
+				request>uri delete
+				request>headers delete
+				resp_headers delete
+			}
+		}
+	}
+	request_body {
+		max_size 100000
+	}
+	reverse_proxy 127.0.0.1:{$HONEY_WEB_PORT} {
+		header_up X-Forwarded-For {client_ip}
+		transport http {
+			dial_timeout 2s
+			response_header_timeout 40s
+			keepalive 2s
+		}
+	}
+}
+
+https:// {
+	respond 403
+}

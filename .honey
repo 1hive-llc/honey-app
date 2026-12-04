@@ -7,7 +7,7 @@ Follow layer 1 [Principles](https://github.com/1hive-llc/honey-standards/blob/ma
 ## Local rules
 
 - Keep browser, HTTP and wallet presentation here. Use the pinned `@1hive/honey-sdk` for reads, action building, policy and receipts. Wallets handle keys and signatures.
-- Main starts with offline synthetic data. An approved deployment must be selected explicitly and verified before enabling writes. Keep launch content, preview configuration and local DAO seeding on `demo`.
+- Main starts with offline synthetic data. An approved deployment must be selected explicitly and verified before enabling writes. Keep launch content, preview configuration and local DAO seeding in the demo entry point. Keep pilot addresses, generated manifests and operator configuration outside Git.
 - Use synthetic fixtures. Keep credentials, configuration containing operator details, browser captures and generated deployment data out of Git. Preserve bundled asset notices.
 
 ## Set up and run checks
@@ -23,6 +23,7 @@ Use the loopback URL printed by the dev server. Run the checks against the bundl
 
 ```sh
 npm run check
+npm run test:local-dao
 npm run test:leaks
 npm audit --audit-level=high --omit=dev
 nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#chromium \
@@ -33,6 +34,11 @@ Set `HONEY_SCREENSHOT_DIR` to an absolute output directory outside the checkout.
 Browser checks use synthetic responses and a loopback app. See the
 [web app standard](https://github.com/1hive-llc/honey-standards/blob/main/guides/web-app.md)
 for integration and release evidence requiring a separately approved deployment.
+
+The demo checks use Python 3.10+ and Foundry `cast` 1.7.1 for synthetic local
+runtime and manifest tests.
+The opt-in [local walkthrough](demo/START-HERE.md) uses the generated DAO
+manifest and takes captures only with an explicit `--out` directory.
 
 ## Propose a change
 
