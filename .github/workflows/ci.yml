@@ -17,6 +17,8 @@ jobs:
         run: |
           test -n "$GH_TOKEN"
           gh auth setup-git --hostname github.com
+          # npm tries SSH for GitHub dependencies; send it over HTTPS with the token.
+          git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
         shell: bash
       - run: npm ci
         env:
