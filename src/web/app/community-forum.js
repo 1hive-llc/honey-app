@@ -63,14 +63,14 @@ export function renderForumForm(main, api, actor, offline) {
     main.querySelector('form').onsubmit = async ev => {ev.preventDefault(); const form=ev.currentTarget; try {const url=form.elements.url.value.trim();const post=await api('write/post',{...(offline ? {topic:form.elements.topic.value} : {}),title:form.elements.title.value,body:form.elements.body.value,...(url?{url}:{})}); location.hash=`#/forum/post/${post.id}`;} catch(err){form.querySelector('[role=status]').textContent=displayError(err);}};
 }
 
-export function forumPostPage({data, post, type, actor, e, side = '', before = '', body = ''}) {
+export function forumPostPage({data, post, type, actor, e, now, side = '', before = '', body = ''}) {
   const replyPage = data?.replyPage || 1;
   const replies = post.replies || [];
   const own = item => actor && item.author?.toLowerCase() === actor.toLowerCase() && !item.agent && !item.deleted && !item.protocol;
   const text = item => item.deleted ? '<p>Deleted by author</p>' : item.hidden || item.moderation?.hidden ? '<p>Hidden by moderator</p>' : safeMarkdown(item.text ?? item.body, e);
   const time = item => {
     const date = new Date(item.createdAt);
-    return `<time${item.createdAt && Number.isFinite(date.getTime()) ? ` datetime="${date.toISOString()}"` : ''}>${e(relativeTime(item.createdAt, item.when || ''))}${item.edits ? ' · edited' : ''}</time>`;
+    return `<time${item.createdAt && Number.isFinite(date.getTime()) ? ` datetime="${date.toISOString()}"` : ''}>${e(relativeTime(item.createdAt, item.when || '', now))}${item.edits ? ' · edited' : ''}</time>`;
   };
   const attribution = item => `<div class="post-byline">
     ${postAuthor(item, actor, e, {link:true})}

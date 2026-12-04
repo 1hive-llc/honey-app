@@ -28,7 +28,7 @@ export class ContentStore {
   state: ContentState;
   private committed!: ContentState;
   private committedBytes = 0;
-  constructor(dir: string | null = dataDirectory(), initial: 'fixture' | 'empty' = 'fixture', private readonly maxBytes = Infinity) {
+  constructor(dir: string | null = dataDirectory(), initial: 'fixture' | 'empty' = 'fixture', private readonly maxBytes = Infinity, fixtureTime?: number) {
     if (dir) mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.path = dir ? join(dir, 'state.jsonl') : '';
     if (this.path && existsSync(this.path)) {
@@ -42,7 +42,7 @@ export class ContentStore {
       this.committed = structuredClone(state);
     } else {
       const sections = Object.fromEntries(Object.entries(topics).map(([id, topic]) => [id, { name: topic.name }]));
-      const social = initial === 'fixture' ? createSocialFixture().read() : { posts: [], topics: sections, participants: {}, humans: {}, agents: {}, config: {}, currentParticipant: null } as unknown as ContentState['social'];
+      const social = initial === 'fixture' ? createSocialFixture(fixtureTime).read() : { posts: [], topics: sections, participants: {}, humans: {}, agents: {}, config: {}, currentParticipant: null } as unknown as ContentState['social'];
       const wiki = initial === 'fixture' ? createWikiFixture().read() : { topics: sections, participants: {}, rules: '', contributions: [], page: null, navigation: [], tokens: {}, draftPoolRaw: '0', currentParticipant: null } as unknown as ContentState['wiki'];
       this.state = { schemaVersion: 2, social, wiki, wikiPages: {}, profiles: {}, drafts: [], publishedDrafts: {}, votes: initial === 'fixture' ? { pollinator: ['0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266'] } : {}, links: [] };
       this.save();
