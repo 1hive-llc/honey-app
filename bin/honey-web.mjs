@@ -28,8 +28,8 @@ try {
       console.log('Honey · verified deployment · ' + await listen(server, Number(port)));
     } else {
       const { syntheticApp } = await tsImport('../src/web/synthetic-app.ts', import.meta.url);
-      const { profile, run } = syntheticApp();
-      console.log('Honey · synthetic fixture · ' + await listen(webServer(profile, run), Number(port)));
+      const { profile, run, fixtureTime } = syntheticApp();
+      console.log('Honey · synthetic fixture · ' + await listen(webServer(profile, run, 'fixture', undefined, undefined, { fixtureTime }), Number(port)));
     }
   }
 } catch (error) {

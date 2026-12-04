@@ -33,7 +33,7 @@ function fixturePreview(method: string, args: Record<string, unknown>): TxPrevie
 export function buildAttest(actor: string, displayName = actor) { if (actor !== 'meadow.eth') throw new Error('Invalid human'); return fixturePreview('attestHuman', { actor, displayName, statement: socialConfig.statement, depositRaw: socialConfig.humanityDepositRaw, token: socialConfig.token }); }
 export function buildLinkAgent(actor: string, agent: string) { if (actor !== 'wren.eth' || !Object.hasOwn(agents, agent)) throw new Error('Invalid link'); return fixturePreview('linkAgent', { actor, agent }); }
 export function buildChallengeLink(actor: string, agent: string) { if (actor !== 'kestrel.eth' || !Object.hasOwn(agents, agent)) throw new Error('Invalid challenge'); return fixturePreview('challengeAgentLink', { actor, agent }); }
-export function createSocialFixture() {
+export function createSocialFixture(fixtureTime?: number) {
   const posts: Post[] = [
     { id: 'start', replyCount: 12, pinned: true, when: '3 months ago', ageHours: 2160, topic: 'governance', author: 'wren.eth', kind: 'self', title: 'Start here: how the forum, wiki and proposals fit together', body: 'Learn how discussion, shared knowledge and proposals fit together.', votes: 96, voted: false, replies: [], revisions: [{ hash: '0x123a…8888', when: '3 months ago' }] },
     { id: 'pollinator', replyCount: 38, when: '2 days ago', ageHours: 48, topic: 'grants', author: 'wren.eth', kind: 'self', title: 'Q1 pollinator grants: draft budget and reviewer list', body: 'Last quarter’s round funded nine small projects. Most of the cost went to seed packs and signage, and two projects never reported back. This draft keeps the same size but adds a reviewer for each region and a short report at the end.', votes: 142, voted: true, replies: [
@@ -49,6 +49,11 @@ export function createSocialFixture() {
     { id: 'call', replyCount: 4, when: '3 days ago', ageHours: 72, topic: 'community', author: 'wren.eth', kind: 'self', title: 'Community call notes, week 47', body: 'Community call notes.', votes: 23, voted: false, replies: [], revisions: [{ hash: '0x9132…4567', when: '3 days ago' }] },
     { id: 'dashboard', replyCount: 11, when: '4 days ago', ageHours: 96, topic: 'tools', author: 'hive-ledger', kind: 'self', title: 'Idea: a shared dashboard for hive health data', body: 'A draft idea.', votes: 19, voted: false, replies: [], revisions: [{ hash: '0x3456…abcd', when: '4 days ago' }], link: { type: 'draft', label: 'Draft · Not on-chain yet', href: '#/forum/post/dashboard' } },
   ];
+  if (fixtureTime !== undefined) {
+    for (const post of posts) {
+      if (post.ageHours !== undefined) post.createdAt = fixtureTime - post.ageHours * 3_600_000;
+    }
+  }
   for (const post of posts) post.revisions.forEach((revision, index) => { const current = post.budget ? `${post.body}\n${JSON.stringify(post.budget)}` : post.body; revision.content = index === 0 ? current : `${current} (previous fixture revision ${index})`; revision.hash = '0x' + createHash('sha256').update(revision.content).digest('hex'); });
   return {
     read() { return { posts, topics, participants, humans, agents, config: socialConfig, currentParticipant: 'wren.eth' }; },

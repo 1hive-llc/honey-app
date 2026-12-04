@@ -18,6 +18,7 @@ import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, tra
 const main = document.querySelector("#main");
 let appReady = false;
 let communityWrites = false;
+let fixtureTime;
 const walletBinding = () => api(communityWrites && !signingAllowed ? 'wallet-binding' : 'signing-binding');
 let network = null, signingAllowed = false, walletGeneration = 0, boundChainId = null;
 const fixtureAccount = "0x3333333333333333333333333333333333333333";
@@ -2929,7 +2930,7 @@ function forumRow(post, weights, {showType = true} = {}) {
     <div class="post-byline">
       <div class="forum-row-author">
         ${postAuthor(post, forumActor(), e)}
-        <span class="forum-row-time">${e(relativeTime(post.createdAt,post.when || ''))}</span>
+        <span class="forum-row-time">${e(relativeTime(post.createdAt,post.when || '',fixtureTime))}</span>
       </div>
       <div class="forum-row-engagement">
         ${forumVote(post, forumActor(), e, weights)}
@@ -3108,7 +3109,7 @@ async function itemView(type, fallback, discussion, options) {
   const stored = discussion?.rows?.[0];
   const post = stored ? await observedAuthor(stored, fallback.author) : {...fallback, ...await namedAuthor(fallback.author)};
   const opener = stored?.protocol && !stored.deleted && !stored.moderation?.hidden ? {...post,title:fallback.title} : post;
-  return {data:discussion, html:forumPostPage({data:discussion, post:opener, type, actor:forumActor(), e, ...options})};
+  return {data:discussion, html:forumPostPage({data:discussion, post:opener, type, actor:forumActor(), e, now:fixtureTime, ...options})};
 }
 
 function loadingView() {
@@ -3165,7 +3166,7 @@ async function render() {
         if (matches.length) linked = `#/proposal/${matches[0].id}`;
       }
       if (!linked) {
-        main.innerHTML = forumPostPage({data:discussion, post, type:'discussions', actor:forumActor(), e});
+        main.innerHTML = forumPostPage({data:discussion, post, type:'discussions', actor:forumActor(), e, now:fixtureTime});
         wireForumPost(main, discussion, api, e, render);
         return;
       }
@@ -3301,6 +3302,7 @@ async function startApp() {
     const data = await api('networks');
     if (data.networks?.length !== 1 || data.networks[0].id !== data.selected || !['offline','deployment'].includes(data.selected)) throw Error('Could not verify the configured DAO.');
     network = data.selected;
+    fixtureTime = network === 'offline' && Number.isFinite(data.fixtureTime) ? data.fixtureTime : undefined;
     communityWrites = data.communityWrites === true;
     account = disconnectedAccount();
     if (network === 'deployment') {
