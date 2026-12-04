@@ -1,0 +1,12 @@
+{
+  "session": {
+    "decision": {"vote": 1800, "delegated": 300, "quiet": 300, "extension": 300, "execution_delay": 300},
+    "agreement": {"challenge_response": 1800},
+    "court": {"evidence": 1800, "commit": 1800, "vote": 1800, "appeal": 3600}
+  },
+  "async": {
+    "decision": {"vote": 259200, "delegated": 86400, "quiet": 43200, "extension": 43200, "execution_delay": 43200},
+    "agreement": {"challenge_response": 172800},
+    "court": {"evidence": 172800, "commit": 172800, "vote": 172800, "appeal": 259200}
+  }
+}

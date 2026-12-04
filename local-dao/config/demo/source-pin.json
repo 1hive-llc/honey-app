@@ -1,0 +1,11 @@
+{
+  "block": {
+    "number": 49449952,
+    "hash": "0x2d4f56656f3bc15867e74212bf823a0e597562107c48d95a6b1247babe1cd01f"
+  },
+  "implementations": {
+    "agreement": "0xe2b44f206f4ce313c6d3b85496a7f85194ec10fb",
+    "conviction": "0x4e18915179a846f90b0342f16e0b274090733ac7",
+    "decision": "0x4fdc6f0684128f1234c4c053e7fe998324c1839a"
+  }
+}

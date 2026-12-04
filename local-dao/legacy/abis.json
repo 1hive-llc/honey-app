@@ -1,0 +1,9 @@
+{
+  "Kernel": "Kernel.json",
+  "ACL": "ACL.json",
+  "Agreement": "Agreement.json",
+  "DemoHoney": "DemoHoney.json",
+  "DecisionVoting": "DecisionVoting.json",
+  "ConvictionVoting": "ConvictionVoting.json",
+  "HookedTokenManager": "HookedTokenManager.json"
+}
