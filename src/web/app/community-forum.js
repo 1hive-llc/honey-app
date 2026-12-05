@@ -89,6 +89,7 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
         <button type="button" disabled title="Reporting is not available yet">Report</button>
         ${own(item) ? `<button type="button" data-edit="${e(replyId)}">Edit</button><button type="button" data-delete="${e(replyId)}">Delete</button>` : ''}
         ${actor && data?.moderator && !item.hidden && !item.moderation?.hidden ? `<button type="button" data-hide="${e(replyId)}">Hide</button>` : ''}
+        ${!replyId && actor && data?.moderator && (item.pinned || !item.deleted && !item.moderation?.hidden) ? `<button type="button" data-pin-post>${item.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
       </div>
     </details>
   </div>`;
@@ -101,7 +102,7 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
     : '<div class="community-composer"><button type="button" class="text-action" data-connect-wallet>Sign in to reply</button></div>';
   return `${before}<div class="forum-item">
     <article class="community-post forum-opener">
-      <p class="forum-type">${postTypes[type][1]}</p><h1>${e(post.title)}</h1>
+      <p class="forum-type">${postTypes[type][1]}${post.pinned ? ' · <span>Pinned</span>' : ''}</p><h1>${e(post.title)}</h1>
       ${attribution(post)}
       <div class="community-prose">${url ? `<p><a href="${e(url.href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${e(url.hostname)}${external ? ' ↗' : ''}</a></p>` : ''}${text(post)}${body}</div>
       ${data ? actions(post) : `<div class="post-actions">${forumVote(post, actor, e)}</div>`}${own(post) && type === 'discussions' ? `<a class="textlink forum-convert" href="#/proposal/new?post=${e(post.id)}">Turn into a proposal</a>` : ''}
@@ -189,6 +190,27 @@ export function wireForumPost(main, data, api, e, refresh) {
   main.querySelector('#forum-reply')?.addEventListener('submit',async ev=>{ev.preventDefault();const form=ev.currentTarget;try{await api('write/reply',{id:post.id,text:ev.currentTarget.elements.text.value,parent}); await refresh();}catch(err){form.querySelector('[role=status]').textContent=displayError(err);}});
   main.querySelectorAll('[data-hide]').forEach(button => button.onclick=async()=>{try {await api('write/hide-post',{id:post.id,replyId:button.dataset.hide || null}); await refresh();} catch(err) {main.querySelector('#forum-result').textContent=displayError(err);}});
   const result = main.querySelector('#forum-result');
+  const pin = main.querySelector('[data-pin-post]');
+  if (pin) pin.onclick = async () => {
+    const route = location.hash;
+    pin.disabled = true;
+    result.textContent = '';
+    try {
+      await api('write/pin-post', {id:post.id, pinned:!post.pinned});
+      if (location.hash !== route) return;
+      await refresh();
+      if (location.hash !== route) return;
+      const next = main.querySelector('[data-pin-post]');
+      if (next) {
+        next.closest('details').open = true;
+        next.focus();
+      }
+    } catch (err) {
+      result.textContent = displayError(err);
+    } finally {
+      pin.disabled = false;
+    }
+  };
   const report = err => { result.textContent=displayError(err); if (displayError(err).includes('Reload')) { const reload=document.createElement('button'); reload.type='button'; reload.className='btn btn-quiet btn-sm'; reload.textContent='Reload latest'; reload.onclick=refresh; result.append(' ',reload); } };
   main.querySelectorAll('[data-edit],[data-delete]').forEach(button => button.onclick=async()=>{
     const replyId=button.dataset.edit ?? button.dataset.delete;
