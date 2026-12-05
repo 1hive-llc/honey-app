@@ -82,6 +82,12 @@ it('keeps proxy requests inside the configured origin and keeps synthetic conten
   for (const headers of [{host:'localhost'}, {origin:'https://foreign.invalid'}, {origin:'null'}, {'sec-fetch-site':'same-site'}, {'sec-fetch-site':'cross-site'}, {'x-forwarded-for':'192.0.2.1, 192.0.2.2'}]) {
     expect((await request('/api/context', undefined, headers as Record<string,string>)).status).toBe(403);
   }
+  const link = {'sec-fetch-site':'cross-site', 'sec-fetch-mode':'navigate', 'sec-fetch-dest':'document'};
+  expect((await request('/', undefined, link)).status).toBe(200);
+  expect((await request('/', undefined, {...link, 'sec-fetch-site':'same-site'})).status).toBe(200);
+  expect((await request('/api/context', undefined, link)).status).toBe(403);
+  expect((await request('/app.js', undefined, {...link, 'sec-fetch-mode':'no-cors', 'sec-fetch-dest':'script'})).status).toBe(403);
+  expect((await request('/', undefined, {...link, 'sec-fetch-dest':'iframe'})).status).toBe(403);
   for (const path of ['/api/social', '/api/wiki', '/api/social/attest-preview', '/api/wiki/join-preview']) {
     const body = path.endsWith('preview') ? {} : undefined;
     expect((await request(path, body)).status).toBe(403);
