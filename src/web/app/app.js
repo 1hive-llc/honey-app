@@ -1,3 +1,4 @@
+import limits from './limits.json' with { type: 'json' };
 import { transitionStep, reconcileBatch } from './signing-ledger.js';
 import { requiredBalance, confirmationChange } from './confirmation.js';
 import { safeMarkdown } from './safe-markdown.js';
@@ -15,6 +16,7 @@ import { renderWiki } from "./wiki.js";
 import { renderSocial } from "./social.js";
 import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityPresentation } from "./identity.js";
 import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL } from "./wallet.js";
+const { FORUM_TEXT_LIMIT } = limits;
 const main = document.querySelector("#main");
 let appReady = false;
 let communityWrites = false;
@@ -1229,7 +1231,7 @@ function newProposal(kind) {
     <option value="hosted">Write a proposal post</option><option value="external">Link an existing post</option>
   </select></label>
   <div id="hosted-editor">
-    <label>Description<textarea name="description" rows="7" maxlength="2000" required placeholder="Describe the proposal and why it matters."></textarea></label>
+    <label>Description<textarea name="description" rows="7" maxlength="${FORUM_TEXT_LIMIT}" required placeholder="Describe the proposal and why it matters."></textarea></label>
     <details><summary>Read formatted text</summary><div class="markdown-preview"></div></details>
     <small>Your draft is saved to this app.</small>
   </div>
@@ -2924,9 +2926,12 @@ async function observeDispute(row, related) {
 
 function forumRow(post, weights, {showType = true} = {}) {
   const count = post.replyCount ?? post.replies?.length ?? 0;
+  const body = showType && !post.deleted && !post.moderation?.hidden ? post.body?.trim() : '';
+  const excerpt = body?.length > 240 ? body.slice(0, 240).trimEnd() + '…' : body;
   return `<article class="community-post forum-row">
     ${showType ? `<p class="forum-type">${postTypes[post.type][1]}</p>` : ''}
     <h2><a href="${e(post.href)}">${e(post.title)}</a></h2>
+    ${excerpt ? `<p class="forum-row-excerpt">${e(excerpt)}</p>` : ''}
     <div class="post-byline">
       <div class="forum-row-author">
         ${postAuthor(post, forumActor(), e)}

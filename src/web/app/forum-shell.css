@@ -100,6 +100,7 @@ body > .ambient { display: none; }
 .forum-row-time { white-space: nowrap; }
 .forum-row-engagement { gap: 10px; }
 .reply-count { gap: 4px; }
+.forum-row-excerpt { margin: 0 0 8px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
 .forum-row-status { min-height: 20px; margin-top: 6px; font-size: 13px; color: var(--muted); }
 .feed-status, .feed-phase { display: flex; align-items: center; gap: 10px; }
 .feed-phase { color: var(--tone, var(--muted)); font-weight: 600; }

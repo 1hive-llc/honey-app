@@ -25,11 +25,16 @@ import { publicEvidenceReference } from '@1hive/honey-sdk/web/public-reference';
 import type { Query } from './queries.js';
 import { buildJoin, buildStandingChallenge, createWikiFixture, participants } from './wiki-fixture.js';
 import { buildAttest, buildLinkAgent, buildChallengeLink, createSocialFixture } from './social-fixture.js';
+import { FORUM_TEXT_LIMIT } from './limits.js';
 
-const appFiles = new Map(['/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
+// A JSON string can use six bytes per UTF-16 code unit, plus the other fields.
+const forumBodyBytes = 6 * FORUM_TEXT_LIMIT + 16 * 1024;
+const longForumWrites = new Set(['/api/write/post', '/api/write/reply', '/api/write/edit-post', '/api/write/draft', '/api/write/proposal-post']);
+
+const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
   [path, readFileSync(new URL('./app' + path, import.meta.url))]));
 appFiles.set('/amount.js', readFileSync(new URL(import.meta.resolve('@1hive/honey-sdk/format-amount'))));
-const appMedia: Record<string, string> = { '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
+const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
 const apiHeaders = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -497,7 +502,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       }
       if (path.startsWith('/api/write/')) {
         if ((network === 'offline' ? mode !== 'fixture' : !chainStore) || url.search || req.method !== 'POST' || headers.origin !== origin) throw new HttpError('forbidden');
-        const body = await readBody(req, ['/api/write/page-create','/api/write/page-edit'].includes(path) ? 100000 : path === '/api/write/post' ? 20000 : 4096);
+        const body = await readBody(req, ['/api/write/page-create','/api/write/page-edit'].includes(path) ? 100000 : longForumWrites.has(path) ? forumBodyBytes : undefined);
         const content = (limit: number) => z.string().trim().min(1).max(limit).refine(x => !detectLikelySecret(x).length);
         const topic = z.enum(['governance','honey','grants','tools','contributions','community','disputes']);
         const header = headers.authorization;
@@ -506,8 +511,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         try {
           if (path === '/api/write/proposal-post' && chainStore && network === 'deployment') {
             if (!session || bearer !== undefined) throw new LinkError('Connect your wallet to save a proposal post.');
-            const parsed = z.strictObject({title:content(160), body:content(2000), account:address, funding:z.strictObject({amount:hnyAmount,beneficiary:address,stable:z.boolean()}).optional()}).safeParse(body);
-            if (!parsed.success) throw new LinkError('Enter a title of 1–160 characters and a description of 1–2000 characters without secrets.');
+            const parsed = z.strictObject({title:content(160), body:content(FORUM_TEXT_LIMIT), account:address, funding:z.strictObject({amount:hnyAmount,beneficiary:address,stable:z.boolean()}).optional()}).safeParse(body);
+            if (!parsed.success) throw new LinkError(`Enter a title of 1–160 characters and a description of 1–${FORUM_TEXT_LIMIT} characters without secrets.`);
             const {title, body:text, account, funding} = parsed.data;
             if (session.toLowerCase() !== account.toLowerCase()) throw new LinkError('Connect the proposal account to continue.');
             const drafts = chainStore.state.proposalDrafts ??= [];
@@ -526,10 +531,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
             send(res,200,{id:draft.id,url:origin + '/#/forum/post/' + draft.id}); return;
           }
           const threadInput = () => {
-            const fields = {title:content(200), body:content(2000)};
+            const fields = {title:content(200), body:content(FORUM_TEXT_LIMIT)};
             if (network === 'offline') return z.strictObject({...fields, topic}).parse(body);
             const input = z.strictObject(fields).safeParse(body);
-            if (!input.success) throw new LinkError('Send only a title (1–200 characters) and body (1–2000 characters), without secrets.');
+            if (!input.success) throw new LinkError(`Send only a title (1–200 characters) and body (1–${FORUM_TEXT_LIMIT} characters), without secrets.`);
             return {...input.data, topic:undefined};
           };
           if (path === '/api/write/draft') {
@@ -545,9 +550,9 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           if (path === '/api/write/post') {
             if (typeof body === 'object' && body !== null && 'url' in body) {
               const safeUrl=z.string().trim().min(1).max(2048).refine(value=>{try {const u=new URL(value);return ['http:','https:'].includes(u.protocol) && !u.username && !u.password && !detectLikelySecret(value).length;}catch{return false;}});
-              const fields={title:content(200),body:z.string().trim().max(2000).refine(value=>!detectLikelySecret(value).length).default(''),url:safeUrl};
+              const fields={title:content(200),body:z.string().trim().max(FORUM_TEXT_LIMIT).refine(value=>!detectLikelySecret(value).length).default(''),url:safeUrl};
               const parsed=(network==='offline' ? z.strictObject({...fields,topic}) : z.strictObject(fields)).safeParse(body);
-              if(!parsed.success) throw new LinkError('Enter a title and a valid HTTP or HTTPS URL without credentials or secrets. Optional text can be up to 2000 characters.');
+              if(!parsed.success) throw new LinkError(`Enter a title and a valid HTTP or HTTPS URL without credentials or secrets. Optional text can be up to ${FORUM_TEXT_LIMIT} characters.`);
               const i=parsed.data, postTopic='topic' in i ? topic.parse(i.topic) : undefined;
               send(res,200,writes!.post(await writes!.writer(session,bearer,'post',postTopic),postTopic,i.title,i.body,undefined,i.url));return;
             }
@@ -555,7 +560,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
             send(res, 200, writes!.post(await writes!.writer(session, bearer, 'post', i.topic), i.topic, i.title, i.body)); return;
           }
           if (path === '/api/write/reply') {
-            const i = z.strictObject({ id: z.string().max(100), text: content(2000), parent: z.string().max(100).nullable() }).parse(body);
+            const i = z.strictObject({ id: z.string().max(100), text: content(FORUM_TEXT_LIMIT), parent: z.string().max(100).nullable() }).parse(body);
             const post = store!.state.social.posts.find(p => p.id === i.id);
             if (!post) throw new LinkError('Post not found.');
             send(res, 200, writes!.reply(await writes!.writer(session, bearer, 'reply', post.topic), i.id, i.text, i.parent)); return;
@@ -563,7 +568,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           if (path === '/api/write/edit-post' || path === '/api/write/delete-post' || path === '/api/write/link-post') {
             const i = path.endsWith('link-post')
               ? z.strictObject({id:z.string().uuid(), kind:z.enum(['proposal','decision']), target:z.string().regex(/^(0|[1-9][0-9]{0,18})$/)}).parse(body)
-              : z.strictObject({id:z.string().uuid(), replyId:z.string().uuid().nullable(), baseRevision:z.number().int().positive(), ...(path.endsWith('edit-post') ? {text:content(2000)} : {})}).parse(body);
+              : z.strictObject({id:z.string().uuid(), replyId:z.string().uuid().nullable(), baseRevision:z.number().int().positive(), ...(path.endsWith('edit-post') ? {text:content(FORUM_TEXT_LIMIT)} : {})}).parse(body);
             const post = store!.state.social.posts.find(p => p.id === i.id);
             if (!post) throw new LinkError('Post not found.');
             const writer = await writes!.writer(session, bearer, 'replyId' in i && i.replyId ? 'reply' : 'post', post.topic);
@@ -687,8 +692,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           const actor = z.enum(['wren.eth', 'kestrel.eth', 'meadow.eth', 'wren-scout', 'hive-ledger']);
           const content = (limit: number) => z.string().trim().min(1).max(limit).refine(x => !detectLikelySecret(x).length);
           if (path === '/api/social/post' || path === '/api/social/reply' || path === '/api/social/vote') throw new HttpError('auth-required');
-          if (path === '/api/social/post') { const i = z.strictObject({ actor, topic: z.enum(['governance', 'honey', 'grants', 'tools', 'contributions', 'community', 'disputes']), title: content(200), body: content(2000) }).parse(body); send(res, 200, social.post(i.actor, i.topic, i.title, i.body)); return; }
-          if (path === '/api/social/reply') { const i = z.strictObject({ actor, id: z.string().max(40), text: content(2000), parent: z.string().max(40).nullable() }).parse(body); send(res, 200, social.reply(i.actor, i.id, i.text, i.parent)); return; }
+          if (path === '/api/social/post') { const i = z.strictObject({ actor, topic: z.enum(['governance', 'honey', 'grants', 'tools', 'contributions', 'community', 'disputes']), title: content(200), body: content(FORUM_TEXT_LIMIT) }).parse(body); send(res, 200, social.post(i.actor, i.topic, i.title, i.body)); return; }
+          if (path === '/api/social/reply') { const i = z.strictObject({ actor, id: z.string().max(40), text: content(FORUM_TEXT_LIMIT), parent: z.string().max(40).nullable() }).parse(body); send(res, 200, social.reply(i.actor, i.id, i.text, i.parent)); return; }
           if (path === '/api/social/vote') { const i = z.strictObject({ actor, id: z.string().max(40) }).parse(body); send(res, 200, social.vote(i.actor, i.id)); return; }
           if (path === '/api/social/attest-preview') { const i = z.strictObject({ actor: z.literal('meadow.eth'), agreed: z.literal(true), displayName: z.string().trim().max(80).refine(x => !detectLikelySecret(x).length).optional() }).parse(body); send(res, 200, buildAttest(i.actor, i.displayName)); return; }
           if (path === '/api/social/link-preview' || path === '/api/social/challenge-link-preview') { const i = z.strictObject({ actor: z.enum(['wren.eth', 'kestrel.eth']), agent: z.enum(['wren-scout', 'hive-ledger']) }).parse(body); send(res, 200, path === '/api/social/link-preview' ? buildLinkAgent(i.actor, i.agent) : buildChallengeLink(i.actor, i.agent)); return; }
