@@ -13,7 +13,8 @@
     "test": "vitest run",
     "check": "npm run typecheck && npm test",
     "test:browser": "node test/web/run-browser.mjs",
-    "test:leaks": "node scripts/test-leaks.mjs"
+    "test:leaks": "node scripts/test-leaks.mjs",
+    "prepare": "node scripts/install-hooks.mjs"
   },
   "dependencies": {
     "@1hive/honey-sdk": "git+https://github.com/1hive-llc/honey-sdk.git#v0.1.0",
