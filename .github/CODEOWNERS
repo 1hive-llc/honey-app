@@ -1,0 +1,8 @@
+# Changes to these paths need a maintainer review. Everything else merges on green CI.
+
+# Repository rules, CI and the pre-push checks.
+/.github/ @1hive-llc/maintainers
+/.githooks/ @1hive-llc/maintainers
+/.honey @1hive-llc/maintainers
+/scripts/test-leaks.mjs @1hive-llc/maintainers
+/scripts/install-hooks.mjs @1hive-llc/maintainers
