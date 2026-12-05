@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { getAddress, isAddress } from 'viem';
 import { z } from 'zod';
 import { ContentStore } from './content-store.js';
+import { FORUM_TEXT_LIMIT } from './limits.js';
 
 const slug = z.string().regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).max(80);
 const catalogSchema = z.strictObject({
@@ -42,7 +43,7 @@ export function seedContent(dir:string, address:string, replace=false, source=la
     if (existing) counts.replaced++; else counts.created++;
   }
   for (const entry of catalog.threads) {
-    const {title,text} = article(entry.file,'forum/'+entry.id,2000);
+    const {title,text} = article(entry.file,'forum/'+entry.id,FORUM_TEXT_LIMIT);
     const posts = store.state.social.posts;
     const existing = posts.find(p=>p.id===entry.id);
     const unchanged = existing && existing.seedRevision===existing.revisions.length && !existing.deleted;
