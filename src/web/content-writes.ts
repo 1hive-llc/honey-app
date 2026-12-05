@@ -10,7 +10,7 @@ export class WriteRateLimit extends LinkError {}
 export class ContentWrites {
   private rates = new Map<string, number[]>();
   constructor(private store: ContentStore, private links: AgentLinks, private standing: StandingSource, private accounts: Readonly<Record<string, string>> = fixtureAccounts) {}
-  async writer(session: Address | undefined, bearer: string | undefined, scope: Scope, topic: TopicId = 'community'): Promise<Writer> {
+  async writer(session: Address | undefined, bearer: string | undefined, scope: Exclude<Scope, 'pin'>, topic: TopicId = 'community'): Promise<Writer> {
     let writer: Writer;
     if (bearer !== undefined) {
       const link = await this.links.authorize(bearer, scope, topic, agent => this.limit(agent));
@@ -98,6 +98,26 @@ export class ContentWrites {
       reply.hidden = {reason:'Hidden by moderator', challenge:''};
     } else post.moderation = { hidden:true };
     this.store.save();
+  }
+  pinPost(id: string, pinned: boolean, actor: { human: string; agent?: string }) {
+    const post = this.store.state.social.posts.find(p => p.id === id);
+    if (!post) return;
+    if (pinned && (post.deleted || post.moderation?.hidden)) {
+      throw new LinkError('Deleted or hidden posts cannot be pinned.');
+    }
+    if (pinned) {
+      if (post.pinned) return { pinned };
+      post.pinned = true;
+      post.pinnedBy = actor;
+      post.pinnedAt = Date.now();
+    } else {
+      if (!post.pinned && post.pinnedBy === undefined && post.pinnedAt === undefined) return { pinned };
+      post.pinned = false;
+      delete post.pinnedBy;
+      delete post.pinnedAt;
+    }
+    this.store.save();
+    return { pinned };
   }
   linkPost(writer: Writer, id: string, kind: 'proposal' | 'decision', target: string) {
     const post = this.store.state.social.posts.find(p => p.id === id);
