@@ -1,4 +1,5 @@
 import { syntheticDeployment, syntheticAddresses } from './approved-fixture.js';
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { scratchRoot } from './scratch.js';
@@ -9,7 +10,7 @@ import { webServer, listen } from '../../src/web/server.js';
 import { ContentStore } from '../../src/web/content-store.js';
 import { profile } from './fixture.js';
 
-it('accepts chain-verified writes and hides moderated and deleted content from reads', async () => {
+it('accepts chain-verified writes at the forum text limit and hides moderated and deleted content from reads', async () => {
   const dir=mkdtempSync(join(scratchRoot(),'honey-chain-forum-'));
   const user=privateKeyToAccount(generatePrivateKey());
   const rpc=createServer(async (req,res)=>{let raw=''; for await (const chunk of req) raw+=chunk; const q=JSON.parse(raw);
@@ -28,6 +29,12 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
   }
   legacyStore.state.social.posts[0]!.link={type:'wiki',label:'Community guide',href:'#/wiki/community-guide'};
   legacyStore.state.profiles[user.address.toLowerCase()] = {displayName:'Avery',bio:''};
+  const agentToken = 'a1'.repeat(32);
+  legacyStore.state.links.push({
+    id:crypto.randomUUID(), human:user.address, agent:syntheticAddresses.registry, scopes:['post'],
+    expiry:Math.floor(Date.now()/1000)+600, nonce:'synthetic',
+    tokenHash:createHash('sha256').update(agentToken).digest('hex'), revoked:false,
+  });
   legacyStore.save();
   const unverified = new Set<string>();
   const currentStanding = {attested:(address:string)=>!unverified.has(address.toLowerCase()),standing:()=> 'good' as const};
@@ -35,7 +42,7 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
   const previous=process.env.HONEY_APP_MODERATORS; process.env.HONEY_APP_MODERATORS=user.address;
   try {
     const base=await listen(server,0);
-    const request=async(path:string,body?:object,cookie?:string)=>{const r=await fetch(base+path,{method:body?'POST':'GET',headers:{'x-honey-read':'1','x-honey-network':'deployment',...(body?{'content-type':'application/json',origin:base}:{}),...(cookie?{cookie}:{})},...(body?{body:JSON.stringify(body)}:{})}); return {r,data:await r.json() as any};};
+    const request=async(path:string,body?:object,cookie?:string,authorization?:string)=>{const r=await fetch(base+path,{method:body?'POST':'GET',headers:{'x-honey-read':'1','x-honey-network':'deployment',...(body?{'content-type':'application/json',origin:base}:{}),...(cookie?{cookie}:{}),...(authorization?{authorization}:{})},...(body?{body:JSON.stringify(body)}:{})}); return {r,data:await r.json() as any};};
     const legacy=await request('/api/forum');
     expect(legacy.data.rows.map((p:{title:string})=>p.title)).toEqual(['Welcome','Older conversation','Recent thread']);
     expect(legacy.data.rows[0].topic).toBe('governance');
@@ -48,10 +55,14 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
     const challenge = await request('/api/auth/challenge',{address:author.address});
     const signed = await request('/api/auth/sign-in',{nonce:challenge.data.nonce,signature:await author.signMessage({message:challenge.data.message})});
     const authorCookie = signed.r.headers.get('set-cookie')!;
-    const postInput = {account:author.address,title:'Neighborhood garden',body:'## Schedule'};
+    const longBody = '庭'.repeat(20_000);
+    const postInput = {account:author.address,title:'Neighborhood garden',body:longBody};
+    const postRefusal = 'Send only a title (1–200 characters) and body (1–20000 characters), without secrets.';
+    const draftRefusal = 'Enter a title of 1–160 characters and a description of 1–20000 characters without secrets.';
     const saveDraft = (input:object, session?:string) => request('/api/write/proposal-post',input,session);
     expect((await saveDraft(postInput)).data.error.message).toBe('Connect your wallet to save a proposal post.');
-    expect((await saveDraft({...postInput,body:''},authorCookie)).data.error.message).toBe('Enter a title of 1–160 characters and a description of 1–2000 characters without secrets.');
+    expect((await saveDraft({...postInput,body:''},authorCookie)).data.error.message).toBe(draftRefusal);
+    expect((await saveDraft({...postInput,body:longBody+'庭'},authorCookie)).data.error.message).toBe(draftRefusal);
     expect((await saveDraft({...postInput,account:'0x'+'12'.repeat(20)},authorCookie)).data.error.message).toBe('Connect the proposal account to continue.');
     const saved = (await saveDraft(postInput,authorCookie)).data;
     expect(saved.url).toBe(base + '/#/forum/post/' + saved.id);
@@ -67,10 +78,16 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
     expect(invalidRecipient.data.error.message).toContain('valid wallet addresses');
     for (const extra of [{topic:'governance'}, {pinned:true}]) {
       const refused=await request('/api/write/post',{...extra,title:'Title',body:'Text'},cookie);
-      expect(refused.data.error.message).toBe('Send only a title (1–200 characters) and body (1–2000 characters), without secrets.');
+      expect(refused.data.error.message).toBe(postRefusal);
     }
-    const created=await request('/api/write/post',{title:'Title',body:'Private text'},cookie);
+    const post = {title:'Title',body:longBody};
+    const tooLong = await request('/api/write/post',{...post,body:longBody+'庭'},cookie);
+    expect(tooLong.r.status).toBe(403);
+    expect(tooLong.data.error.message).toBe(postRefusal);
+    const created = await request('/api/write/post',post,cookie);
     expect(created.r.status).toBe(200);
+    expect(created.data.body).toBe(longBody);
+    expect((await request(`/api/forum?post=${created.data.id}`)).data.rows[0].body).toBe(longBody);
     const voter = privateKeyToAccount(generatePrivateKey());
     const voterChallenge = await request('/api/auth/challenge',{address:voter.address});
     const voterLogin = await request('/api/auth/sign-in',{nonce:voterChallenge.data.nonce,signature:await voter.signMessage({message:voterChallenge.data.message})});
@@ -87,15 +104,27 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
     expect(voting.rows[0]).toMatchObject({votes:6,voteBreakdown:{score:6,verified:2,others:0}});
     expect((await request('/api/write/vote',{id:created.data.id,direction:'up'},authorCookie)).r.status).toBe(200);
     expect((await request(`/api/forum?post=${created.data.id}`)).data.rows[0].votes).toBe(3);
-    for(let i=0;i<21;i++) expect((await request('/api/write/reply',{id:created.data.id,text:`Reply ${i}`,parent:null},cookie)).r.status).toBe(200);
+    const reply = {id:created.data.id,text:'r'.repeat(20_000),parent:null};
+    expect((await request('/api/write/reply',{...reply,text:reply.text+'r'},cookie)).r.status).toBe(400);
+    const postedReply = await request('/api/write/reply',reply,cookie);
+    expect(postedReply.r.status).toBe(200);
+    expect(postedReply.data.text).toBe(reply.text);
+    for(let i=1;i<21;i++) expect((await request('/api/write/reply',{...reply,text:`Reply ${i}`},i === 20 ? cookie : authorCookie)).r.status).toBe(200);
     const section=await request('/api/forum?page=1'); expect(section.data.rows).toHaveLength(4); expect(section.data.rows[0].topic).toBe("governance"); expect(section.data.rows[0].body).toBe(''); expect(section.data.rows[0].replies).toEqual([]);
     const replies=await request(`/api/forum?post=${created.data.id}&replyPage=2`); expect(replies.data.rows[0].replies).toHaveLength(1); expect(replies.data.rows[0].authorName).toBe('Avery'); expect(replies.data.rows[0].replies[0].authorName).toBe('Avery');
 
-    const edit=await request('/api/write/edit-post',{id:created.data.id,replyId:null,baseRevision:1,text:'Edited'},cookie); expect(edit.r.status).toBe(200);
+    const text = 'Edited '.repeat(2857) + '!';
+    for (const replyId of [null,postedReply.data.id]) {
+      const edit = {id:created.data.id,replyId,baseRevision:1,text};
+      expect((await request('/api/write/edit-post',{...edit,text:text+'!'},cookie)).r.status).toBe(400);
+      const accepted = await request('/api/write/edit-post',edit,cookie);
+      expect(accepted.r.status).toBe(200);
+      expect(replyId ? accepted.data.text : accepted.data.body).toBe(text);
+    }
     const stale=await request('/api/write/edit-post',{id:created.data.id,replyId:null,baseRevision:1,text:'Stale'},cookie); expect(stale.data.error.message).toContain('Reload');
     const hidden=await request('/api/write/hide-post',{id:created.data.id,replyId:null},cookie); expect(hidden.r.status).toBe(200);
     const list=await request('/api/forum?page=1'); expect(list.data.rows[1].body).toBe(''); expect(list.data.rows[1].title).toBe('Hidden by moderator'); expect(list.data.rows[1].revisions).toEqual([]);
-    const social=await request('/api/social'); expect(JSON.stringify(social.data)).not.toContain('Private text'); expect(JSON.stringify(social.data)).not.toContain('Edited');
+    const social=await request('/api/social'); expect(JSON.stringify(social.data)).not.toContain(longBody); expect(JSON.stringify(social.data)).not.toContain('Edited');
     const initialWiki=await request('/api/community-wiki'); expect(initialWiki.data.pages).toEqual([]);
     const draft = { data: { text: 'Synthetic community notes.' } };
     expect((await request('/api/community-wiki')).data.pages).toEqual([]);
@@ -114,6 +143,21 @@ it('accepts chain-verified writes and hides moderated and deleted content from r
     const external=await request('/api/write/post',{title:'External',url:'https://example.com/article'},authorCookie);
     expect(external.r.status).toBe(200); expect(external.data.kind).toBe('link'); expect(external.data.url).toBe('https://example.com/article');
     const externalRead=await request(`/api/forum?post=${external.data.id}`);expect(externalRead.data.rows[0].url).toBe('https://example.com/article');
+    const link = {title:'External with notes',url:'https://example.com/article',body:longBody};
+    const refusedLink = await request('/api/write/post',{...link,body:longBody+'庭'},authorCookie);
+    expect(refusedLink.r.status).toBe(403);
+    expect(refusedLink.data.error.message).toBe('Enter a title and a valid HTTP or HTTPS URL without credentials or secrets. Optional text can be up to 20000 characters.');
+    expect((await request('/api/write/post',link,authorCookie)).data.body).toBe(longBody);
+
+    const agentDraft = {title:'Agent draft',body:longBody};
+    const draftRequest = (body:object) => request('/api/write/draft',body,undefined,`Bearer ${agentToken}`);
+    expect((await draftRequest({...agentDraft,body:longBody+'庭'})).data.error.message).toBe(postRefusal);
+    const drafted = await draftRequest(agentDraft);
+    expect(drafted.r.status).toBe(200);
+    expect(drafted.data.body).toBe(longBody);
+    const published = await request('/api/write/publish-draft',{id:drafted.data.id},cookie);
+    expect(published.r.status).toBe(200);
+    expect(published.data.body).toBe(longBody);
 
 
   } finally {if(previous===undefined) delete process.env.HONEY_APP_MODERATORS; else process.env.HONEY_APP_MODERATORS=previous; await new Promise<void>(resolve=>server.close(()=>resolve())); await new Promise<void>(resolve=>rpc.close(()=>resolve())); rmSync(dir,{recursive:true,force:true});}
