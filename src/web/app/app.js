@@ -143,12 +143,14 @@ const switchButton = document.querySelector("#wallet-switch");
 const walletMenu = document.querySelector("#wallet-menu");
 const walletConnectLive = document.querySelector("#wallet-connect-live");
 const walletConnectError = document.querySelector("#wallet-connect-error");
+const walletConnectMessage = document.querySelector("#wallet-connect-message");
 function walletPhase(label) { walletButton.innerHTML = `<span class="wallet-spinner" aria-hidden="true"></span>${label}`; walletConnectLive.textContent = label; }
 const walletAccount = document.querySelector("#wallet-account");
 const options = document.querySelector('#wallet-options');
 const otherOptions = document.querySelector('#wallet-other-options');
 const announced = new Map();
 let connecting = false, deploymentValidated = false, unsupportedBatchProvider;
+let walletSwitchTarget = null;
 function walletIcon(wallet) {
   // Embedded images are loaded as images; extension markup and remote URLs are never inserted.
   if (/^data:image\/(?:png|jpeg|webp|gif|svg\+xml);base64,[a-z0-9+/=]+$/i.test(wallet?.icon || '')) {
@@ -268,23 +270,56 @@ async function connectWallet() {
   if (connecting) return;
   connecting = true; walletButton.disabled = true; walletConnectError.hidden = true; walletStatus.textContent = ''; walletPhase('Check wallet…');
   try {
-    const selected = provider, current = walletGeneration;
+    const selected = provider;
+    let current = walletGeneration;
     if (!(signingAllowed || communityWrites)) throw Error('Writes require a configured and verified deployment.');
     if (!selected) throw Error('No wallet found. Install or unlock a browser wallet to connect.');
     const accounts = await selected.request({method:'eth_requestAccounts'});
     if (!accounts?.length) throw Error('No account available. Unlock your wallet and try again.');
-    let chain = null; try { chain = await selected.request({method:'eth_chainId'}); } catch { if (network !== 'offline') throw Error('Could not read the wallet network. Unlock your wallet and try again.'); }
+    let chain = null;
+    try { chain = await selected.request({method:'eth_chainId'}); }
+    catch (error) { if (network !== 'offline') throw error; }
     if (selected !== provider || current !== walletGeneration) throw Error('Wallet changed. Try connecting again.');
     account = accounts[0]; walletChain = chain; deploymentValidated = false;
     try { localStorage.removeItem('honey-wallet-disconnected'); } catch {}
-    if (network === 'deployment') { try { await checkDeployment(selected, await walletBinding()); deploymentValidated = true; } catch {} }
+    if (network === 'deployment') {
+      const binding = await walletBinding();
+      if (selected !== provider || current !== walletGeneration) throw Error('Wallet changed. Try connecting again.');
+      if (BigInt(chain) !== BigInt(binding.chainId)) {
+        const networkName = binding.chainId === 100 ? 'Gnosis' : 'the configured network';
+        const switchMessage = 'Switch your wallet to ' + networkName + ' to sign in.';
+        walletPhase('Switch wallet network…');
+        current = ++walletGeneration;
+        invalidatePreviews();
+        walletSwitchTarget = '0x' + binding.chainId.toString(16);
+        try {
+          await switchNetwork(selected, binding, { addGnosis: true });
+          chain = await selected.request({method:'eth_chainId'});
+          if (BigInt(chain) !== BigInt(binding.chainId)) throw Error(switchMessage);
+          walletChain = chain;
+        } catch (error) {
+          if (error?.code === 4001) throw Error(switchMessage);
+          throw error;
+        } finally {
+          walletSwitchTarget = null;
+        }
+      }
+      await checkDeployment(selected, binding);
+      if (selected !== provider || current !== walletGeneration) throw Error('Wallet changed. Try connecting again.');
+      deploymentValidated = true;
+    }
     if (communityWrites && sessionAccount?.toLowerCase() !== account.toLowerCase()) { if (sessionAccount) await clearSession(); walletPhase('Sign in wallet…'); await signInWallet(); }
     walletConnected = true;
     walletStatus.textContent = ''; walletHeader(); if (!document.querySelector('.tx:not([data-submitted])')) await render();
   } catch (err) {
     try { await clearSession(); } catch { /* Retry remains available if session cleanup fails. */ }
-    walletConnected = false; account = disconnectedAccount(); walletChain = null; try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {} walletHeader(); await render();
-    walletConnectError.hidden = false; walletConnectLive.textContent = 'Connection failed. Try again.';
+    walletConnected = false; account = disconnectedAccount(); walletChain = null; deploymentValidated = false;
+    try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
+    walletHeader(); await render();
+    const message = displayError(err);
+    walletConnectMessage.textContent = message;
+    walletConnectError.hidden = false;
+    walletConnectLive.textContent = message;
   }
   finally { connecting = false; walletButton.disabled = false; walletButton.textContent = 'Sign in'; if (walletConnected) walletConnectLive.textContent = 'Wallet connected'; }
 }
@@ -318,7 +353,13 @@ async function signInWallet() {
     if (selected !== 'offline' && !deploymentValidated) throw Error('Switch to the selected network before connecting.');
     const challenge = await api('auth/challenge', {address:expected});
     const bytes = '0x' + [...new TextEncoder().encode(challenge.message)].map(b => b.toString(16).padStart(2,'0')).join('');
-    const signature = await provider.request({method:'personal_sign',params:[bytes,expected]});
+    if (current !== walletGeneration) throw Error('Wallet or network changed. Connect again.');
+    let signature;
+    try { signature = await provider.request({method:'personal_sign',params:[bytes,expected]}); }
+    catch (error) {
+      if (error?.code === 4001) throw Error('Signature request rejected.');
+      throw error;
+    }
     const accounts = await provider.request({method:'eth_accounts'});
     if (!connecting || accounts?.[0]?.toLowerCase() !== expected.toLowerCase() || current !== walletGeneration || account.toLowerCase() !== expected.toLowerCase() || network !== selected) throw Error('Wallet or network changed. Connect again.');
     const result = await api('auth/sign-in', {nonce:challenge.nonce,signature});
@@ -362,7 +403,22 @@ async function accountsChanged(accounts) {
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
   walletHeader(); if (!hadPreview) render();
 }
-async function chainChanged(chain) { if (!appReady) return; deploymentValidated = false; walletGeneration++; const hadPreview = invalidatePreviews(); walletChain = chain; walletHeader(); if (network === "deployment") { try { await checkDeployment(provider, await walletBinding()); deploymentValidated = true; walletHeader(); walletStatus.textContent = ""; } catch (err) { walletStatus.textContent = displayError(err); } } if (!hadPreview) render(); }
+async function chainChanged(chain) {
+  if (!appReady) return;
+  // Connect reads and verifies the requested chain itself. Other chain changes invalidate the attempt.
+  if (connecting && (chain === walletSwitchTarget || chain === walletChain)) return;
+  deploymentValidated = false;
+  walletGeneration++;
+  const hadPreview = invalidatePreviews();
+  walletChain = chain;
+  if (connecting) return;
+  walletHeader();
+  if (network === "deployment") {
+    try { await checkDeployment(provider, await walletBinding()); deploymentValidated = true; walletHeader(); walletStatus.textContent = ""; }
+    catch (err) { walletStatus.textContent = displayError(err); }
+  }
+  if (!hadPreview) render();
+}
 provider?.on?.("accountsChanged", accountsChanged);
 provider?.on?.("chainChanged", chainChanged);
 window.dispatchEvent(new Event('eip6963:requestProvider'));

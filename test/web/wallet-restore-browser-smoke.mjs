@@ -25,7 +25,7 @@ try {
  assert.equal(await page.evaluate(()=>window.methods.includes('eth_requestAccounts')),false);
  await page.evaluate(()=>window.rejectSignature=true);
  await page.locator('#wallet-connect').click();
- await page.locator('#wallet-connect-error').getByText('Sign the message to finish connecting').waitFor();
+ await page.locator('#wallet-connect-error').getByText('Signature request rejected.').waitFor();
  assert.equal(await page.locator('#wallet-connect').textContent(),'Sign in');
  await page.locator('main').click({position:{x:5,y:5}});
  assert.equal(await page.locator('#wallet-connect-error').isHidden(),true);
