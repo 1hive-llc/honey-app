@@ -388,8 +388,12 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       const origin = publicOrigin ?? 'http://127.0.0.1:' + req.socket.localPort;
       const host = new URL(origin).host;
       const { headers } = req;
+      // Links from other sites (chat apps, search) arrive as cross-site navigations; let those load
+      // the app shell. API calls, assets and writes must still come from the app itself.
+      const navigation = req.method === 'GET' && headers['sec-fetch-mode'] === 'navigate' &&
+        headers['sec-fetch-dest'] === 'document' && !(req.url ?? '').startsWith('/api/');
       if (headers.host !== host || (headers.origin !== undefined && headers.origin !== origin) ||
-          (headers['sec-fetch-site'] && !['same-origin', 'none'].includes(String(headers['sec-fetch-site'])))) throw new HttpError('forbidden');
+          (headers['sec-fetch-site'] && !navigation && !['same-origin', 'none'].includes(String(headers['sec-fetch-site'])))) throw new HttpError('forbidden');
       const target = req.url ?? '';
       if (target.length > 512) throw new HttpError('large');
       if (!target.startsWith('/') || target.startsWith('//') || target.includes('\\') || target.includes('#') || /(?:^|\/)\.{1,2}(?:\/|$)/.test(target)) throw new HttpError('invalid');
