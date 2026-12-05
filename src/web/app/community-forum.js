@@ -1,7 +1,9 @@
+import limits from './limits.json' with { type: 'json' };
 import { showAuthorIdentities } from './identity.js';
 import { displayError } from './display-error.js';
 import { safeMarkdown } from './safe-markdown.js';
 import { icon, postTypes, relativeTime, postAuthor, username } from './forum-shell.js';
+const { FORUM_TEXT_LIMIT } = limits;
 
 if (typeof document !== 'undefined') document.addEventListener('keydown', event => {
   if (event.key !== '/' || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented) return;
@@ -58,7 +60,7 @@ export function proposalPresentation(row) {
 
 export function renderForumForm(main, api, actor, offline) {
   const unavailable = '<p class="note"><button type="button" class="text-action" data-connect-wallet>Sign in to post</button></p>';
-  main.innerHTML = `<nav class="crumbs"><a href="#/new-post">New post</a></nav><h1>General discussion</h1><form id="forum-new" class="social-form">${offline ? '<label>Topic<select name="topic"><option value="governance">Governance</option><option value="honey">Honey</option><option value="grants">Grants</option><option value="tools">Tools</option><option value="contributions">Contributions</option><option value="community">Community</option><option value="disputes">Disputes</option></select></label>' : ''}<label>Title<input name="title" maxlength="200" required></label><label>External URL (optional)<input name="url" type="url" maxlength="2048" placeholder="https://example.com/article"></label><label>Post text<textarea name="body" maxlength="2000" required></textarea></label>${actor ? '<button class="btn btn-primary" type="submit">Publish</button>' : unavailable}<p role="status"></p></form>`;
+  main.innerHTML = `<nav class="crumbs"><a href="#/new-post">New post</a></nav><h1>General discussion</h1><form id="forum-new" class="social-form">${offline ? '<label>Topic<select name="topic"><option value="governance">Governance</option><option value="honey">Honey</option><option value="grants">Grants</option><option value="tools">Tools</option><option value="contributions">Contributions</option><option value="community">Community</option><option value="disputes">Disputes</option></select></label>' : ''}<label>Title<input name="title" maxlength="200" required></label><label>External URL (optional)<input name="url" type="url" maxlength="2048" placeholder="https://example.com/article"></label><label>Post text<textarea name="body" maxlength="${FORUM_TEXT_LIMIT}" required></textarea></label>${actor ? '<button class="btn btn-primary" type="submit">Publish</button>' : unavailable}<p role="status"></p></form>`;
     main.querySelector('[name=url]').addEventListener('input',ev=>{main.querySelector('[name=body]').required=!ev.target.value.trim();});
     main.querySelector('form').onsubmit = async ev => {ev.preventDefault(); const form=ev.currentTarget; try {const url=form.elements.url.value.trim();const post=await api('write/post',{...(offline ? {topic:form.elements.topic.value} : {}),title:form.elements.title.value,body:form.elements.body.value,...(url?{url}:{})}); location.hash=`#/forum/post/${post.id}`;} catch(err){form.querySelector('[role=status]').textContent=displayError(err);}};
 }
@@ -95,7 +97,7 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
   const count = post.replyCount ?? replies.length;
   const replyHref = page => `#/forum/post/${e(post.id)}/replies/${page}`;
   const composer = !data ? '' : actor
-    ? '<form id="forum-reply" class="social-form community-composer"><label><span class="sr-only">Write a reply</span><textarea name="text" maxlength="2000" placeholder="Write a reply" required></textarea></label><button class="btn btn-primary" type="submit">Post reply</button><p role="status"></p></form>'
+    ? `<form id="forum-reply" class="social-form community-composer"><label><span class="sr-only">Write a reply</span><textarea name="text" maxlength="${FORUM_TEXT_LIMIT}" placeholder="Write a reply" required></textarea></label><button class="btn btn-primary" type="submit">Post reply</button><p role="status"></p></form>`
     : '<div class="community-composer"><button type="button" class="text-action" data-connect-wallet>Sign in to reply</button></div>';
   return `${before}<div class="forum-item">
     <article class="community-post forum-opener">
@@ -193,7 +195,7 @@ export function wireForumPost(main, data, api, e, refresh) {
     const item=replyId ? post.replies.find(r=>r.id===replyId) : post;
     const baseRevision=replyId ? (item.edits || 0)+1 : post.revision;
     if (button.hasAttribute('data-edit')) {
-      result.innerHTML='<form id="forum-edit" class="social-form"><label>Edit post<textarea name="text" maxlength="2000" required></textarea></label><button class="btn btn-primary">Save edit</button><p role="status"></p></form>';
+      result.innerHTML=`<form id="forum-edit" class="social-form"><label>Edit post<textarea name="text" maxlength="${FORUM_TEXT_LIMIT}" required></textarea></label><button class="btn btn-primary">Save edit</button><p role="status"></p></form>`;
       const form=result.querySelector('form'); form.elements.text.value=item.text ?? item.body;
       form.onsubmit=async ev=>{ev.preventDefault();try {await api('write/edit-post',{id:post.id,replyId:replyId || null,baseRevision,text:form.elements.text.value});await refresh();}catch(err){report(err);}};
       form.scrollIntoView({block:'nearest'}); form.elements.text.focus();
