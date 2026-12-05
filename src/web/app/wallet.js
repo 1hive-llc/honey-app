@@ -37,11 +37,27 @@ export async function connect(provider, binding) {
   if (!accounts?.length) throw Error('No wallet account connected.');
   return { account: accounts[0], chainId: await provider.request({ method: 'eth_chainId' }) };
 }
-export async function switchNetwork(provider, binding) {
+const GNOSIS_NETWORK = {
+  chainId: '0x64',
+  chainName: 'Gnosis',
+  nativeCurrency: { name: 'xDAI', symbol: 'xDAI', decimals: 18 },
+  rpcUrls: ['https://rpc.gnosischain.com'],
+  blockExplorerUrls: ['https://gnosisscan.io'],
+};
+
+export async function switchNetwork(provider, binding, { addGnosis = false } = {}) {
   if (!validBinding(binding)) throw Error(REFUSAL);
   if (!provider) throw Error('No injected wallet found. Install or unlock a wallet.');
   const chainId = '0x' + binding.chainId.toString(16);
-  return provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId }] });
+  const request = { method: 'wallet_switchEthereumChain', params: [{ chainId }] };
+  try {
+    return await provider.request(request);
+  } catch (error) {
+    if (error?.code !== 4902 || !addGnosis || chainId !== GNOSIS_NETWORK.chainId) throw error;
+    await provider.request({ method: 'wallet_addEthereumChain', params: [GNOSIS_NETWORK] });
+    const chain = await provider.request({ method: 'eth_chainId' });
+    if (BigInt(chain) !== BigInt(chainId)) await provider.request(request);
+  }
 }
 export async function signPreview(provider, binding, preview, { status = () => {}, isCurrent = () => true, revalidate, timeout = 120000, interval = 1000 } = {}) {
   guardBinding(binding, preview);
