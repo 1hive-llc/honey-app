@@ -16,7 +16,7 @@ import { getAddress, stringToHex } from 'viem';
 import { join } from 'node:path';
 import { Sessions, AuthRateLimit } from './sessions.js';
 import { ContentStore, StoreCapacity, dataDirectory } from './content-store.js';
-import { AgentLinks, LinkError } from './agent-links.js';
+import { AgentLinks, LinkError, linkScopes } from './agent-links.js';
 import { FixtureStandingSource, ChainStandingSource, StandingUnavailable, fixtureAccounts, type StandingSource } from './standing.js';
 import { ContentWrites, WriteRateLimit } from './content-writes.js';
 import { pageSize, indexedStates, QueryFailure, validAddress, validId, type Area, type IndexedState, type Kind, type Profile } from './profile.js';
@@ -49,6 +49,7 @@ const errors = {
   'forbidden': [403, 'This request is outside the configured Honey origin or unavailable here.'],
   'proposal-not-found': [404, 'Proposal not found.'],
   'decision-not-found': [404, 'Decision not found.'],
+  'post-not-found': [404, 'Post not found.'],
   'missing': [404, 'Unknown route.'],
   'method': [405, 'Unsupported method.'],
   'large': [413, 'Request exceeds the allowed size.'],
@@ -108,6 +109,11 @@ export function workerRunner(p: Profile): Runner {
       else reject(new HttpError(reply?.code && Object.hasOwn(errors, reply.code) ? reply.code : 'unavailable'));
     });
   });
+}
+
+function isModerator(account: string | undefined): boolean {
+  return !!account && (process.env.HONEY_APP_MODERATORS || '').split(',')
+    .some(value => value.trim().toLowerCase() === account.toLowerCase());
 }
 
 const address = z.string().refine(validAddress).transform(s => s as `0x${string}`);
@@ -489,7 +495,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         try {
           writes!.limit(account);
           if (path === '/api/links/create') {
-            const i = z.strictObject({ human: address, agent: address, scopes: z.array(z.enum(['post','reply','wiki-edit','profile'])).min(1).max(4).refine(a => new Set(a).size === a.length), expiry: z.number().int().safe().positive(), nonce: z.string().regex(/^0x[0-9a-fA-F]{64}$/), signature: z.string().regex(/^0x[0-9a-fA-F]+$/).max(1024) }).parse(body);
+            const i = z.strictObject({ human: address, agent: address, scopes: z.array(z.enum(linkScopes)).min(1).max(linkScopes.length).refine(a => new Set(a).size === a.length), expiry: z.number().int().safe().positive(), nonce: z.string().regex(/^0x[0-9a-fA-F]{64}$/), signature: z.string().regex(/^0x[0-9a-fA-F]+$/).max(1024) }).parse(body);
             const { signature, ...input } = i;
             send(res, 200, await links!.create(account, { ...input, nonce: input.nonce as `0x${string}` }, signature as `0x${string}`)); return;
           }
@@ -576,10 +582,20 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
             else send(res, 200, writes!.editPost(writer, i.id, i.replyId, 'text' in i && typeof i.text === 'string' ? i.text : null, i.baseRevision));
             return;
           }
+          if (path === '/api/write/pin-post') {
+            const i = z.strictObject({id:z.string().uuid(), pinned:z.boolean()}).parse(body);
+            const link = bearer === undefined ? undefined : links!.authorizePin(bearer);
+            const human = link?.human ?? session;
+            if (!human) throw new LinkError('Connect a moderator wallet.');
+            if (!isModerator(human)) throw new LinkError(link ? 'The human linked to this agent must be a moderator.' : 'Moderator access is required.');
+            writes!.limit(link?.agent ?? human);
+            const result = writes!.pinPost(i.id, i.pinned, {human, ...(link && {agent:link.agent})});
+            if (!result) throw new HttpError('post-not-found');
+            send(res, 200, result); return;
+          }
           if (path === '/api/write/hide-post') {
             if (bearer !== undefined || !session) throw new LinkError('Connect a moderator wallet.');
-            const moderators = (process.env.HONEY_APP_MODERATORS || '').split(',').map(a => a.trim().toLowerCase());
-            if (!moderators.includes(session.toLowerCase())) throw new LinkError('Moderator access is required.');
+            if (!isModerator(session)) throw new LinkError('Moderator access is required.');
             const i = z.strictObject({id:z.string().uuid(), replyId:z.string().uuid().nullable()}).parse(body);
             writes!.limit(session); writes!.hidePost(i.id, i.replyId); send(res, 200, {hidden:true}); return;
           }
@@ -620,7 +636,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
             const i = z.strictObject({ topic, displayName: content(80), bio: z.string().trim().max(1000).refine(x => !detectLikelySecret(x).length) }).parse(body);
             send(res, 200, writes!.profile(await writes!.writer(session, bearer, 'profile', i.topic), i.displayName, i.bio)); return;
           }
-        } catch (e) { if (e instanceof StoreCapacity || e instanceof WriteRateLimit) throw e; if (e instanceof StandingUnavailable) { send(res, 503, { error: { code: 'standing-unavailable', message: e.message } }); return; } if (e instanceof LinkError) { send(res, 403, { error: { code: 'write-refused', message: e.message } }); return; } throw new HttpError('invalid'); }
+        } catch (e) { if (e instanceof StoreCapacity || e instanceof WriteRateLimit || e instanceof HttpError) throw e; if (e instanceof StandingUnavailable) { send(res, 503, { error: { code: 'standing-unavailable', message: e.message } }); return; } if (e instanceof LinkError) { send(res, 403, { error: { code: 'write-refused', message: e.message } }); return; } throw new HttpError('invalid'); }
         throw new HttpError('missing');
       }
       if (path === '/api/proposal-draft' && network === 'deployment' && chainStore && req.method === 'GET' && !url.search) {
@@ -641,7 +657,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const publicLinks=chainLinks!.list().filter(link=>link.human.toLowerCase()===who);
         const profiles=Object.fromEntries(Object.entries(chainStore.state.profiles).filter(([key])=>key===who || publicLinks.some(link=>key===`agent:${link.agent.toLowerCase()}`)));
         const posts=chainStore.state.social.posts.filter(p=>p.author.toLowerCase()===who && !p.deleted && !p.moderation?.hidden).slice(0,10).map(p=>({id:p.id,title:p.title,author:p.author,agent:!!p.agent}));
-        send(res,200,{account:account ?? null,currentParticipant:account ?? null,fixtureAccounts:{},links:publicLinks,profiles,posts}); return;
+        send(res,200,{account:account ?? null,currentParticipant:account ?? null,moderator:isModerator(account),fixtureAccounts:{},links:publicLinks,profiles,posts}); return;
       }
       if (path === '/api/forum-links' && network === 'deployment' && chainStore && req.method === 'GET') {
         const keys = [...url.searchParams.keys()];
@@ -679,13 +695,12 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           revisions:!selected || p.deleted || p.moderation?.hidden ? [] : p.revisions,
           authorName: store!.state.profiles[(p.agent ? 'agent:' : '') + p.author.toLowerCase()]?.displayName ?? null,
           replies:selected ? p.replies.slice((replyPage-1)*size,replyPage*size).map(r => ({...r,authorName:store!.state.profiles[(r.agent ? 'agent:' : '') + r.author.toLowerCase()]?.displayName ?? null,text:r.deleted || r.hidden ? '' : r.text})) : []}); }));
-        const moderators = (process.env.HONEY_APP_MODERATORS || '').split(',').map(a => a.trim().toLowerCase());
         const topicCounts=Object.fromEntries(Object.keys(chainStore!.state.social.topics).map(topic=>[topic,chainStore!.state.social.posts.filter(p=>p.topic===topic && !p.deleted && !p.moderation?.hidden).length]));
-        send(res, 200, {rows, topics:chainStore!.state.social.topics, topicCounts, total:filtered.length, page, replyPage, hasNext:filtered.length > page*size, account:account ?? null, voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, moderator:!!account && moderators.includes(account.toLowerCase())}); return;
+        send(res, 200, {rows, topics:chainStore!.state.social.topics, topicCounts, total:filtered.length, page, replyPage, hasNext:filtered.length > page*size, account:account ?? null, voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, moderator:isModerator(account)}); return;
       }
       if (path.startsWith('/api/social')) {
         if ((network === 'offline' ? mode !== 'fixture' : !chainStore) || url.search) throw new HttpError('forbidden');
-        if (path === '/api/social' && req.method === 'GET') { const account = auth.account(headers.cookie); send(res, 200, { ...store!.state.social, posts: await Promise.all((network === 'offline' ? store!.state.social.posts : store!.state.social.posts.slice(0,20)).map(async p => { const breakdown = await votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic); return ({ ...p, votes:breakdown.score, voteBreakdown:breakdown, voteState:account && store!.state.votes[p.id]?.includes(account.toLowerCase()) ? 'up' : account && store!.state.downvotes?.[p.id]?.includes(account.toLowerCase()) ? 'down' : null, ...(network === 'offline' ? {} : { title:p.deleted ? 'Deleted post' : p.moderation?.hidden ? 'Hidden by moderator' : p.title, body:p.deleted || p.moderation?.hidden ? '' : p.body, revisions:p.deleted || p.moderation?.hidden ? [] : p.revisions, replies:p.replies.slice(0,20).map(r => ({...r,text:r.deleted || r.hidden ? '' : r.text})) }), voted: !!account && (store!.state.votes[p.id] || []).includes(account.toLowerCase()) }); })), voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, drafts: account ? store!.state.drafts.filter(d => d.human.toLowerCase() === account.toLowerCase()) : [], currentParticipant: account ? (network === 'offline' ? (accountNames[account.toLowerCase()] ?? account) : account) : null, account: account ?? null, links: links!.list(), profiles: store!.state.profiles, fixtureAccounts: network === 'offline' ? accountNames : {} }); return; }
+        if (path === '/api/social' && req.method === 'GET') { const account = auth.account(headers.cookie); send(res, 200, { ...store!.state.social, posts: await Promise.all((network === 'offline' ? store!.state.social.posts : store!.state.social.posts.slice(0,20)).map(async p => { const breakdown = await votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic); return ({ ...p, votes:breakdown.score, voteBreakdown:breakdown, voteState:account && store!.state.votes[p.id]?.includes(account.toLowerCase()) ? 'up' : account && store!.state.downvotes?.[p.id]?.includes(account.toLowerCase()) ? 'down' : null, ...(network === 'offline' ? {} : { title:p.deleted ? 'Deleted post' : p.moderation?.hidden ? 'Hidden by moderator' : p.title, body:p.deleted || p.moderation?.hidden ? '' : p.body, revisions:p.deleted || p.moderation?.hidden ? [] : p.revisions, replies:p.replies.slice(0,20).map(r => ({...r,text:r.deleted || r.hidden ? '' : r.text})) }), voted: !!account && (store!.state.votes[p.id] || []).includes(account.toLowerCase()) }); })), voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, drafts: account ? store!.state.drafts.filter(d => d.human.toLowerCase() === account.toLowerCase()) : [], currentParticipant: account ? (network === 'offline' ? (accountNames[account.toLowerCase()] ?? account) : account) : null, account: account ?? null, moderator: isModerator(account), links: links!.list(), profiles: store!.state.profiles, fixtureAccounts: network === 'offline' ? accountNames : {} }); return; }
         if (network !== 'offline' || req.method !== 'POST' || headers.origin !== origin) throw new HttpError('forbidden');
         const body = await readBody(req);
         try {

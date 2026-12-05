@@ -2929,7 +2929,7 @@ function forumRow(post, weights, {showType = true} = {}) {
   const body = showType && !post.deleted && !post.moderation?.hidden ? post.body?.trim() : '';
   const excerpt = body?.length > 240 ? body.slice(0, 240).trimEnd() + '…' : body;
   return `<article class="community-post forum-row">
-    ${showType ? `<p class="forum-type">${postTypes[post.type][1]}</p>` : ''}
+    ${showType || post.pinned ? `<p class="forum-type">${showType ? postTypes[post.type][1] : ''}${post.pinned ? `${showType ? ' · ' : ''}<span>Pinned</span>` : ''}</p>` : ''}
     <h2><a href="${e(post.href)}">${e(post.title)}</a></h2>
     ${excerpt ? `<p class="forum-row-excerpt">${e(excerpt)}</p>` : ''}
     <div class="post-byline">
@@ -3214,6 +3214,7 @@ async function render() {
         if (community && Array.isArray(community.posts) && Array.isArray(community.links) && community.profiles && community.fixtureAccounts) {
           const displayName = community.profiles[address.toLowerCase()]?.displayName;
           if (displayName) main.querySelector('.identity-heading h1').innerHTML = username({author:address,authorName:displayName},forumActor(),e);
+          community.moderator = community.moderator && community.account?.toLowerCase() === account?.toLowerCase();
           community.account = walletConnected && deploymentValidated ? account : null;
           community.currentParticipant = community.account;
           const recent = community.posts.filter(p => !p.deleted && !p.moderation?.hidden && p.author.toLowerCase() === address.toLowerCase()).slice(0,10);
@@ -3224,7 +3225,7 @@ async function render() {
         return;
       }
       const data = await api("social");
-      if (walletConnected) { data.account = account; data.currentParticipant = data.fixtureAccounts?.[account.toLowerCase()] || account; }
+      if (walletConnected) { data.moderator = data.moderator && data.account?.toLowerCase() === account?.toLowerCase(); data.account = account; data.currentParticipant = data.fixtureAccounts?.[account.toLowerCase()] || account; }
       if (turn === generation) renderSocial(main, data, api, e, card, panel, () => provider);
       return;
     }

@@ -6,7 +6,8 @@ import type { TopicId } from './wiki-fixture.js';
 
 export const linkDomain = { name: 'Honey agent link', version: '1' } as const;
 export const linkTypes = { AgentLink: [{ name: 'human', type: 'address' }, { name: 'agent', type: 'address' }, { name: 'scopes', type: 'string[]' }, { name: 'expiry', type: 'uint256' }, { name: 'nonce', type: 'bytes32' }] } as const;
-export type Scope = 'post' | 'reply' | 'wiki-edit' | 'profile';
+export const linkScopes = ['post', 'reply', 'wiki-edit', 'profile', 'pin'] as const;
+export type Scope = typeof linkScopes[number];
 export type LinkInput = { human: Address; agent: Address; scopes: Scope[]; expiry: number; nonce: Hex };
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
 const newToken = () => randomBytes(32).toString('hex');
@@ -32,15 +33,23 @@ export class AgentLinks {
     if (action === 'revoke') { link.revoked = true; link.tokenHash = ''; this.store.save(); return {}; }
     const token = newToken(); link.tokenHash = hash(token); this.store.save(); return { token };
   }
-  async authorize(token: string | undefined, scope: Scope, topic: TopicId, beforeRead?: (agent: string) => void) {
+  private scopedLink(token: string | undefined, scope: Scope) {
     if (!token || !/^[0-9a-f]{64}$/.test(token)) throw new LinkError('A valid agent token is required.');
     const link = this.store.state.links.find(l => l.tokenHash === hash(token));
     if (!link || link.revoked || link.expiry <= Date.now()/1000) throw new LinkError('Agent link is invalid, expired or revoked.');
-    if (!link.scopes.includes(scope)) throw new LinkError('Agent link does not permit this action.');
+    if (!link.scopes.includes(scope)) throw new LinkError(scope === 'pin' ? 'Agent link does not include the pin scope.' : 'Agent link does not permit this action.');
+    return link;
+  }
+  authorizePin(token: string) {
+    return this.scopedLink(token, 'pin');
+  }
+  async authorize(token: string | undefined, scope: Exclude<Scope, 'pin'>, topic: TopicId, beforeRead?: (agent: string) => void) {
+    const link = this.scopedLink(token, scope);
+    const tokenHash = link.tokenHash;
     beforeRead?.(link.agent);
     if (!await this.standing.attested(link.human) || await this.standing.standing(link.human, topic) !== 'good') throw new LinkError(this.standing instanceof ChainStandingSource ? 'Only verified members can post.' : 'Good standing is required. Join the topic to continue.');
     const current = this.store.state.links.find(l => l.id === link.id);
-    if (!current || current.revoked || current.expiry <= Date.now()/1000 || current.tokenHash !== hash(token) || !current.scopes.includes(scope)) throw new LinkError('Agent link is invalid, expired or revoked.');
+    if (!current || current.revoked || current.expiry <= Date.now()/1000 || current.tokenHash !== tokenHash || !current.scopes.includes(scope)) throw new LinkError('Agent link is invalid, expired or revoked.');
     return current;
   }
 }
