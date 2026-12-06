@@ -513,10 +513,10 @@ document.querySelector("#wallet-disconnect").onclick = async () => {
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
   walletStatus.textContent = "Wallet disconnected from this app."; walletHeader(); render();
 };
-function invalidatePreviews(message) {
+function invalidatePreviews(message, requestChange) {
   const boxes = document.querySelectorAll('.tx:not([data-submitted])');
   for (const box of boxes) {
-    box.markStale?.(message);
+    box.markStale?.(message, requestChange);
   }
   return boxes.length > 0;
 }
@@ -530,7 +530,7 @@ async function accountsChanged(accounts) {
   }
   if (walletConnected && accounts[0]?.toLowerCase() === account.toLowerCase()) { walletGeneration++; invalidatePreviews(); walletHeader(); return; }
   walletGeneration++;
-  const hadPreview = invalidatePreviews();
+  const hadPreview = invalidatePreviews(undefined, 'The connected account changed. Reconnect and review the request again.');
   walletConnected = false; account = disconnectedAccount(); walletChain = null; walletHeader();
   if (sessionAccount && (!accounts[0] || accounts[0].toLowerCase() !== sessionAccount.toLowerCase())) { try { await clearSession(); } catch { walletStatus.textContent = 'Could not end the session.'; return; } }
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
@@ -542,7 +542,7 @@ async function chainChanged(chain) {
   if (connecting && (chain === walletSwitchTarget || chain === walletChain)) return;
   deploymentValidated = false;
   walletGeneration++;
-  const hadPreview = invalidatePreviews();
+  const hadPreview = invalidatePreviews(undefined, 'The wallet network changed. Switch back and review the request again.');
   walletChain = chain;
   if (connecting) return;
   walletHeader();
@@ -858,6 +858,14 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   if (!deploymentName || typeof tx.contract !== 'string' || !tx.contract.trim() || !tx.from || !tx.to || tx.simulation?.status !== 'success' || !tx.simulation?.blockNumber || !tx.simulation?.blockHash) throw Error('Could not verify this action. Review it again.');
   const contractName = { ConvictionVoting: 'Conviction Voting', DecisionVoting: 'Decision Voting', Agreement: 'Agreement', AgreementStaking: 'Agreement staking', Honey: 'Collateral token', KeeperCore: 'Keepers', KeeperSortition: 'Keepers', DisputeKit: 'Disputes', IdentityRegistry: 'Identity registry', IdentityStakeRegistry: 'Identity stake registry', IdentityArbitrator: 'Identity Disputes' }[tx.contract];
   if (!contractName) throw Error('Could not verify the destination. Review the action again.');
+  const requestSequence = tx._signingContext?.requestSequence;
+  const canStopRequest = requestSequence && !tx.batch && (intermediateStep || requestSequence.approval);
+  const stoppedCopy = 'Remaining steps stopped. Review in Honey to continue.';
+  const requestWalletChange = () => {
+    if (!walletConnected || account.toLowerCase() !== tx.from.toLowerCase()) return 'The connected account changed. Reconnect and review the request again.';
+    if (walletChain && BigInt(walletChain) !== BigInt(tx.chainId)) return 'The wallet network changed. Switch back and review the request again.';
+    return STALE_REFUSAL;
+  };
   const previewGeneration = tx._signingContext?.generation;
   const originalBinding = tx._signingContext?.binding;
   if (!target.querySelector('.proposal-sequence')) {
@@ -869,6 +877,10 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   const body = document.createElement("div"); body.className = "tx-b";
   const title = document.createElement("h2"); title.className = 'signing-title'; title.textContent = tx._signingContext?.panelTitle || description; body.append(title);
   const state = document.createElement("p"); state.setAttribute("role", "status"); state.className = "tx-status"; body.append(state);
+  if (requestSequence?.notice) {
+    state.textContent = requestSequence.notice;
+    state.dataset.confirmChange = '';
+  }
   if (changedConfirmation?.route === location.hash && changedConfirmation.generation === walletGeneration && changedConfirmation.targetId === (target.dataset.sourceId || target.id)) {
     state.textContent = changedConfirmation.message;
     state.dataset.confirmChange = '';
@@ -903,10 +915,11 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     catch (err) { state.textContent = `Could not update the details. ${displayError(err)}. Try again.`; }
     finally { rebuilding = false; refresh.disabled = false; }
   }; body.append(refresh);
-  box.markStale = message => {
-    if (submittedHash) return;
+  box.markStale = (message, requestChange) => {
+    if (submittedHash || (requestSequence && batchId)) return;
+    if (requestSequence) requestSequence.approval = undefined;
     header.textContent = 'Details have changed';
-    state.textContent = message || STALE_REFUSAL;
+    state.textContent = message || (requestSequence && requestChange) || STALE_REFUSAL;
     button.hidden = true;
     button.disabled = !message;
     refresh.hidden = false;
@@ -922,6 +935,17 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     }
   };
   const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn signing-cancel"; cancel.textContent = "Cancel"; cancel.onclick = () => { if ((button.disabled || box.dataset.submitted !== undefined) && box.dataset.complete === undefined) { target.classList.add('signing-panel-closed'); signingIndicator.textContent = 'Confirmation pending'; signingIndicator.hidden = false; return; } dismissSigningPanel(target); const panel = box.closest('#case-actions-panel'); target.hidden = true; if (panel && !panel.querySelector('#case-actions-controls button')) panel.hidden = true; }; body.append(cancel);
+  if (canStopRequest) {
+    const dismiss = cancel.onclick;
+    cancel.onclick = () => {
+      const approval = requestSequence.approval;
+      if (!approval || approval.stopped || cancel.textContent !== 'Stop remaining steps') return dismiss();
+      approval.stopped = true;
+      cancel.disabled = !box.hasAttribute('data-complete');
+      if (!cancel.disabled) cancel.textContent = 'Done';
+      progress(stoppedCopy);
+    };
+  }
   box.append(body); target.append(box);
   const wasClosed = activeSigningPanel === transactionPanel && transactionPanel.classList.contains('signing-panel-closed') && transactionPanel.dataset.continuing === 'true';
   delete transactionPanel.dataset.continuing;
@@ -1032,15 +1056,21 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         explorer.href = "https://gnosisscan.io/tx/" + event.hash;
         explorer.hidden = journeyFlow;
       }
-      progress("Waiting for network confirmation…");
+      progress(requestSequence?.approval?.stopped ? stoppedCopy : "Waiting for network confirmation…");
     } else {
       const step = target.querySelector('.proposal-sequence [aria-current=step]');
       if (step) step.dataset.state = step.dataset.state === 'confirming' ? 'confirming' : transitionStep({state:step.dataset.state}, 'confirming').state;
       header.textContent = 'Confirming transaction';
-      progress('Checking the receipt…');
+      progress(requestSequence?.approval?.stopped ? stoppedCopy : 'Checking the receipt…');
     }
   };
   button.onclick = async () => {
+    if (requestSequence && !submittedHash && !batchId) requestSequence.approval ??= {};
+    const approval = requestSequence?.approval;
+    if (canStopRequest && approval) cancel.textContent = 'Stop remaining steps';
+    const guardApproval = () => {
+      if (approval?.stopped) throw Error(stoppedCopy);
+    };
     button.disabled = true;
     if (proposedSupport.length) { const caption = target.querySelector('.signing-caption'); if (caption) { caption.hidden = false; caption.textContent = keeperReview?.caption || 'What changes'; } target.querySelectorAll('.support-preview,.journey-signing-body>p.note').forEach(row => row.hidden = false); for (const [value, text] of proposedSupport) setSigningValue(value, text); }
     delete target.dataset.rejected; delete target.dataset.phase;
@@ -1074,6 +1104,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         }
         if (refreshed.error) throw refreshed.error;
         const latest = refreshed.value;
+        if (requestSequence && latest.step === 'refused') throw Error(latest.message);
         if (balance) latest.walletBalance = {balanceRaw:balance.balanceRaw,token:balance.token};
         if (observation) {
           const terms = observation.select ? observation.select(observedTerms) : observedTerms;
@@ -1081,7 +1112,9 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           observation.update?.(terms);
         }
         if (!change) {
-          change = confirmationChange(context.response, latest, formatExactAmount, needed);
+          change = requestSequence && latest.sequence && proposalSequenceChange(context.response.sequence, latest.sequence, requestSequence.label);
+          if (change) change += ' Review the remaining steps to continue.';
+          else change = confirmationChange(context.response, latest, formatExactAmount, needed);
           if (latest.walletBalance && walletBalanceText) setSigningValue(walletBalanceText, formatExactAmount(latest.walletBalance.balanceRaw, latest.walletBalance.token).text);
         }
         if (!box.isConnected || previewGeneration !== walletGeneration) throw Error(STALE_REFUSAL);
@@ -1108,27 +1141,45 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         if (!fresh.tx || fresh.tx.chainId !== tx.chainId || fresh.tx.from.toLowerCase() !== tx.from.toLowerCase() || fresh.tx.to.toLowerCase() !== tx.to.toLowerCase() || fresh.tx.data.toLowerCase() !== tx.data.toLowerCase() || fresh.tx.value !== tx.value) throw Error(STALE_REFUSAL);
         const observed = await provider.request({ method: 'eth_getBlockByNumber', params: ['0x' + BigInt(fresh.simulation.blockNumber).toString(16), false] });
         if (!observed?.hash || observed.hash.toLowerCase() !== fresh.simulation.blockHash.toLowerCase()) throw Error('The wallet and the app disagree about this network. Check your network and try again.');
+        if (requestSequence && !tx.batch) {
+          const accounts = await provider.request({method:'eth_accounts'});
+          if (accounts?.[0]?.toLowerCase() !== tx.from.toLowerCase()) throw Error('The connected account changed. Review the request again.');
+        }
         const step = target.querySelector('.proposal-sequence [aria-current=step]');
+        guardApproval();
         if (step) step.dataset.state = transitionStep({state:step.dataset.state}, 'waiting-wallet').state;
         header.textContent = 'Waiting for your wallet';
         if (journeyFlow) target.dataset.phase = 'waiting';
         button.textContent = 'Waiting for your wallet';
-          progress('Open your wallet to confirm.');
+        const steps = target.querySelectorAll('.proposal-sequence li');
+        if (requestSequence && !intermediateStep) cancel.textContent = 'Close';
+        if (requestSequence && tx.batch) progress('Approve all the listed steps in your wallet.');
+        else if (requestSequence && step) {
+          const label = step.dataset.label;
+          progress(`Step ${[...steps].indexOf(step) + 1} of ${steps.length}: ${label[0].toLowerCase() + label.slice(1)}. Approve it in your wallet.`);
+        } else progress('Open your wallet to confirm.');
       };
       if (tx.batch) {
         if (!batchId) {
           await checkDeployment(provider,binding);
           await check();
           const [accounts, chain] = await Promise.all([provider.request({method:'eth_accounts'}),provider.request({method:'eth_chainId'})]);
-          if (!box.isConnected || previewGeneration !== walletGeneration || BigInt(chain) !== 100n || accounts[0]?.toLowerCase() !== tx.from.toLowerCase()) throw Error(STALE_REFUSAL);
+          tx._signingContext.guard?.();
+          if (requestSequence && accounts[0]?.toLowerCase() !== tx.from.toLowerCase()) throw Error('The connected account changed. Review the request again.');
+          if (requestSequence && BigInt(chain) !== BigInt(tx.chainId)) throw Error('The wallet network changed. Switch back and review the request again.');
+          if (!box.isConnected || previewGeneration !== walletGeneration || BigInt(chain) !== BigInt(tx.chainId) || accounts[0]?.toLowerCase() !== tx.from.toLowerCase()) throw Error(STALE_REFUSAL);
+          const chainId = '0x' + tx.chainId.toString(16);
           let sent;
-          try { sent = await provider.request({method:'wallet_sendCalls',params:[{version:'2.0.0',chainId:'0x64',from:tx.from,atomicRequired:tx.batch === 'atomic',calls:tx.calls.map(({to,data}) => ({to,data,value:'0x0'}))}]}); }
+          try { sent = await provider.request({method:'wallet_sendCalls',params:[{version:'2.0.0',chainId,from:tx.from,atomicRequired:tx.batch === 'atomic',calls:tx.calls.map(({to,data}) => ({to,data,value:'0x0'}))}]}); }
           catch (error) {
             if (error?.code === 4001 || error?.walletConnectEnded) throw error;
             if ([4200,-32601].includes(error?.code)) {
-              unsupportedBatchProvider = provider;
               button.disabled = false;
-              await rebuild();
+              if (requestSequence) requestSequence.fallback(approval);
+              else {
+                unsupportedBatchProvider = provider;
+                await rebuild();
+              }
               return;
             }
             batchResponseUnknown = true;
@@ -1139,14 +1190,21 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           box.dataset.submitted = '';
         }
         header.textContent = 'Transactions sent';
-        const groupRows = [...target.querySelectorAll('.proposal-sequence li')].filter(row => !['done','satisfied'].includes(row.dataset.state)).slice(0,tx.calls.length);
-        for (const row of groupRows) { row.dataset.state = 'confirming'; row.querySelector('small').textContent = 'Confirming'; }
+        const rows = [...target.querySelectorAll('.proposal-sequence li')];
+        const groupRows = requestSequence ? rows.slice(-tx.calls.length)
+          : rows.filter(row => !['done','satisfied'].includes(row.dataset.state)).slice(0,tx.calls.length);
+        for (const row of groupRows) {
+          if (row.dataset.state === 'done') continue;
+          row.dataset.state = 'confirming';
+          row.querySelector('small').textContent = 'Confirming';
+        }
         button.hidden = true;
         progress('Waiting for network confirmation…');
-        const receipts = await trackWalletBatch(provider,batchId);
+        const receipts = await trackWalletBatch(provider,batchId, {chainId:tx.chainId, atomicRequired:Boolean(requestSequence)});
         if (receipts.length !== 1 && receipts.length !== tx.calls.length) throw Error('Could not match the wallet receipts to these steps.');
         header.textContent = 'Confirming transactions';
         for (const [index,row] of groupRows.entries()) {
+          if (row.dataset.state === 'done') continue;
           row.dataset.state = 'confirming';
           row.querySelector('small').textContent = 'Checking receipt';
           row.dataset.hash = (receipts[index] ?? receipts[0]).transactionHash;
@@ -1156,6 +1214,9 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         const parent = tx.fundingIntent ?? tx.calls.at(-1).intent;
         for (const [index,call] of tx.calls.entries()) {
           finalReceipt = await api('signing-receipt',{from:tx.from,intent:call.intent,...((call.intent.kind === 'token.approve' || !tx._signingContext.plan && call.intent.kind !== parent.kind) ? {fundingIntent:parent} : {}),walletBatch:true,hash:(receipts[index] ?? receipts[0]).transactionHash});
+          if (requestSequence && index === tx.calls.length - 1 && !/^\d+$/.test(finalReceipt.proposalId || '')) {
+            throw Error('The receipt did not identify the new proposal.');
+          }
           tx._signingContext.batchReceipts.push(finalReceipt);
           markStepDone(groupRows[index], finalReceipt);
         }
@@ -1175,12 +1236,14 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       const receipt = minedReceipt ?? (submittedHash
         ? await trackReceipt(provider, submittedHash, tx.from, {status:received})
         : await signPreview(provider, binding, tx, {revalidate:check, isCurrent:() => {
+          guardApproval();
           tx._signingContext.guard?.();
           return network === "deployment" && box.isConnected && previewGeneration === walletGeneration;
         }, status:received}));
       minedReceipt = receipt;
-      const preparedNext = intermediateStep && tx._signingContext.prepareNext?.();
+      const preparedNext = intermediateStep && !approval?.stopped && tx._signingContext.prepareNext?.();
       const checkedReceipt = await api('signing-receipt', { from: tx.from, intent: tx.intent, ...(tx.fundingIntent ? { fundingIntent: tx.fundingIntent } : {}), hash: receipt.transactionHash });
+      if (requestSequence && !intermediateStep && !/^\d+$/.test(checkedReceipt.proposalId || '')) throw Error('The receipt did not identify the new proposal.');
       const currentStep = target.querySelector('.proposal-sequence [aria-current=step]');
       markStepDone(currentStep, checkedReceipt);
       if (supportFlow) {
@@ -1223,16 +1286,27 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       }
       if (!intermediateStep && !journeyFlow) { const count = target.querySelector('.confirmation-count'); if (count) { const total = target.querySelectorAll('.proposal-sequence li').length; count.textContent = `${total} ${total === 1 ? 'step' : 'steps'} complete`; } }
       button.remove();
-      const continuing = intermediateStep && location.hash === route && network === selectedNetwork && target.isConnected;
+      const walletChanged = requestSequence && intermediateStep && previewGeneration !== walletGeneration;
+      const continuing = intermediateStep && !walletChanged && !approval?.stopped && location.hash === route && network === selectedNetwork && target.isConnected;
       if (continuing) {
         target.dataset.continuing = 'true';
         progress('Step confirmed. Preparing the next step…');
         if (currentStep?.querySelector('small')) currentStep.querySelector('small').textContent = 'Done';
         linkStep(currentStep);
-        cancel.hidden = true;
-        const retryNext = document.createElement('button'); retryNext.type = 'button'; retryNext.className = 'btn btn-quiet'; retryNext.textContent = 'Retry next step';
-        retryNext.onclick = async () => { retryNext.disabled = true; try { await rebuild(); } catch (error) { progress(displayError(error), true); } finally { retryNext.disabled = false; } };
-        body.append(retryNext);
+        if (canStopRequest && approval) {
+          cancel.textContent = 'Stop remaining steps';
+          cancel.disabled = false;
+        } else cancel.hidden = !requestSequence;
+        if (!requestSequence) {
+          const retryNext = document.createElement('button'); retryNext.type = 'button'; retryNext.className = 'btn btn-quiet'; retryNext.textContent = 'Retry next step';
+          retryNext.onclick = async () => { retryNext.disabled = true; try { await rebuild(); } catch (error) { progress(displayError(error), true); } finally { retryNext.disabled = false; } };
+          body.append(retryNext);
+        }
+      }
+      if (approval?.stopped) progress(stoppedCopy);
+      else if (walletChanged) {
+        if (approval) approval.stopped = true;
+        progress(requestWalletChange(), true);
       }
       if (location.hash !== route || network !== selectedNetwork) { cancel.disabled = false; return; }
       try { await refreshTransactionCards(intermediateStep); }
@@ -1240,6 +1314,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       try { if (onConfirmed) await onConfirmed(checkedReceipt, preparedNext); } finally { cancel.disabled = false; if (!intermediateStep) target.scrollTop = 0; }
     } catch (err) {
       if (!box.isConnected) return;
+      if (requestSequence && !approval?.stopped) requestSequence.approval = undefined;
       const displayed = displayError(err);
       const rejected = /wallet request rejected/i.test(displayed);
       if (rejected) { target.dataset.rejected = 'true'; if (journeyFlow) title.textContent = 'Rejected in wallet'; }
@@ -1274,7 +1349,11 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       }
       if (err.finished) { submittedHash = null; delete box.dataset.submitted;  }
       header.textContent = "Transaction needs attention";
-      progress(reason, true);
+      progress(reason, reason !== stoppedCopy);
+      if (requestSequence) {
+        cancel.disabled = false;
+        cancel.textContent = 'Close';
+      }
       if (journeyFlow) cancel.textContent = 'Close';
       if (supportFlow && err.finished && /^This transaction failed\./.test(displayed)) {
         const form = main.querySelector('#support-form');
@@ -1282,13 +1361,17 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         state.textContent = `Nothing has changed. ${still && still !== 'Unavailable' ? `Your support here is still ${still} and your` : 'Your'} tokens are in your wallet. You can try again.`;
       }
       if (!submittedHash && (err.message === STALE_REFUSAL || previewGeneration !== walletGeneration)) {
-        box.markStale(err.walletConnectEnded ? reason : undefined);
+        box.markStale(err.walletConnectEnded ? reason : undefined, err.message === STALE_REFUSAL ? requestWalletChange() : reason);
       }
       else {
         button.hidden = false;
         button.disabled = false;
         button.textContent = submittedHash || batchId ? "Check confirmation again" : "Try again";
         button.disabled = batchResponseUnknown;
+        if (requestSequence && !submittedHash && !batchId && !batchResponseUnknown) {
+          button.textContent = 'Review remaining steps';
+          button.onclick = () => rebuild();
+        }
         cancel.hidden = false;
         if (/^Switch your wallet/.test(reason)) {
           refresh.textContent = tx.chainId === 100 ? "Switch to Gnosis" : "Switch to the configured network";
@@ -1467,6 +1550,17 @@ function newProposal(kind, fromRequest = false) {
     <div class="d-grid"><div class="col">${card('Proposal',form)}</div>
     <aside class="rail">${panel('Agreement','<p class="note">The Agreement may require a signature and collateral before the proposal can be submitted. Your wallet signs each step.</p>')}</aside></div>`;
 }
+function proposalSequenceChange(reviewed, rebuilt, label) {
+  if (reviewed.length !== rebuilt.length) return 'The number of remaining steps changed.';
+  for (const [index, before] of reviewed.entries()) {
+    const after = rebuilt[index];
+    if (before.kind !== after.kind) return `A remaining step changed from “${label(before)}” to “${label(after)}”.`;
+    if (before.amount !== after.amount) return `The amount changed. The updated step is “${label(after)}”.`;
+    if (before.to?.toLowerCase() !== after.to?.toLowerCase()) return `The destination changed for “${label(after)}” to ${after.to}.`;
+  }
+  return '';
+}
+
 function wireNewProposal(postId, request) {
   const form = main.querySelector('#new-proposal'), output = main.querySelector('#new-proposal-result');
   let collateralToken, currentConfig, poolWarning;
@@ -1565,6 +1659,7 @@ function wireNewProposal(postId, request) {
   form.addEventListener('input', () => { revision++; completedSteps = []; if (!proposalRecovery) continuation = undefined; output.replaceChildren(); });
   form.addEventListener('submit', async event => {
     event.preventDefault(); if (controls.disabled) return; const turn = ++revision, actor = account;
+    let next = request ? continuation : undefined;
     try {
       request?.guard();
       if (!walletConnected || !signingAllowed) throw Error('Connect a wallet on the selected DAO before preparing a proposal.');
@@ -1577,7 +1672,7 @@ function wireNewProposal(postId, request) {
       if (!/^(0|[1-9]\d{0,58})(?:\.\d{1,18})?$/.test(input.amount)) throw Error('Enter a nonnegative amount with at most 18 decimal places.');
       if (funding && !/[1-9]/.test(input.amount)) throw Error('Enter a funding request greater than zero.');
       if (!/^0x[0-9a-f]{40}$/i.test(input.beneficiary)) throw Error('Enter a valid beneficiary wallet address.');
-      const next = continuation;
+      next = continuation;
       continuation = undefined;
       if (next) input.link = next.link;
       else if (form.elements.source.value === 'hosted') {
@@ -1589,9 +1684,12 @@ function wireNewProposal(postId, request) {
         if (turn !== revision || !form.isConnected || account !== actor) return;
       }
       if (!completedSteps.length) output.textContent = 'Checking the Agreement and collateral…';
-      const result = await next?.preview ?? await prepare(input);
+      const prepared = await next?.preview;
+      if (request && prepared?.error) throw prepared.error;
+      const result = (request ? prepared?.value : prepared) ?? await prepare(input);
       request?.guard();
       if (!form.isConnected || turn !== revision || actor !== account) return;
+      if (request && result.step === 'refused') throw Error(result.message);
       if (result.step === 'refused') { output.textContent = result.message; if (proposalRecovery) { const status = transactionPanel.querySelector('.tx-status'); if (status) status.textContent = `Could not check the remaining steps. ${result.message}`; continuation = {link:input.link}; } return; }
       if (proposalRecovery) {
         const resolved = reconcileBatch(proposalRecovery.partial, proposalRecovery.calls, result.tx?.calls);
@@ -1614,9 +1712,32 @@ function wireNewProposal(postId, request) {
         return ({'agreement.sign':'Accept the Agreement','token.approve': item.amount === '0' ? 'Clear the staking approval' : `Approve ${amount}`, 'agreement.approveAndStake':`Deposit ${amount}`, 'agreement.stakeCollateral':`Deposit ${amount}`, 'agreement.allowCollateralManager':`Allow the Agreement to use ${amount} as a deposit`, 'agreement.increaseCollateralAllowance':`Increase the Agreement deposit allowance by ${amount}`, 'conviction.addProposal':'Create funding proposal', 'conviction.addSignalingProposal':'Create signaling proposal'})[item.kind] || 'Create proposal';
       };
       const steps = [...completedSteps, ...result.sequence].map(item => ({kind:item.kind,amount:item.amount,label:stepText(item), receipt:item.receipt}));
-      const batch = !request && !next && provider !== unsupportedBatchProvider && result.tx?.calls?.length > 1 && await walletBatchMode(provider,actor,result.tx.chainId);
+      const selected = provider, reviewedGeneration = walletGeneration;
+      const mode = !next && (request || selected !== unsupportedBatchProvider) && result.tx?.calls?.length > 1 &&
+        await walletBatchMode(selected, actor, result.tx.chainId, {atomicOnly:Boolean(request)});
+      const batch = request && result.tx?.calls?.length !== result.sequence.length ? false : mode;
       if (!form.isConnected || turn !== revision || actor !== account) return;
+      request?.guard();
+      if (request && (selected !== provider || reviewedGeneration !== walletGeneration)) throw Error(STALE_REFUSAL);
       if (result.tx) Object.defineProperty(result.tx,'batch',{value:batch});
+      let change = request && next?.reviewed ? proposalSequenceChange(next.reviewed, result.sequence, stepText) : '';
+      if (request && !change && next?.remaining && JSON.stringify(next.remaining) !== JSON.stringify(result.tx?.calls)) {
+        change = 'The transaction details changed for the remaining steps.';
+      }
+      const walletChanged = next?.generation !== undefined && next.generation !== walletGeneration;
+      const requestSequence = request && {
+        approval: change || walletChanged ? undefined : next?.approval,
+        notice: change ? `${change} Review the remaining steps to continue.` : walletChanged ? STALE_REFUSAL : '',
+        label: stepText,
+        fallback: approval => {
+          continuation = {
+            link:input.link, reviewed:result.sequence, remaining:result.tx.calls,
+            approval, generation:result.tx._signingContext.generation,
+          };
+          form.requestSubmit();
+        },
+      };
+      if (requestSequence?.approval?.stopped) return;
       const count = document.createElement('p'); count.className = 'confirmation-count';
       const confirmations = batch ? 1 : result.sequence.length;
       count.textContent = confirmations + ' wallet confirmation' + (confirmations === 1 ? '' : 's') + (completedSteps.length ? ' remaining' : '');
@@ -1634,17 +1755,20 @@ function wireNewProposal(postId, request) {
       if (!batch && result.step !== 'proposal' && result.tx?._signingContext) {
         // Build against mined state while verifying the previous receipt. Only expose the
         // result once the receipt passes and the form still belongs to this account.
-        result.tx._signingContext.prepareNext = () => prepare(input).catch(() => null);
+        result.tx._signingContext.prepareNext = () => request
+          ? prepare(input).then(value => ({value}), error => ({error}))
+          : prepare(input).catch(() => null);
       }
       const action = funding ? `Create '${input.title}', asking for ${requestedAmount?.value || input.amount + ' ' + (currentConfig.pool?.symbol || 'tokens')}` : `Create '${input.title}'`;
       if (result.tx?._signingContext) {
         result.tx._signingContext.panelTitle = action;
+        if (request) result.tx._signingContext.requestSequence = requestSequence;
         result.tx._signingContext.recordUnconfirmed = partial => {
           proposalRecovery = {partial,calls:result.tx.calls};
           continuation = {link:input.link};
         };
       }
-      attachSigning(output,result.tx,request ? stepText(result.sequence[0]) : batch ? 'Create proposal' : action,() => form.requestSubmit(),async () => {},async (receipt, preview) => {
+      attachSigning(output,result.tx,request ? 'Start wallet confirmation' : batch ? 'Create proposal' : action,() => form.requestSubmit(),async () => {},async (receipt, preview) => {
         if (result.step !== 'proposal' && (!form.isConnected || turn !== revision || actor !== account)) return;
         if (batch || result.step === 'proposal') {
           if (!/^\d+$/.test(receipt.proposalId || '')) throw Error('The receipt did not identify the new proposal.');
@@ -1656,16 +1780,45 @@ function wireNewProposal(postId, request) {
           const pageLink = document.createElement('a'); pageLink.href = link.href; pageLink.textContent = 'Open proposal';
           success.append(heading,pageLink); output.replaceChildren(success); controls.disabled = true;
         }
-        else { completedSteps.push({...result.sequence[0],receipt}); continuation = {link:input.link,preview,remaining:result.tx.calls?.slice(1),collateral:result.collateralRaw}; form.requestSubmit(); }
-      }, message => { if (stepStatus) stepStatus.textContent = message; }, result.step !== 'proposal');
-      if (!request && next && next.remaining && result.tx && next.collateral === result.collateralRaw &&
+        else {
+          completedSteps.push({...result.sequence[0],receipt});
+          if (requestSequence?.approval?.stopped) return;
+          continuation = {
+            link:input.link, preview, remaining:result.tx.calls?.slice(1), collateral:result.collateralRaw,
+            ...(request && {reviewed:result.sequence.slice(1), approval:requestSequence.approval, generation:result.tx._signingContext.generation}),
+          };
+          form.requestSubmit();
+        }
+      }, message => {
+        if (!stepStatus) return;
+        const states = {pending:'Not started', 'waiting-wallet':'Waiting for wallet', confirming:'Confirming', done:'Done', failed:'Needs attention'};
+        stepStatus.textContent = request ? states[stepStatus.parentElement.dataset.state] ?? stepStatus.textContent : message;
+      }, result.step !== 'proposal');
+      if (requestSequence?.approval) {
+        if (transactionPanel.classList.contains('signing-panel-closed')) {
+          requestSequence.approval = undefined;
+          signingIndicator.textContent = 'Review remaining steps';
+        } else transactionPanel.querySelector('[data-confirm-action]')?.click();
+      } else if (!request && next && next.remaining && result.tx && next.collateral === result.collateralRaw &&
           JSON.stringify(next.remaining) === JSON.stringify(result.tx.calls)) {
         if (transactionPanel.classList.contains('signing-panel-closed')) signingIndicator.textContent = 'Resume action';
         else transactionPanel.querySelector('[data-confirm-action]')?.click();
       } else if (!request && next) {
         stepStatus.textContent = 'The remaining steps changed. Review the amounts and confirm again.';
       }
-    } catch (err) { if (form.isConnected && turn === revision) { output.textContent = err.message; if (proposalRecovery) { const status = transactionPanel.querySelector('.tx-status'); if (status) status.textContent = `Could not check the chain. ${displayError(err)}. Try again.`; } } }
+    } catch (err) {
+      if (!form.isConnected || turn !== revision) return;
+      output.textContent = err.message;
+      const status = transactionPanel.querySelector('.tx-status');
+      if (request && next && status) {
+        continuation = undefined;
+        status.setAttribute('role', 'alert');
+        status.textContent = `Could not check the remaining steps. ${displayError(err)} Review in Honey to try again.`;
+        const stop = transactionPanel.querySelector('.signing-cancel');
+        stop.textContent = 'Close';
+        stop.onclick = () => { dismissSigningPanel(transactionPanel); transactionPanel.hidden = true; };
+      } else if (proposalRecovery && status) status.textContent = `Could not check the chain. ${displayError(err)}. Try again.`;
+    }
   });
 }
 const supportWikiLink = () => network === 'offline' ? '' : '<p class="note"><a class="textlink support-wiki-link" href="#/wiki/how-support-works">How support works</a></p>';

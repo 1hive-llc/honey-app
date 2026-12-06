@@ -1,7 +1,12 @@
 # Request links v1
 
 An agent posts an action summary in chat, followed by a link to the Honey app.
-The member reviews the action and approves each requested step in their wallet.
+The member reviews the remaining steps together in Honey and then approves
+them in their wallet. A wallet that reports atomic batch support on the
+connected chain can approve the whole proposal sequence together. Otherwise,
+Honey opens each wallet prompt after checking the previous receipt. The member
+can stop the remaining steps, and Honey asks for a fresh review if the plan,
+wallet or network changes or a check fails.
 
 ## Format
 
