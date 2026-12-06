@@ -20,7 +20,7 @@ const { FORUM_TEXT_LIMIT } = limits;
 const main = document.querySelector("#main");
 let appReady = false;
 let communityWrites = false;
-let fixtureTime;
+let fixtureTime, publicOrigin;
 const walletBinding = () => api(communityWrites && !signingAllowed ? 'wallet-binding' : 'signing-binding');
 let network = null, signingAllowed = false, walletGeneration = 0, boundChainId = null;
 const fixtureAccount = "0x3333333333333333333333333333333333333333";
@@ -41,6 +41,14 @@ const proposalLink = value => {
   if (typeof value !== 'string' || value.length > 2048) return null;
   try { const url = new URL(value); return ['https:', 'http:', 'ipfs:'].includes(url.protocol) ? value : null; } catch { return null; }
 };
+function privateProposalHost(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  if (host === 'localhost' || host === '[::1]') return true;
+  if (!/^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const [first, second] = host.split('.').map(Number);
+  return first === 127 || first === 10 || (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168);
+}
 const signaling = p => p && /^0+$/.test(String(p.requestedAmount));
 const short = (value) =>
   value ? value.slice(0, 8) + "…" + value.slice(-4) : "Unavailable";
@@ -1329,7 +1337,7 @@ function wireNewProposal(postId) {
     if (!form.isConnected || !post || !walletConnected || post.agent || post.deleted || post.author.toLowerCase() !== account.toLowerCase()) return;
     form.elements.title.value = post.title.slice(0,160);
     form.elements.source.value = 'external'; form.elements.source.onchange();
-    form.elements.link.value = `${location.origin}/#/forum/post/${postId}`;
+    form.elements.link.value = (publicOrigin ?? location.origin) + '/' + forumIdHref(postId);
   }).catch(() => {});
   if (!postId && sessionAccount && walletConnected) api('proposal-draft').then(({draft}) => {
     if (draft && form.isConnected && !form.elements.title.value && !form.elements.description.value && draft.author.toLowerCase() === account.toLowerCase()) {
@@ -1553,9 +1561,15 @@ async function detail(id, supplied) {
   if (!d.metadata?.title && !list.length) list = (await api('proposals').catch(() => null))?.rows || [];
   const title = d.metadata?.title || titleFor(id);
   const fallback = {title, author:d.creator || p.submitter, createdAt:postDate(d.metadata?.createdAt), body:`Proposal #${id}`};
-  // Linked member posts supply the full text. An off-chain source stays a link.
-  const body = link && (!postId || discussion?.rows?.[0]?.id !== postId)
-    ? `<p><a href="${e(postId ? forumIdHref(postId) : link)}"${postId ? '' : ' target="_blank" rel="noopener noreferrer"'}>Proposal source${postId ? '' : ' ↗'}</a></p>` : '';
+  let body = '';
+  if (link) {
+    const url = new URL(link);
+    if (postId && discussion?.rows?.[0]?.id === postId) {
+      body = `<p><a href="${e(forumIdHref(postId))}">Proposal source</a></p>`;
+    } else if (!/^#\/forum\/post(?:\/|$)/i.test(url.hash) && !privateProposalHost(url.hostname)) {
+      body = `<p><a href="${e(link)}" target="_blank" rel="noopener noreferrer">Proposal source ↗</a></p>`;
+    }
+  }
   lastRead.set(`${network}:${id}`, {d});
   return itemView(isSignal ? 'signaling' : 'funding', fallback, discussion, {side, before:success, body});
 }
@@ -3156,7 +3170,7 @@ async function readForumPost(id, page = 1) {
 }
 async function linkedDiscussion(kind, id, supplied, preferred) {
   if (supplied?.rows?.[0]) return supplied;
-  if (network === 'offline') return null;
+  if (network === 'offline') return preferred ? readForumPost(preferred).catch(() => null) : null;
   const result = await api(`forum-links?kind=${kind}&id=${encodeURIComponent(id)}`).catch(() => null);
   const candidates = [...new Set([preferred, ...(result?.rows || []).map(row => row.id)])].filter(id => /^[a-f0-9-]{36}$/i.test(id));
   for (const candidate of candidates) {
@@ -3364,6 +3378,7 @@ async function startApp() {
     const data = await api('networks');
     if (data.networks?.length !== 1 || data.networks[0].id !== data.selected || !['offline','deployment'].includes(data.selected)) throw Error('Could not verify the configured DAO.');
     network = data.selected;
+    publicOrigin = data.publicOrigin;
     fixtureTime = network === 'offline' && Number.isFinite(data.fixtureTime) ? data.fixtureTime : undefined;
     communityWrites = data.communityWrites === true;
     account = disconnectedAccount();
