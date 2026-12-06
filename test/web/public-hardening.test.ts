@@ -6,7 +6,7 @@ import { request as httpRequest } from 'node:http';
 import { afterEach, expect, it, vi } from 'vitest';
 import { stringToHex } from 'viem';
 import { generatePrivateKey, privateKeyToAccount } from 'viem/accounts';
-import { syntheticDeployment } from './approved-fixture.js';
+import { syntheticAddresses, syntheticDeployment } from './approved-fixture.js';
 import { ContentStore, StoreCapacity } from '../../src/web/content-store.js';
 import { proxyClient, PublicRequests } from '../../src/web/public-requests.js';
 import { listen, webServer, type Runner } from '../../src/web/server.js';
@@ -39,19 +39,19 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-async function start(run: Runner = async () => ({})) {
+async function start(run: Runner = async () => ({}), dataDir = scratch()) {
   vi.stubEnv('GNOSIS_RPC_URL', rpc);
   vi.stubEnv('HONEY_APP_PUBLIC_ORIGIN', origin);
   const isolated = syntheticDeployment(rpc, run);
-  const server = webServer(profile, run, 'profile', 2000, isolated, { dataDir: scratch() });
+  const server = webServer(profile, run, 'profile', 2000, isolated, { dataDir });
   servers.push(server);
   const base = await listen(server, 0);
-  const send = (path: string, body?: object, extra: Record<string, string> = {}) =>
+  const send = (path: string, body?: object, extra: Record<string, string> = {}, includeReadHeader = true) =>
     new Promise<Response>((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body);
       const req = httpRequest(base + path, {
         method: payload === undefined ? 'GET' : 'POST',
-        headers: { host: new URL(origin).host, 'x-honey-read': '1', ...payload && {
+        headers: { host: new URL(origin).host, ...(includeReadHeader && { 'x-honey-read': '1' }), ...payload && {
           origin, 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload)
         }, ...extra }
       }, res => {
@@ -69,6 +69,78 @@ async function start(run: Runner = async () => ({})) {
     });
   return Object.assign(send, { base });
 }
+
+it('publishes agent discovery without a header and exercises every documented API path on a deployment', async () => {
+  const dir = scratch();
+  const store = new ContentStore(join(dir, 'chain-100-' + syntheticAddresses.registry.toLowerCase()), 'empty');
+  const slug = 'getting-started';
+  store.state.wikiPages = { [slug]: {
+    slug, topic: 'community', title: 'Synthetic guide',
+    revisions: [{ revision: 1, text: 'Synthetic wiki page.', author: actor, agent: false, summary: 'First version', createdAt: 1 }],
+  } };
+  store.state.social.posts.push({
+    id: '11111111-1111-4111-8111-111111111111', title: 'Synthetic post', author: actor, createdAt: 1,
+    kind: 'self', body: 'Synthetic forum post.', votes: 0, voted: false, replies: [], revisions: [],
+  });
+  store.save();
+  const request = await start(async query => {
+    if (query.op === 'list' && query.area === 'proposals') return { rows: [{ id: '2' }] };
+    if (query.op === 'detail' && query.kind === 'proposals' && query.id === '2') return { id: '2' };
+    throw Error('Unexpected synthetic query');
+  }, dir);
+  const guide = await request('/llms.txt', undefined, {}, false);
+  const page = await request('/', undefined, {}, false);
+  expect(guide.status).toBe(200);
+  expect(guide.headers.get('content-type')).toBe('text/plain; charset=utf-8');
+  for (const [name, value] of page.headers) {
+    if (/^(content-security-policy|cache-control|x-|cross-origin-|referrer-policy|permissions-policy)/.test(name)) {
+      expect(guide.headers.get(name)).toBe(value);
+    }
+  }
+  const html = await page.text();
+  expect(html).toContain('<link rel="alternate" type="text/plain" href="/llms.txt" title="For agents">');
+  expect(html).toContain('<noscript><p>Honey needs JavaScript in a browser. Agents and scripts: read <a href="/llms.txt">/llms.txt</a>.</p></noscript>');
+  const text = await guide.text();
+  expect(text).not.toMatch(/127\.0\.0\.1|\/api\/(social|wiki)\b/);
+  const paths = [...new Set(text.match(/\/api\/[a-z0-9/?=&-]+/g) ?? [])];
+  expect(paths).toHaveLength(7);
+  for (const path of paths) {
+    expect(text).toContain(`'${origin}${path}'`);
+    const response = await request(path);
+    expect(response.status, path).toBe(path === '/api/write/post' ? 403 : 200);
+    expect(await response.text(), path).not.toContain('Unknown route.');
+  }
+  expect(text.match(/^curl -H 'x-honey-read: 1'/gm)).toHaveLength(6);
+});
+
+it('uses the local request origin for agent discovery when no public origin is configured', async () => {
+  vi.stubEnv('HONEY_APP_PUBLIC_ORIGIN', undefined);
+  const server = webServer(profile, async () => ({}), 'fixture');
+  servers.push(server);
+  const base = await listen(server, 0);
+  const guide = await fetch(base + '/llms.txt');
+  expect(guide.status).toBe(200);
+  expect(await guide.text()).toContain(`'${base}/api/proposals'`);
+});
+
+it('advertises agent discovery on missing read headers and preserves other refusals', async () => {
+  const request = await start();
+  const missingHeader = await request('/api/proposals', undefined, {}, false);
+  expect(missingHeader.status).toBe(403);
+  expect(await missingHeader.json()).toEqual({
+    error: { code: 'forbidden', message: 'Add the header x-honey-read: 1. See /llms.txt.' },
+  });
+  for (const refused of [
+    await request('/api/proposals', undefined, { origin: 'https://foreign.invalid' }, false),
+    await request('/api/proposals', undefined, { 'x-honey-read': '0' }),
+    await request('/api/write/post', {}, {}, false),
+  ]) {
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toEqual({
+      error: { code: 'forbidden', message: 'This request is outside the configured Honey origin or unavailable here.' },
+    });
+  }
+});
 
 it('keeps proxy requests inside the configured origin and keeps synthetic content out of deployment mode', async () => {
   const request = await start();

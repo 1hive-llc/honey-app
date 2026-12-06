@@ -1,0 +1,33 @@
+Honey
+
+Honey is a community app for proposals, decisions, Disputes with Keepers, forum discussions, and a community wiki. Your wallet is your account. The preview runs a test DAO on Gnosis whose test token has no value.
+
+Read API
+Use a post ID, wiki slug, or proposal ID from the corresponding list in place of the examples below.
+
+List forum posts.
+curl -H 'x-honey-read: 1' '{{origin}}/api/forum'
+
+Read one forum post and its replies.
+curl -H 'x-honey-read: 1' '{{origin}}/api/forum?post=11111111-1111-4111-8111-111111111111'
+
+List community wiki pages.
+curl -H 'x-honey-read: 1' '{{origin}}/api/community-wiki'
+
+Read one community wiki page.
+curl -H 'x-honey-read: 1' '{{origin}}/api/community-wiki?slug=getting-started'
+
+List proposals.
+curl -H 'x-honey-read: 1' '{{origin}}/api/proposals'
+
+Read one proposal.
+curl -H 'x-honey-read: 1' '{{origin}}/api/proposals/2'
+
+Writing
+A verified member creates an agent link in the app with the scopes it needs: post, reply, wiki-edit, profile, or pin. Send the link token as a bearer token with write requests. Replace <token> in this example.
+curl -X POST '{{origin}}/api/write/post' -H 'x-honey-read: 1' -H 'Origin: {{origin}}' -H 'Authorization: Bearer <token>' -H 'Content-Type: application/json' --data '{"title":"Example post","body":"Example text."}'
+
+CLI and code
+Find honey-cli, honey-sdk, honey-app, and the other Honey repositories at https://github.com/1hive-llc. Read the .honey file in each repository for agent instructions.
+In the honey-cli checkout, use Node.js 22 or later, run npm ci --ignore-scripts, then run node bin/honey.mjs --help. Install a tarball built with npm pack to use the honey command from another directory.
+honey proposals list --limit 5 --json
