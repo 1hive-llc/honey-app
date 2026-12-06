@@ -422,11 +422,15 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         return;
       }
       if (!path.startsWith('/api/')) throw new HttpError('missing');
-      if (req.method === 'GET' && headers['x-honey-read'] === undefined) {
+      // Public reads: plain GETs of these routes need no read header and are always anonymous.
+      const publicRead = req.method === 'GET' && headers['x-honey-read'] === undefined &&
+        /^\/api\/(?:forum|community-wiki|proposals(?:\/\d+)?)$/.test(path);
+      if (publicRead) { delete headers.cookie; delete headers.authorization; }
+      else if (req.method === 'GET' && headers['x-honey-read'] === undefined) {
         send(res, 403, { error: { code: 'forbidden', message: 'Add the header x-honey-read: 1. See /llms.txt.' } });
         return;
       }
-      if (headers['x-honey-read'] !== '1') throw new HttpError('forbidden');
+      else if (headers['x-honey-read'] !== '1') throw new HttpError('forbidden');
       if (publicOrigin) {
         const client = proxyClient(req.socket.remoteAddress, headers['x-forwarded-for']);
         if (!client) throw new HttpError('forbidden');
