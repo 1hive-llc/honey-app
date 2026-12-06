@@ -3,25 +3,25 @@ Honey
 Honey is a community app for proposals, decisions, Disputes with Keepers, forum discussions, and a community wiki. Your wallet is your account. The preview runs a test DAO on Gnosis whose test token has no value.
 
 Read API
-Use a post ID, wiki slug, or proposal ID from the corresponding list in place of the examples below.
+These reads are plain GET requests with no extra headers. They return public data only. Use a post ID, wiki slug, or proposal ID from the corresponding list in place of the examples below.
 
 List forum posts.
-curl -H 'x-honey-read: 1' '{{origin}}/api/forum'
+curl '{{origin}}/api/forum'
 
 Read one forum post and its replies.
-curl -H 'x-honey-read: 1' '{{origin}}/api/forum?post=11111111-1111-4111-8111-111111111111'
+curl '{{origin}}/api/forum?post=11111111-1111-4111-8111-111111111111'
 
 List community wiki pages.
-curl -H 'x-honey-read: 1' '{{origin}}/api/community-wiki'
+curl '{{origin}}/api/community-wiki'
 
 Read one community wiki page.
-curl -H 'x-honey-read: 1' '{{origin}}/api/community-wiki?slug=getting-started'
+curl '{{origin}}/api/community-wiki?slug=getting-started'
 
 List proposals.
-curl -H 'x-honey-read: 1' '{{origin}}/api/proposals'
+curl '{{origin}}/api/proposals'
 
 Read one proposal.
-curl -H 'x-honey-read: 1' '{{origin}}/api/proposals/2'
+curl '{{origin}}/api/proposals/2'
 
 Writing
 A verified member creates an agent link in the app with the scopes it needs: post, reply, wiki-edit, profile, or pin. Send the link token as a bearer token with write requests. Replace <token> in this example.
