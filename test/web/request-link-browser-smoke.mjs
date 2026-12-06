@@ -95,3 +95,188 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     await page.getByRole('button', {name:'Cancel', exact:true}).click();
   }
 });
+
+const token = {symbol:'DEMOHNY', decimals:18};
+const ten = '10000000000000000000', twelve = '12000000000000000000';
+const create = {kind:'conviction.addSignalingProposal'};
+const deposit = {kind:'agreement.approveAndStake', amount:ten};
+const manager = {kind:'agreement.allowCollateralManager', amount:ten};
+const intents = [deposit, manager, create];
+const hashes = ['11', '22', '33'].map(byte => '0x' + byte.repeat(32));
+const targets = ['11', '22', '44'].map(byte => '0x' + byte.repeat(20));
+const proposal = request('proposal.create', {title:'Fixture proposal', link:'https://example.test/topic', amount:'0', stable:false});
+const labels = ['Deposit 10 DEMOHNY', 'Allow the Agreement to use 10 DEMOHNY as a deposit', 'Create signaling proposal'];
+
+for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 'network changed', 'account changed', 'atomic']) {
+  await withSyntheticBrowser({}, async ({page, open}) => {
+    page.setDefaultTimeout(8_000);
+    let mined = 0;
+    const checked = [];
+    const reviewed = Promise.withResolvers(), releaseReceipt = Promise.withResolvers();
+    const calls = () => intents.slice(mined).map((intent, offset) => ({
+      intent: scenario === 'amount changed' && mined && intent === manager ? {...intent, amount:twelve} : intent,
+      to:targets[mined + offset], data:'0x0' + (mined + offset + 1),
+    }));
+    const transaction = (call, step) => ({
+      ...call, from:actor, value:'0', deployment:'test-dao', chainId:100,
+      contract:['Honey', 'AgreementStaking', 'ConvictionVoting'][step],
+      ...(step < 2 && {fundingIntent:create}),
+      simulation:{status:'success', blockNumber:'1', blockHash},
+    });
+    await page.exposeFunction('mineFixture', () => { mined++; });
+    await page.addInitScript(({actor, blockHash, hashes, atomic}) => {
+      const listeners = new Map();
+      window.fixture = {sent:[], batches:[], chain:'0x64', account:actor};
+      const fixture = window.fixture;
+      fixture.switchChain = chain => {
+        fixture.chain = chain;
+        listeners.get('chainChanged')?.(chain);
+      };
+      fixture.switchAccount = account => {
+        fixture.account = account;
+        listeners.get('accountsChanged')?.([account]);
+      };
+      window.ethereum = {
+        on(name, fn) { listeners.set(name, fn); },
+        async request({method, params}) {
+          if (method === 'eth_accounts') return [fixture.account];
+          if (method === 'eth_chainId') return fixture.chain;
+          if (method === 'eth_getBlockByNumber') return {hash:blockHash};
+          if (method === 'wallet_getCapabilities') return {'0x64':atomic ? {atomic:{status:'supported'}} : {}};
+          if (method === 'eth_sendTransaction') {
+            fixture.sent.push(params[0]);
+            return new Promise(resolve => { fixture.approve = () => resolve(hashes[fixture.sent.length - 1]); });
+          }
+          if (method === 'eth_getTransactionReceipt') {
+            await window.mineFixture();
+            return {transactionHash:params[0], blockNumber:'0x2', status:'0x1'};
+          }
+          if (method === 'wallet_sendCalls') {
+            fixture.batches.push(params[0]);
+            return new Promise(resolve => { fixture.approve = () => resolve({id:'fixture-batch'}); });
+          }
+          if (method === 'wallet_getCallsStatus') return {
+            id:params[0], chainId:'0x64', atomic:true, status:200,
+            receipts:[{transactionHash:hashes[0], status:'0x1'}],
+          };
+          throw Error('Unexpected wallet request: ' + method);
+        },
+      };
+    }, {actor, blockHash, hashes, atomic:scenario === 'atomic'});
+    await page.route('**/api/**', async route => {
+      const path = new URL(route.request().url()).pathname.slice(5);
+      const input = route.request().postDataJSON();
+      let json;
+      if (path === 'networks') json = {selected:'deployment', networks:[{id:'deployment'}]};
+      else if (path === 'signing-binding') json = {allowed:true, chainId:100, checkpoint:{blockNumber:1, blockHash}};
+      else if (path === 'auth/session') json = {account:actor};
+      else if (path === 'proposal-config') json = {creationStatus:'ready', token};
+      else if (path === 'wallet-balance') json = {balanceRaw:'20000000000000000000', token};
+      else if (path === 'index-status') json = {};
+      else if (path === 'preview/proposal-create') {
+        if (scenario === 'cancel' && mined === 1) await releaseReceipt.promise;
+        const remaining = calls();
+        json = {
+          step:['stake', 'manager', 'proposal'][mined], collateralRaw:ten,
+          sequence:remaining.map(({intent, to}) => ({...intent, to})),
+          tx:{...transaction(remaining[0], mined), calls:remaining},
+        };
+      } else if (path === 'signing-check') {
+        const remaining = calls();
+        const tx = transaction(remaining[0], mined);
+        assert.deepEqual(input.intent, tx.intent);
+        json = {tx, simulation:tx.simulation, calls:remaining};
+      } else if (path === 'signing-receipt') {
+        checked.push(input);
+        if (checked.length === 1) reviewed.resolve();
+        if (checked.length === 1 && ['check failed', 'network changed', 'account changed'].includes(scenario)) {
+          await releaseReceipt.promise;
+          if (scenario === 'check failed') {
+            return route.fulfill({status:400, json:{error:{message:'The receipt could not be verified.'}}});
+          }
+        }
+        json = {hash:input.hash, block:'2', ...(input.intent.kind === create.kind && {proposalId:'42'})};
+      }
+      if (json) await route.fulfill({json});
+      else await route.fallback();
+    });
+
+    await open(proposal);
+    await page.getByRole('button', {name:'Review in Honey'}).click();
+    const dialog = page.getByRole('dialog', {name:'Confirmation'});
+    const start = dialog.getByRole('button', {name:'Start wallet confirmation'});
+    const status = dialog.locator('.tx-status');
+    const wallet = () => page.evaluate(() => ({sent:window.fixture.sent, batches:window.fixture.batches}));
+    const approve = () => page.evaluate(() => window.fixture.approve());
+    for (const label of labels) await dialog.getByText(label, {exact:true}).waitFor();
+    assert.deepEqual(await wallet(), {sent:[], batches:[]});
+    await dialog.getByText(scenario === 'atomic' ? '1 wallet confirmation' : '3 wallet confirmations', {exact:true}).waitFor();
+    await start.click();
+
+    if (scenario === 'atomic') {
+      await status.getByText('Approve all the listed steps in your wallet.', {exact:true}).waitFor();
+      const batch = {
+        version:'2.0.0', chainId:'0x64', from:actor, atomicRequired:true,
+        calls:targets.map((to, index) => ({to, data:'0x0' + (index + 1), value:'0x0'})),
+      };
+      assert.deepEqual(await wallet(), {sent:[], batches:[batch]});
+      await approve();
+      await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
+      assert.deepEqual(checked, intents.map(intent => ({
+        from:actor, intent, ...(intent !== create && {fundingIntent:create}), walletBatch:true, hash:hashes[0],
+      })));
+      assert.deepEqual(await wallet(), {sent:[], batches:[batch]});
+      return;
+    }
+
+    await status.getByText('Step 1 of 3: deposit 10 DEMOHNY. Approve it in your wallet.', {exact:true}).waitFor();
+    await approve();
+    if (['cancel', 'check failed', 'network changed', 'account changed'].includes(scenario)) {
+      await reviewed.promise;
+      if (scenario === 'cancel') {
+        await status.getByText('Step confirmed. Preparing the next step…', {exact:true}).waitFor();
+        await dialog.getByRole('button', {name:'Stop remaining steps'}).click();
+      } else if (scenario === 'network changed') {
+        await page.evaluate(() => window.fixture.switchChain('0x27d8'));
+      } else if (scenario === 'account changed') {
+        await page.evaluate(account => window.fixture.switchAccount(account), other);
+      }
+      releaseReceipt.resolve();
+      if (scenario === 'cancel') {
+        await status.getByText('Remaining steps stopped. Review in Honey to continue.', {exact:true}).waitFor();
+        await dialog.getByRole('button', {name:'Done', exact:true}).click();
+        await page.getByRole('button', {name:'Review in Honey'}).click();
+        await start.waitFor();
+        await dialog.getByText('2 wallet confirmations remaining', {exact:true}).waitFor();
+      } else if (scenario === 'check failed') {
+        await status.getByText('The receipt could not be verified.', {exact:true}).waitFor();
+        await dialog.getByRole('button', {name:'Check confirmation again'}).waitFor();
+      } else if (scenario === 'network changed') {
+        await status.getByText('The wallet network changed. Switch back and review the request again.', {exact:true}).waitFor();
+      } else {
+        await status.getByText('The connected account changed. Reconnect and review the request again.', {exact:true}).waitFor();
+      }
+      assert.equal((await wallet()).sent.length, 1);
+      return;
+    }
+    if (scenario === 'amount changed') {
+      await status.getByText('The amount changed. The updated step is “Allow the Agreement to use 12 DEMOHNY as a deposit”. Review the remaining steps to continue.', {exact:true}).waitFor();
+      await dialog.getByText('2 wallet confirmations remaining', {exact:true}).waitFor();
+      assert.equal((await wallet()).sent.length, 1);
+      await start.click();
+    }
+    await status.getByText(`Step 2 of 3: allow the Agreement to use ${scenario === 'amount changed' ? 12 : 10} DEMOHNY as a deposit. Approve it in your wallet.`, {exact:true}).waitFor();
+    assert.equal(checked.length, 1);
+    await approve();
+    await status.getByText('Step 3 of 3: create signaling proposal. Approve it in your wallet.', {exact:true}).waitFor();
+    assert.equal(checked.length, 2);
+    await approve();
+    await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
+    assert.deepEqual((await wallet()).sent.map(tx => tx.to), targets);
+    assert.deepEqual((await wallet()).batches, []);
+    assert.deepEqual(checked.map(({intent, hash}) => [intent, hash]), [
+      [deposit, hashes[0]], [scenario === 'amount changed' ? {...manager, amount:twelve} : manager, hashes[1]], [create, hashes[2]],
+    ]);
+  });
+}
+console.log('PASS: request review, sequential progress, changed amount, cancellation, failed check, network and account changes, atomic batch');

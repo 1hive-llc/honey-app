@@ -121,21 +121,23 @@ export async function trackReceipt(provider, hash, from, {status, timeout = 1200
   throw Error('Confirmation timed out. Check your wallet before retrying.');
 }
 
-export async function walletBatchMode(provider, from, chainId) {
-  if (chainId !== 100) return false;
+export async function walletBatchMode(provider, from, chainId, { atomicOnly = false } = {}) {
+  if (!atomicOnly && chainId !== 100) return false;
+  const chain = '0x' + chainId.toString(16);
   try {
-    const capabilities = await provider.request({method:'wallet_getCapabilities',params:[from,['0x64']]});
-    const entry = capabilities?.['0x64'];
+    const capabilities = await provider.request({method:'wallet_getCapabilities',params:[from,[chain]]});
+    const entry = capabilities?.[chain];
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false;
-    return entry.atomic?.status === 'supported' ? 'atomic' : 'sequential';
+    return entry.atomic?.status === 'supported' ? 'atomic' : atomicOnly ? false : 'sequential';
   } catch { return false; }
 }
 
-export async function trackWalletBatch(provider, id) {
+export async function trackWalletBatch(provider, id, { chainId = 100, atomicRequired = false } = {}) {
   const started = Date.now();
   while (Date.now() - started < 120000) {
     const result = await provider.request({method:'wallet_getCallsStatus',params:[id]});
-    if (result.id !== id || BigInt(result.chainId) !== 100n) throw Error('The wallet returned a different transaction group.');
+    if (result.id !== id || BigInt(result.chainId) !== BigInt(chainId)) throw Error('The wallet returned a different transaction group.');
+    if (result.status === 200 && atomicRequired && result.atomic !== true) throw Error('The wallet did not confirm that it completed the steps together. Check your wallet activity.');
     if (result.status === 200 && typeof result.atomic === 'boolean' && result.receipts?.length &&
         result.receipts.every(r => r.status === '0x1' && /^0x[0-9a-f]{64}$/i.test(r.transactionHash))) return result.receipts;
     if (result.status !== 100) {
