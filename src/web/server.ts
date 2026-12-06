@@ -34,6 +34,7 @@ const longForumWrites = new Set(['/api/write/post', '/api/write/reply', '/api/wr
 const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
   [path, readFileSync(new URL('./app' + path, import.meta.url))]));
 appFiles.set('/amount.js', readFileSync(new URL(import.meta.resolve('@1hive/honey-sdk/format-amount'))));
+const llmsTemplate = readFileSync(new URL('./llms.txt', import.meta.url), 'utf8');
 const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
 const apiHeaders = {
   'Cache-Control': 'no-store',
@@ -402,6 +403,12 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (req.method !== 'GET' && req.method !== 'POST') throw new HttpError('method');
       if (req.method === 'GET' && (headers['transfer-encoding'] || Number(headers['content-length'] || 0) !== 0)) throw new HttpError('invalid');
       const path = url.pathname === '/' ? '/index.html' : url.pathname;
+      if (path === '/llms.txt') {
+        if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
+        res.writeHead(200, { ...apiHeaders, 'Content-Type': 'text/plain; charset=utf-8' })
+          .end(llmsTemplate.replaceAll('{{origin}}', () => origin));
+        return;
+      }
       if (['/disputes', '/staking'].includes(path)) {
         if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
         res.writeHead(302, {...apiHeaders, Location:'/#/disputes'}).end();
@@ -415,6 +422,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         return;
       }
       if (!path.startsWith('/api/')) throw new HttpError('missing');
+      if (req.method === 'GET' && headers['x-honey-read'] === undefined) {
+        send(res, 403, { error: { code: 'forbidden', message: 'Add the header x-honey-read: 1. See /llms.txt.' } });
+        return;
+      }
       if (headers['x-honey-read'] !== '1') throw new HttpError('forbidden');
       if (publicOrigin) {
         const client = proxyClient(req.socket.remoteAddress, headers['x-forwarded-for']);
