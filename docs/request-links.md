@@ -1,0 +1,59 @@
+# Request links v1
+
+An agent posts an action summary in chat, followed by a link to the Honey app.
+The member reviews the action and approves each requested step in their wallet.
+
+## Format
+
+Use `<app base URL>/#/request/<payload>`. Encode the UTF-8 bytes of
+`JSON.stringify(request)` as unpadded base64url. The encoded payload can be at
+most 2048 characters. The fragment is decoded in the browser. The app sends the
+action parameters to its existing preview endpoints only when the member asks
+to review the action with the expected wallet. Links carry parameters alone.
+
+The top-level keys, in encoder order, are `v`, `chainId`, `account`, optional
+`expires`, `action`, and `params`.
+
+- `v` is the number `1`.
+- `chainId` is a positive integer and must match the deployment.
+- `account` is the expected signer's lowercase or EIP-55 checksummed address.
+- `expires`, when supplied, is an integer Unix timestamp in seconds. The link
+  expires at that time.
+- `action` and `params` use the exact keys below. Unknown fields, wrong types,
+  and whitespace-only strings are invalid.
+
+| Action | Parameter keys in order |
+| --- | --- |
+| `proposal.create` | `title` (1–160 characters), `link` (HTTP, HTTPS or IPFS URL), `amount` (decimal string, zero for signaling), `stable` (literal `false`) |
+| `conviction.support` | `proposalId` (integer decimal string), `amount` (positive decimal string) |
+| `conviction.withdraw` | `proposalId` (integer decimal string), `amount` (positive decimal string) |
+| `decision.vote` | `voteId` (integer decimal string), `supports` (boolean) |
+
+Amounts are in token units with up to 18 decimal places, for example `"10"` or
+`"2.5"`. Use a leading zero for amounts below one and omit any redundant leading
+zeros. For a funding proposal, the expected signer is the beneficiary. The app
+checks the Agreement and deposit before presenting each proposal step.
+
+## Fixed test vectors
+
+Encoding is `JSON.stringify` of the object with keys in the order shown, then base64url without padding. Both repos must produce and accept exactly these strings.
+
+- **proposal.create valid**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","action":"proposal.create","params":{"title":"Fixture signaling proposal","link":"https://example.org/forum/1","amount":"0","stable":false}}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJhY3Rpb24iOiJwcm9wb3NhbC5jcmVhdGUiLCJwYXJhbXMiOnsidGl0bGUiOiJGaXh0dXJlIHNpZ25hbGluZyBwcm9wb3NhbCIsImxpbmsiOiJodHRwczovL2V4YW1wbGUub3JnL2ZvcnVtLzEiLCJhbW91bnQiOiIwIiwic3RhYmxlIjpmYWxzZX19`
+- **conviction.support valid**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","expires":4102444800,"action":"conviction.support","params":{"proposalId":"7","amount":"2.5"}}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJleHBpcmVzIjo0MTAyNDQ0ODAwLCJhY3Rpb24iOiJjb252aWN0aW9uLnN1cHBvcnQiLCJwYXJhbXMiOnsicHJvcG9zYWxJZCI6IjciLCJhbW91bnQiOiIyLjUifX0`
+- **conviction.withdraw valid**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","action":"conviction.withdraw","params":{"proposalId":"7","amount":"1"}}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJhY3Rpb24iOiJjb252aWN0aW9uLndpdGhkcmF3IiwicGFyYW1zIjp7InByb3Bvc2FsSWQiOiI3IiwiYW1vdW50IjoiMSJ9fQ`
+- **decision.vote valid**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","action":"decision.vote","params":{"voteId":"3","supports":true}}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJhY3Rpb24iOiJkZWNpc2lvbi52b3RlIiwicGFyYW1zIjp7InZvdGVJZCI6IjMiLCJzdXBwb3J0cyI6dHJ1ZX19`
+- **expired (refuse: expired)**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","expires":1000000000,"action":"decision.vote","params":{"voteId":"3","supports":false}}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJleHBpcmVzIjoxMDAwMDAwMDAwLCJhY3Rpb24iOiJkZWNpc2lvbi52b3RlIiwicGFyYW1zIjp7InZvdGVJZCI6IjMiLCJzdXBwb3J0cyI6ZmFsc2V9fQ`
+- **unknown key (refuse: invalid)**
+  - JSON: `{"v":1,"chainId":100,"account":"0x1111111111111111111111111111111111111111","action":"decision.vote","params":{"voteId":"3","supports":true},"calldata":"0x00"}`
+  - payload: `eyJ2IjoxLCJjaGFpbklkIjoxMDAsImFjY291bnQiOiIweDExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJhY3Rpb24iOiJkZWNpc2lvbi52b3RlIiwicGFyYW1zIjp7InZvdGVJZCI6IjMiLCJzdXBwb3J0cyI6dHJ1ZX0sImNhbGxkYXRhIjoiMHgwMCJ9`
+- **oversized (refuse: too long)**: any payload longer than 2048 characters.
