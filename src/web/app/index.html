@@ -160,6 +160,15 @@
         </div>
       </div>
     </header>
+    <dialog id="walletconnect-dialog" aria-labelledby="walletconnect-title">
+      <h2 id="walletconnect-title">WalletConnect</h2>
+      <p role="status"></p>
+      <img alt="WalletConnect QR code" width="256" height="256" hidden>
+      <div class="walletconnect-actions">
+        <a class="btn btn-primary" hidden>Open wallet</a>
+        <button class="btn btn-quiet" type="button" autofocus>Cancel</button>
+      </div>
+    </dialog>
     <dialog id="search-dialog" aria-label="Search posts">
       <form method="dialog" role="search"><svg class="icon" aria-hidden="true"><use href="#lucide-search"></use></svg><input type="search" id="post-search" placeholder="Search posts" aria-label="Search posts" autocomplete="off"><button type="submit" aria-label="Close search" title="Close search"><svg class="icon" aria-hidden="true"><use href="#lucide-x"></use></svg></button></form>
       <div id="search-results" aria-live="polite"></div>

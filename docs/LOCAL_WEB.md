@@ -37,3 +37,18 @@ across restarts. For a local HTTPS reverse proxy, set `HONEY_APP_PUBLIC_ORIGIN`
 to the exact HTTPS origin and forward one client IP from loopback. When
 configured, `HONEY_APP_MODERATORS` lists comma-delimited member addresses
 whose moderation calls also require verified standing.
+
+## WalletConnect
+
+Set `HONEY_WALLETCONNECT_PROJECT_ID` to enable WalletConnect for deployments
+with wallet sign-in or actions. Use the public Honey origin in the
+WalletConnect project settings and in `HONEY_APP_PUBLIC_ORIGIN`.
+
+Choose **Sign in**, then **WalletConnect**. Scan the QR code with your wallet
+app or choose **Open wallet** on a phone. Approve sign-in and transaction
+requests in the wallet. Sign out in Honey to end the WalletConnect session.
+
+When a project ID is configured, the server builds the pinned provider and
+QR dependency into an in-memory module at startup. The browser loads it
+on demand from Honey. Production installs can use
+`npm ci --omit=dev --ignore-scripts`.
