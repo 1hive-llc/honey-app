@@ -106,11 +106,11 @@ it('publishes agent discovery without a header and exercises every documented AP
   expect(paths).toHaveLength(7);
   for (const path of paths) {
     expect(text).toContain(`'${origin}${path}'`);
-    const response = await request(path);
+    const response = await request(path, undefined, {}, path === '/api/write/post');
     expect(response.status, path).toBe(path === '/api/write/post' ? 403 : 200);
     expect(await response.text(), path).not.toContain('Unknown route.');
   }
-  expect(text.match(/^curl -H 'x-honey-read: 1'/gm)).toHaveLength(6);
+  expect(text.match(/^curl '/gm)).toHaveLength(6);
 });
 
 it('uses the local request origin for agent discovery when no public origin is configured', async () => {
@@ -125,7 +125,7 @@ it('uses the local request origin for agent discovery when no public origin is c
 
 it('advertises agent discovery on missing read headers and preserves other refusals', async () => {
   const request = await start();
-  const missingHeader = await request('/api/proposals', undefined, {}, false);
+  const missingHeader = await request('/api/networks', undefined, {}, false);
   expect(missingHeader.status).toBe(403);
   expect(await missingHeader.json()).toEqual({
     error: { code: 'forbidden', message: 'Add the header x-honey-read: 1. See /llms.txt.' },
@@ -140,6 +140,43 @@ it('advertises agent discovery on missing read headers and preserves other refus
       error: { code: 'forbidden', message: 'This request is outside the configured Honey origin or unavailable here.' },
     });
   }
+});
+
+it('serves public reads without the read header, anonymously and inside the same origin and budget rules', async () => {
+  const request = await start(async query => {
+    if (query.op === 'list' && query.area === 'proposals') return { rows: [] };
+    if (query.op === 'detail' && query.kind === 'proposals' && query.id === '2') return { id: '2' };
+    throw Error('Unexpected synthetic query');
+  });
+  const account = privateKeyToAccount(generatePrivateKey());
+  const { nonce, message } = await (await request('/api/auth/challenge', { address: account.address })).json();
+  const signedIn = await request('/api/auth/sign-in', { nonce, signature: await account.signMessage({ message }) });
+  const cookie = signedIn.headers.get('set-cookie')!.split(';')[0]!;
+  expect(await (await request('/api/community-wiki', undefined, { cookie })).json()).toMatchObject({ account: account.address });
+  for (const path of ['/api/forum', '/api/community-wiki']) {
+    const response = await request(path, undefined, { cookie, 'sec-fetch-site': 'none' }, false);
+    expect(response.status, path).toBe(200);
+    expect(await response.json(), path).toMatchObject({ account: null });
+  }
+  for (const path of ['/api/proposals', '/api/proposals/2']) {
+    expect((await request(path, undefined, { cookie }, false)).status, path).toBe(200);
+  }
+  for (const path of ['/api/networks', '/api/auth/session', '/api/votes', '/api/proposals/abc', '/api/forum/x', '/api/community-profile']) {
+    const refused = await request(path, undefined, { cookie }, false);
+    expect(refused.status, path).toBe(403);
+    expect(await refused.json(), path).toEqual({
+      error: { code: 'forbidden', message: 'Add the header x-honey-read: 1. See /llms.txt.' },
+    });
+  }
+  for (const headers of [{ 'sec-fetch-site': 'cross-site' }, { 'sec-fetch-site': 'same-site' }, { origin: 'https://foreign.invalid' },
+    { 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' }]) {
+    expect((await request('/api/forum', undefined, headers as Record<string, string>, false)).status).toBe(403);
+  }
+  expect((await request('/api/forum', {}, {}, false)).status).toBe(403);
+  vi.spyOn(Date, 'now').mockReturnValue(120_000);
+  const forwarded = { 'x-forwarded-for': '192.0.2.9' };
+  for (let i = 0; i < 240; i++) expect((await request('/api/proposals/2', undefined, forwarded, false)).status).toBe(200);
+  expect((await request('/api/forum', undefined, forwarded, false)).status).toBe(429);
 });
 
 it('keeps proxy requests inside the configured origin and keeps synthetic content out of deployment mode', async () => {
