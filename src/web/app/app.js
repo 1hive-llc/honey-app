@@ -16,6 +16,7 @@ import { renderWiki } from "./wiki.js";
 import { renderSocial } from "./social.js";
 import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityPresentation } from "./identity.js";
 import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL } from "./wallet.js";
+import { pairWalletConnect, walletConnectAdapter } from './walletconnect.js';
 const { FORUM_TEXT_LIMIT } = limits;
 const main = document.querySelector("#main");
 let appReady = false;
@@ -165,6 +166,9 @@ const otherOptions = document.querySelector('#wallet-other-options');
 const announced = new Map();
 let connecting = false, deploymentValidated = false, unsupportedBatchProvider;
 let walletSwitchTarget = null;
+let walletConnectProjectId, walletConnectProvider, walletConnectCleanup;
+let pairingWallet = false;
+const walletConnectDialog = document.querySelector('#walletconnect-dialog');
 function walletIcon(wallet) {
   // Embedded images are loaded as images; extension markup and remote URLs are never inserted.
   if (/^data:image\/(?:png|jpeg|webp|gif|svg\+xml);base64,[a-z0-9+/=]+$/i.test(wallet?.icon || '')) {
@@ -178,31 +182,127 @@ function walletIcon(wallet) {
 }
 function drawWallets() {
   options.replaceChildren(); otherOptions.replaceChildren();
-  for (const [id, wallet] of announced) {
+  const wallets = [...announced.values()];
+  if (walletConnectProjectId && window.ethereum && !wallets.some(wallet => wallet.provider === window.ethereum)) {
+    wallets.push({ name: 'Browser wallet', provider: window.ethereum });
+  }
+  for (const wallet of wallets) {
     const makeButton = () => {
       const button = document.createElement('button'); button.type = 'button'; button.className = 'btn btn-quiet';
       button.append(walletIcon(wallet)); const name = document.createElement('span'); name.textContent = wallet.name; button.append(name);
-      button.onclick = () => selectProvider(id); return button;
+      button.onclick = () => selectProvider(wallet); return button;
     };
     options.append(makeButton());
     if (wallet.provider !== provider) otherOptions.append(makeButton());
   }
+  if (walletConnectProjectId) {
+    const makeButton = () => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'btn btn-quiet';
+      button.append(walletIcon(), 'WalletConnect');
+      button.onclick = connectWalletConnect;
+      return button;
+    };
+    options.append(makeButton());
+    if (!walletConnectProvider) otherOptions.append(makeButton());
+  }
   document.querySelector('#wallet-change').hidden = !otherOptions.childElementCount;
 }
-async function selectProvider(id) {
-  const next = announced.get(id)?.provider;
-  if (!next || connecting) return;
-  options.hidden = true; walletButton.setAttribute('aria-expanded', 'false');
-  otherOptions.hidden = true; walletMenu.open = false;
+function useWalletProvider(next) {
+  provider?.removeListener?.('accountsChanged', accountsChanged);
+  provider?.removeListener?.('chainChanged', chainChanged);
+  provider = next;
+  provider?.on?.('accountsChanged', accountsChanged);
+  provider?.on?.('chainChanged', chainChanged);
+}
+function hideWalletOptions() {
+  options.hidden = true;
+  walletButton.setAttribute('aria-expanded', 'false');
+  otherOptions.hidden = true;
+  walletMenu.open = false;
+}
+function showWalletConnectError(message) {
+  walletConnectMessage.textContent = message;
+  walletConnectError.hidden = false;
+  walletConnectLive.textContent = message;
+}
+async function connectWalletConnect() {
+  if (connecting || pairingWallet) return;
+  pairingWallet = true;
+  walletConnectError.hidden = true;
+  hideWalletOptions();
+  try {
+    const paired = await pairWalletConnect(walletConnectDialog, {
+      projectId: walletConnectProjectId, origin: publicOrigin ?? location.origin, chainId: boundChainId,
+    });
+    if (!paired) return;
+    const adapter = walletConnectAdapter(paired, message => {
+      if (walletConnectProvider === adapter) void leaveWalletConnect(message, { notifyWallet: false });
+    });
+    try {
+      await walletConnectCleanup;
+      await clearSession();
+    } catch (error) {
+      void adapter.disconnect();
+      throw error;
+    }
+    walletConnectProvider = adapter;
+    useWalletProvider(adapter);
+    walletGeneration++;
+    invalidatePreviews();
+    walletConnected = false;
+    account = disconnectedAccount();
+    walletChain = null;
+    walletHeader();
+    await connectWallet();
+  } catch (error) {
+    showWalletConnectError(displayError(error));
+  } finally {
+    pairingWallet = false;
+    (walletConnected ? walletAccount : walletButton).focus();
+  }
+}
+async function leaveWalletConnect(message, { notifyWallet = true } = {}) {
+  const selected = walletConnectProvider;
+  if (!selected) return;
+  walletConnectProvider = null;
+  useWalletProvider(window.ethereum);
+  walletGeneration++;
+  const hadPreview = invalidatePreviews(message);
+  walletConnected = false;
+  account = disconnectedAccount();
+  walletChain = null;
+  deploymentValidated = false;
+  walletMenu.open = false;
+  try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
+  walletStatus.textContent = message;
+  walletHeader();
+  if (!hadPreview) void render();
+  const signOut = clearSession().catch(() => { walletStatus.textContent = 'Could not end your Honey sign-in. Try reconnecting.'; });
+  const disconnect = selected.disconnect().then(ended => {
+    if (!ended && notifyWallet && provider === window.ethereum && !walletConnected) {
+      walletStatus.textContent = 'WalletConnect could not reach your wallet to sign out. End the session in your wallet.';
+    }
+  });
+  walletConnectCleanup = signOut;
+  await Promise.all([signOut, disconnect]);
+}
+async function selectProvider(wallet) {
+  const next = wallet?.provider;
+  if (!next || connecting || pairingWallet) return;
+  hideWalletOptions();
+  if (walletConnectProvider) void leaveWalletConnect('');
+  await walletConnectCleanup;
+  if (connecting || pairingWallet) return;
   if (next !== provider) {
-    provider?.removeListener?.('accountsChanged', accountsChanged); provider?.removeListener?.('chainChanged', chainChanged);
-    provider = next; provider.on?.('accountsChanged', accountsChanged); provider.on?.('chainChanged', chainChanged);
+    useWalletProvider(next);
     walletGeneration++; const hadPreview = invalidatePreviews();
     walletConnected = false; account = disconnectedAccount(); walletChain = null;
     try { await clearSession(); } catch { walletStatus.textContent = 'Could not end the session.'; return; }
     walletHeader(); if (!hadPreview) render();
   }
-  try { const rdns = announced.get(id)?.rdns; if (rdns) localStorage.setItem('honey-wallet-rdns', rdns); } catch {}
+  try { if (wallet.rdns) localStorage.setItem('honey-wallet-rdns', wallet.rdns); } catch {}
   await connectWallet();
 }
 window.addEventListener('eip6963:announceProvider', event => {
@@ -211,9 +311,8 @@ window.addEventListener('eip6963:announceProvider', event => {
   announced.set(info.uuid, { name: info.name, rdns: typeof info.rdns === 'string' ? info.rdns : '', icon: typeof info.icon === 'string' ? info.icon : '', provider: candidate });
   let preferred = false;
   try { preferred = !!info.rdns && localStorage.getItem('honey-wallet-rdns') === info.rdns; } catch {}
-  if (preferred && !connecting && !walletConnected && candidate !== provider) {
-    provider?.removeListener?.('accountsChanged', accountsChanged); provider?.removeListener?.('chainChanged', chainChanged);
-    provider = candidate; provider.on?.('accountsChanged', accountsChanged); provider.on?.('chainChanged', chainChanged);
+  if (preferred && !connecting && !pairingWallet && !walletConnectProvider && !walletConnected && candidate !== provider) {
+    useWalletProvider(candidate);
     walletGeneration++;
     if (appReady) void restoreSession(network).then(() => { if (walletConnected) render(); });
   }
@@ -283,8 +382,10 @@ function walletHeader() {
 async function connectWallet() {
   if (connecting) return;
   connecting = true; walletButton.disabled = true; walletConnectError.hidden = true; walletStatus.textContent = ''; walletPhase('Check wallet…');
+  const selected = provider;
+  const remote = selected && selected === walletConnectProvider;
   try {
-    const selected = provider;
+    await walletConnectCleanup;
     let current = walletGeneration;
     if (!(signingAllowed || communityWrites)) throw Error('Writes require a configured and verified deployment.');
     if (!selected) throw Error('No wallet found. Install or unlock a browser wallet to connect.');
@@ -308,6 +409,11 @@ async function connectWallet() {
         walletSwitchTarget = '0x' + binding.chainId.toString(16);
         try {
           await switchNetwork(selected, binding, { addGnosis: true });
+          if (remote) {
+            const switched = await selected.request({method:'eth_accounts'});
+            if (!switched?.length) throw Error('Your wallet did not approve an account on the configured network.');
+            account = switched[0];
+          }
           chain = await selected.request({method:'eth_chainId'});
           if (BigInt(chain) !== BigInt(binding.chainId)) throw Error(switchMessage);
           walletChain = chain;
@@ -324,30 +430,34 @@ async function connectWallet() {
     }
     if (communityWrites && sessionAccount?.toLowerCase() !== account.toLowerCase()) { if (sessionAccount) await clearSession(); walletPhase('Sign in wallet…'); await signInWallet(); }
     walletConnected = true;
-    walletStatus.textContent = ''; walletHeader(); if (!document.querySelector('.tx:not([data-submitted])')) await render();
+    walletStatus.textContent = ''; walletHeader(); if (remote || !document.querySelector('.tx:not([data-submitted])')) await render();
   } catch (err) {
-    try { await clearSession(); } catch { /* Retry remains available if session cleanup fails. */ }
+    if (remote && walletConnectProvider === selected) void leaveWalletConnect('', { notifyWallet: false });
+    if (remote) await walletConnectCleanup;
+    else try { await clearSession(); } catch { /* Retry remains available if session cleanup fails. */ }
     walletConnected = false; account = disconnectedAccount(); walletChain = null; deploymentValidated = false;
     try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
     walletHeader(); await render();
-    const message = displayError(err);
-    walletConnectMessage.textContent = message;
-    walletConnectError.hidden = false;
-    walletConnectLive.textContent = message;
+    showWalletConnectError(displayError(err));
   }
   finally { connecting = false; walletButton.disabled = false; walletButton.textContent = 'Sign in'; if (walletConnected) walletConnectLive.textContent = 'Wallet connected'; }
 }
 document.addEventListener('click', event => { if (event.target.closest('[data-connect-wallet]')) walletButton.click(); });
 walletButton.onclick = async () => {
-  if (announced.size > 1) { options.hidden = !options.hidden; walletButton.setAttribute('aria-expanded', String(!options.hidden)); return; }
-  if (announced.size === 1) return selectProvider(announced.keys().next().value);
+  if (pairingWallet || connecting) return;
+  if (walletConnectProjectId || announced.size > 1) { options.hidden = !options.hidden; walletButton.setAttribute('aria-expanded', String(!options.hidden)); return; }
+  if (announced.size === 1) return selectProvider(announced.values().next().value);
   return connectWallet();
 };
-document.querySelector('#wallet-retry').onclick = () => { walletConnectError.hidden = true; void connectWallet(); };
+document.querySelector('#wallet-retry').onclick = () => {
+  walletConnectError.hidden = true;
+  if (walletConnectProjectId) walletButton.click();
+  else void connectWallet();
+};
 document.querySelector('#wallet-change').onclick = () => { otherOptions.hidden = !otherOptions.hidden; };
 document.querySelector('#wallet-copy').onclick = async () => { try { await navigator.clipboard.writeText(account); walletStatus.textContent = 'Address copied.'; } catch { walletStatus.textContent = 'Could not copy address.'; } };
 document.addEventListener('keydown', event => {
-  if (event.key !== 'Escape') return;
+  if (event.key !== 'Escape' || walletConnectDialog.open) return;
   if (!otherOptions.hidden) { otherOptions.hidden = true; document.querySelector('#wallet-change').focus(); }
   else if (walletMenu.open) { walletMenu.open = false; walletAccount.focus(); }
   else if (!options.hidden) { options.hidden = true; walletButton.setAttribute('aria-expanded', 'false'); walletButton.focus(); }
@@ -393,22 +503,31 @@ async function authorizeWrite(path, target) {
 }
 walletMenu.addEventListener('click', event => { if (event.target.closest('a')) walletMenu.open = false; });
 document.querySelector("#wallet-disconnect").onclick = async () => {
+  if (walletConnectProvider) {
+    await leaveWalletConnect('Wallet disconnected from this app.');
+    return;
+  }
   try { await clearSession(); } catch { walletStatus.textContent = 'Could not end the session. Try disconnecting again.'; return; }
   walletGeneration++; invalidatePreviews();
   walletConnected = false; account = disconnectedAccount(); walletChain = null; walletMenu.open = false;
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
   walletStatus.textContent = "Wallet disconnected from this app."; walletHeader(); render();
 };
-function invalidatePreviews() {
+function invalidatePreviews(message) {
   const boxes = document.querySelectorAll('.tx:not([data-submitted])');
   for (const box of boxes) {
-    box.markStale?.();
+    box.markStale?.(message);
   }
   return boxes.length > 0;
 }
 async function accountsChanged(accounts) {
   if (!appReady) return;
-  if (connecting) { if (account !== disconnectedAccount() && accounts[0]?.toLowerCase() !== account.toLowerCase()) walletGeneration++; return; }
+  if (connecting) { if (!(walletConnectProvider && walletSwitchTarget) && account !== disconnectedAccount() && accounts[0]?.toLowerCase() !== account.toLowerCase()) walletGeneration++; return; }
+  if (walletConnectProvider && accounts[0]?.toLowerCase() !== account.toLowerCase()) {
+    const message = accounts.length ? 'Your WalletConnect account changed. Reconnect to continue.' : 'WalletConnect disconnected. Reconnect to continue.';
+    void leaveWalletConnect(message, { notifyWallet: false });
+    return;
+  }
   if (walletConnected && accounts[0]?.toLowerCase() === account.toLowerCase()) { walletGeneration++; invalidatePreviews(); walletHeader(); return; }
   walletGeneration++;
   const hadPreview = invalidatePreviews();
@@ -784,7 +903,24 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     catch (err) { state.textContent = `Could not update the details. ${displayError(err)}. Try again.`; }
     finally { rebuilding = false; refresh.disabled = false; }
   }; body.append(refresh);
-  box.markStale = () => { if (submittedHash) return; header.textContent = "Details have changed"; state.textContent = STALE_REFUSAL; button.hidden = true; button.disabled = true; refresh.hidden = false; };
+  box.markStale = message => {
+    if (submittedHash) return;
+    header.textContent = 'Details have changed';
+    state.textContent = message || STALE_REFUSAL;
+    button.hidden = true;
+    button.disabled = !message;
+    refresh.hidden = false;
+    if (message) {
+      refresh.textContent = 'Reconnect wallet';
+      refresh.onclick = () => {
+        dismissSigningPanel(target);
+        target.replaceChildren();
+        target.hidden = true;
+        walletButton.click();
+        walletButton.focus();
+      };
+    }
+  };
   const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn signing-cancel"; cancel.textContent = "Cancel"; cancel.onclick = () => { if ((button.disabled || box.dataset.submitted !== undefined) && box.dataset.complete === undefined) { target.classList.add('signing-panel-closed'); signingIndicator.textContent = 'Confirmation pending'; signingIndicator.hidden = false; return; } dismissSigningPanel(target); const panel = box.closest('#case-actions-panel'); target.hidden = true; if (panel && !panel.querySelector('#case-actions-controls button')) panel.hidden = true; }; body.append(cancel);
   box.append(body); target.append(box);
   const wasClosed = activeSigningPanel === transactionPanel && transactionPanel.classList.contains('signing-panel-closed') && transactionPanel.dataset.continuing === 'true';
@@ -988,7 +1124,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           let sent;
           try { sent = await provider.request({method:'wallet_sendCalls',params:[{version:'2.0.0',chainId:'0x64',from:tx.from,atomicRequired:tx.batch === 'atomic',calls:tx.calls.map(({to,data}) => ({to,data,value:'0x0'}))}]}); }
           catch (error) {
-            if (error?.code === 4001) throw error;
+            if (error?.code === 4001 || error?.walletConnectEnded) throw error;
             if ([4200,-32601].includes(error?.code)) {
               unsupportedBatchProvider = provider;
               button.disabled = false;
@@ -1145,7 +1281,9 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         const still = form && form.dataset.proposalId === String(tx.intent?.proposalId ?? '') && /^\d+$/.test(form.dataset.current || '') ? formatAmount(form.dataset.current, {decimals:Number(form.dataset.decimals),symbol:form.dataset.symbol}).text : '';
         state.textContent = `Nothing has changed. ${still && still !== 'Unavailable' ? `Your support here is still ${still} and your` : 'Your'} tokens are in your wallet. You can try again.`;
       }
-      if (!submittedHash && (err.message === STALE_REFUSAL || previewGeneration !== walletGeneration)) box.markStale();
+      if (!submittedHash && (err.message === STALE_REFUSAL || previewGeneration !== walletGeneration)) {
+        box.markStale(err.walletConnectEnded ? reason : undefined);
+      }
       else {
         button.hidden = false;
         button.disabled = false;
@@ -3572,6 +3710,7 @@ async function startApp() {
     if (data.networks?.length !== 1 || data.networks[0].id !== data.selected || !['offline','deployment'].includes(data.selected)) throw Error('Could not verify the configured DAO.');
     network = data.selected;
     publicOrigin = data.publicOrigin;
+    walletConnectProjectId = data.walletConnectProjectId;
     fixtureTime = network === 'offline' && Number.isFinite(data.fixtureTime) ? data.fixtureTime : undefined;
     communityWrites = data.communityWrites === true;
     account = disconnectedAccount();
