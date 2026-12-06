@@ -36,6 +36,18 @@ const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css',
 appFiles.set('/amount.js', readFileSync(new URL(import.meta.resolve('@1hive/honey-sdk/format-amount'))));
 const llmsTemplate = readFileSync(new URL('./llms.txt', import.meta.url), 'utf8');
 const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
+// Serve the browser-safe Keccak modules used to validate EIP-55 request accounts.
+const hashModule = new URL(import.meta.resolve('@noble/hashes/sha3'));
+const hashLicense = readFileSync(new URL('../LICENSE', hashModule), 'utf8');
+for (const file of ['sha3.js', '_u64.js', 'utils.js', 'crypto.js']) {
+  const source = readFileSync(new URL('./' + file, hashModule), 'utf8');
+  const path = '/request-hash/' + file;
+  appFiles.set(path, Buffer.from('/*!\n' + hashLicense + '*/\n' + source.replace("'@noble/hashes/crypto'", "'./crypto.js'")));
+  appMedia[path] = 'text/javascript';
+}
+const requestLinkModule = readFileSync(new URL('./app/request-link.js', import.meta.url), 'utf8');
+appFiles.set('/request-link.js', Buffer.from(requestLinkModule.replace("'@noble/hashes/sha3'", "'./request-hash/sha3.js'")));
+appMedia['/request-link.js'] = 'text/javascript';
 const apiHeaders = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -123,8 +135,9 @@ const hnyAmount = z.string().refine(s => {
   return match !== null && BigInt(match[1] + (match[2] || '').padEnd(18, '0')) < 2n ** 256n;
 });
 const zeroBeneficiary = '0x0000000000000000000000000000000000000000';
+// A 2048-character base64url request can carry up to 1536 bytes of JSON.
 const simulation = z.strictObject({ from: address, beneficiary: z.union([address,z.literal(zeroBeneficiary)]), title: z.string().trim().min(1).max(160),
-  link: z.string().trim().min(1).max(512), amount: hnyAmount, stable: z.boolean() }).refine(v => v.beneficiary !== zeroBeneficiary || (!v.stable && /^0(?:\.0+)?$/.test(v.amount)));
+  link: z.string().trim().min(1).max(1536), amount: hnyAmount, stable: z.boolean() }).refine(v => v.beneficiary !== zeroBeneficiary || (!v.stable && /^0(?:\.0+)?$/.test(v.amount)));
 const stake = z.strictObject({ account: address, target: hnyAmount, blockHash: z.string().regex(/^0x[a-fA-F0-9]{64}$/).optional() });
 
 const allowanceSnapshot = { account: address, blockHash: z.string().regex(/^0x[a-fA-F0-9]{64}$/).optional() };

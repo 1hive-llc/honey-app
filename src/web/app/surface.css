@@ -586,7 +586,7 @@ main:has(.journey-grid) .d-title h1 { font-size:32px; font-weight:700; }
 #main > .decision-callout.t-green { background:color-mix(in srgb,var(--green) 13%,var(--raised)); color:var(--green); }
 #main > .decision-callout.t-neutral { background:var(--raised); color:var(--ink); }
 #main > .decision-callout.t-rose { background:color-mix(in srgb,var(--rose) 13%,var(--raised)); color:var(--rose); }
-.signing-panel:is([data-source-id=support-result],[data-source-id=decision-result],[data-source-id=decision-execute-result],[data-source-id=execute-result]) .signing-cancel:not([hidden]) { display:block !important; }
+.signing-panel:is([data-request-review],[data-source-id=support-result],[data-source-id=decision-result],[data-source-id=decision-execute-result],[data-source-id=execute-result]) .signing-cancel:not([hidden]) { display:block !important; }
 .signing-panel:has(.journey-signing-body) { overflow:hidden; padding-bottom:0; }
 .journey-signing-body { display:flex; flex:1 1 auto; flex-direction:column; min-height:0; overflow:auto; overscroll-behavior:contain; }
 .journey-signing-body > p, .journey-signing-body > .support-preview { order:3; }
