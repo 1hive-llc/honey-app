@@ -19,7 +19,7 @@ export async function checkDeployment(provider, binding) {
   if (BigInt(chain) !== BigInt(binding.chainId)) throw Error(binding.chainId === 100 ? 'Switch your wallet to Gnosis.' : 'Switch your wallet to the configured network.');
   const mismatch = DEPLOYMENT_REFUSAL;
   let block;
-  try { block = await provider.request({ method: 'eth_getBlockByNumber', params: ['0x' + binding.checkpoint.blockNumber.toString(16), false] }); } catch { throw Error(mismatch); }
+  try { block = await provider.request({ method: 'eth_getBlockByNumber', params: ['0x' + binding.checkpoint.blockNumber.toString(16), false] }); } catch (error) { if (error?.walletConnectEnded) throw error; throw Error(mismatch); }
   if (!block?.hash || block.hash.toLowerCase() !== binding.checkpoint.blockHash.toLowerCase()) throw Error(mismatch);
 }
 export function guardBinding(binding, preview) {
@@ -91,7 +91,7 @@ export async function trackReceipt(provider, hash, from, {status, timeout = 1200
   while (Date.now() - started < timeout) {
     let receipt;
     try { receipt = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] }); }
-    catch { await new Promise(resolve => setTimeout(resolve, interval)); continue; }
+    catch (error) { if (error?.walletConnectEnded) throw error; await new Promise(resolve => setTimeout(resolve, interval)); continue; }
     if (receipt) {
       if (BigInt(receipt.status) === 0n) {
         const error = Error('This transaction failed. Check the current amounts and try again.');
@@ -102,14 +102,14 @@ export async function trackReceipt(provider, hash, from, {status, timeout = 1200
       return receipt;
     }
     status({state:'confirming', hash});
-    if (!submitted) { try { submitted = await provider.request({ method: 'eth_getTransactionByHash', params: [hash] }); } catch { /* Retry until confirmation or timeout. */ } }
+    if (!submitted) { try { submitted = await provider.request({ method: 'eth_getTransactionByHash', params: [hash] }); } catch (error) { if (error?.walletConnectEnded) throw error; /* Retry until confirmation or timeout. */ } }
     if (submitted?.nonce != null) {
       let count;
-      try { count = await provider.request({ method: 'eth_getTransactionCount', params: [from, 'latest'] }); } catch { /* Retry until confirmation or timeout. */ }
+      try { count = await provider.request({ method: 'eth_getTransactionCount', params: [from, 'latest'] }); } catch (error) { if (error?.walletConnectEnded) throw error; /* Retry until confirmation or timeout. */ }
       if (count != null && BigInt(count) > BigInt(submitted.nonce)) {
         // The receipt can appear between the first lookup and the nonce read.
         let mined;
-        try { mined = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] }); } catch { await new Promise(resolve => setTimeout(resolve, interval)); continue; }
+        try { mined = await provider.request({ method: 'eth_getTransactionReceipt', params: [hash] }); } catch (error) { if (error?.walletConnectEnded) throw error; await new Promise(resolve => setTimeout(resolve, interval)); continue; }
         if (mined) continue;
         const error = Error('Transaction was replaced or cancelled. Check your wallet before retrying.');
         error.finished = true;

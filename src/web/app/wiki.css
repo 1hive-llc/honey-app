@@ -398,3 +398,20 @@ html[data-theme="light"] :is(.wprose,.community-prose) a {color:#16588a}
 .wallet-connect-error { position:absolute; z-index:70; top:calc(100% + 8px); right:0; width:220px; max-width:calc(100vw - 32px); padding:12px; box-sizing:border-box; border:1px solid var(--line-strong); border-radius:10px; background:var(--raised); color:var(--ink); box-shadow:0 8px 24px #0004; font-size:13px; line-height:1.5; }
 .wallet-connect-error[hidden] { display:none; }
 .wallet-connect-error button { display:block; margin-top:8px; color:var(--blue); }
+
+#walletconnect-dialog {
+  box-sizing: border-box;
+  width: min(340px, calc(100% - 32px));
+  max-height: calc(100% - 32px);
+  padding: 20px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--raised);
+  color: var(--ink);
+}
+#walletconnect-dialog::backdrop { background: #0008; }
+#walletconnect-dialog h2 { margin: 0; }
+#walletconnect-dialog p { margin: 8px 0 16px; }
+#walletconnect-dialog img { display: block; max-width: 100%; height: auto; margin: 0 auto 16px; }
+#walletconnect-dialog [hidden] { display: none; }
+.walletconnect-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }

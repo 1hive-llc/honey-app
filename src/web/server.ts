@@ -26,16 +26,17 @@ import type { Query } from './queries.js';
 import { buildJoin, buildStandingChallenge, createWikiFixture, participants } from './wiki-fixture.js';
 import { buildAttest, buildLinkAgent, buildChallengeLink, createSocialFixture } from './social-fixture.js';
 import { FORUM_TEXT_LIMIT } from './limits.js';
+import { walletConnectAssets, walletConnectCsp, walletConnectPath } from './walletconnect-assets.js';
 
 // A JSON string can use six bytes per UTF-16 code unit, plus the other fields.
 const forumBodyBytes = 6 * FORUM_TEXT_LIMIT + 16 * 1024;
 const longForumWrites = new Set(['/api/write/post', '/api/write/reply', '/api/write/edit-post', '/api/write/draft', '/api/write/proposal-post']);
 
-const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
+const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/walletconnect.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
   [path, readFileSync(new URL('./app' + path, import.meta.url))]));
 appFiles.set('/amount.js', readFileSync(new URL(import.meta.resolve('@1hive/honey-sdk/format-amount'))));
 const llmsTemplate = readFileSync(new URL('./llms.txt', import.meta.url), 'utf8');
-const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
+const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/walletconnect.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
 // Serve the browser-safe Keccak modules used to validate EIP-55 request accounts.
 const hashModule = new URL(import.meta.resolve('@noble/hashes/sha3'));
 const hashLicense = readFileSync(new URL('../LICENSE', hashModule), 'utf8');
@@ -360,6 +361,11 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   if (binding && binding.deployment.chainId !== isolated?.profile.chainId) throw Error('Deployment profile chain mismatch.');
   const verified = Boolean(binding && checkpoint);
   const canSign = verified && (binding?.deployment.label === 'test-dao' || binding?.deployment.label === 'local-fork');
+  const walletConnectProjectId = process.env.HONEY_WALLETCONNECT_PROJECT_ID?.trim();
+  const walletConnect = walletConnectProjectId ? walletConnectAssets() : undefined;
+  const appCsp = walletConnect
+    ? apiHeaders['Content-Security-Policy'].replace("connect-src 'self'", walletConnectCsp)
+    : apiHeaders['Content-Security-Policy'];
   let publicOrigin: string | undefined;
   if (process.env.HONEY_APP_PUBLIC_ORIGIN) {
     let configured: URL;
@@ -427,11 +433,21 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         res.writeHead(302, {...apiHeaders, Location:'/#/disputes'}).end();
         return;
       }
+      if (path === walletConnectPath && walletConnect) {
+        if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
+        const compressed = /(?:^|,)\s*br(?:\s*;\s*q=(?:1(?:\.0*)?|0\.\d*[1-9]\d*))?\s*(?:,|$)/i.test(headers['accept-encoding'] ?? '');
+        const body = compressed ? walletConnect.brotli : walletConnect.script;
+        res.writeHead(200, {
+          ...apiHeaders, 'Content-Type': 'text/javascript; charset=utf-8', 'Content-Length': body.length,
+          Vary: 'Accept-Encoding', ...(compressed && { 'Content-Encoding': 'br' }),
+        }).end(body);
+        return;
+      }
       const assets = appFiles;
       const types = appMedia;
       if (assets.has(path)) {
         if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
-        res.writeHead(200, { ...apiHeaders, 'Content-Type': types[path] + '; charset=utf-8' }).end(assets.get(path));
+        res.writeHead(200, { ...apiHeaders, ...(path === '/index.html' && { 'Content-Security-Policy': appCsp }), 'Content-Type': types[path] + '; charset=utf-8' }).end(assets.get(path));
         return;
       }
       if (!path.startsWith('/api/')) throw new HttpError('missing');
@@ -476,6 +492,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           selected, communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
           networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }],
           ...(publicOrigin && { publicOrigin }),
+          ...(walletConnectProjectId && { walletConnectProjectId }),
           ...(fixtureStore && options?.fixtureTime !== undefined && { fixtureTime: options.fixtureTime }),
         });
         return;
