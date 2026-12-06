@@ -93,6 +93,7 @@ it('keeps proxy requests inside the configured origin and keeps synthetic conten
     expect((await request(path, body)).status).toBe(403);
   }
   expect(await (await request('/api/identity-actors')).json()).toEqual({ actors: null });
+  expect(await (await request('/api/networks')).json()).toMatchObject({ publicOrigin: origin });
   expect(await (await request('/api/signing-binding')).json()).not.toHaveProperty('rpcUrl');
 });
 

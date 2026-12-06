@@ -447,6 +447,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         send(res, 200, {
           selected, communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
           networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }],
+          ...(publicOrigin && { publicOrigin }),
           ...(fixtureStore && options?.fixtureTime !== undefined && { fixtureTime: options.fixtureTime }),
         });
         return;
