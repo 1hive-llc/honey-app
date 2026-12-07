@@ -77,6 +77,7 @@ const errors = {
   'wrong-chain': [502, 'The app reached a different network. Check your network and try again.'],
   'support-balance': [422, 'Your wallet holds less than the support amount. Enter a smaller amount.'],
   'simulation': [422, 'This action could not go through. Check your balance and the action details, then try again.'],
+  'cancellation-not-ready': [422, 'This proposal could not be cancelled. Check that it is still open and you are using the wallet that submitted it.'],
   'execution-not-ready': [422, 'This proposal cannot be executed on the selected local network.'],
   'case-action-not-ready': [422, 'This Disputes action is not available for the current case.'],
   'appeal-not-ready': [422, 'A current, linked appeal window could not be verified.'],
@@ -838,6 +839,21 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           }
           send(res, 200, result);
         }
+        return;
+      }
+      if (path === '/api/preview/conviction-cancel' && req.method === 'POST' && !url.search) {
+        if (headers.origin !== origin) throw new HttpError('forbidden');
+        if (!binding || !canSign) throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
+        const input = z.strictObject({id, account:address}).safeParse(await readBody(req));
+        if (!input.success) throw new HttpError('invalid');
+        const {id:proposalId, account} = input.data;
+        if (BigInt(proposalId) === 1n) throw new HttpError('cancellation-not-ready');
+        const intent = {kind:'conviction.cancel', proposalId};
+        const checked = await checkWebIntent(binding, account, intent).catch(() => {
+          throw new HttpError('cancellation-not-ready');
+        });
+        const {from, to, data, value, deployment, contract, simulation} = checked;
+        send(res, 200, {tx:{from, to, data, value, deployment, contract, intent, simulation, chainId:binding.deployment.chainId}});
         return;
       }
       if (path === '/api/preview/proposal-create' && req.method === 'POST' && !url.search) {
