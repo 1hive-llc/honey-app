@@ -298,6 +298,40 @@ it('answers oversized POST headers immediately and closes a connection with an u
   expect(response).toEqual({status:413,connection:'close'});
 });
 
+it('only prepares a simulated Conviction Voting cancellation for a valid same-origin request', async () => {
+  const request = await start();
+  const path = '/api/preview/conviction-cancel';
+  const body = {id:'7', account:actor};
+  const intent = {kind:'conviction.cancel', proposalId:'7'} as const;
+  const checked = {
+    deployment:'test-dao', from:actor, to:syntheticAddresses.conviction, data:'0x01', value:'0',
+    contract:'ConvictionVoting', method:'cancelProposal', intent,
+    simulation:{status:'success', blockNumber:'42', blockHash:`0x${'ab'.repeat(32)}`, gas:'42000'},
+  } as const;
+  const check = vi.spyOn(signing, 'checkWebIntent').mockResolvedValueOnce(checked)
+    .mockRejectedValueOnce(Error('Synthetic revert with private RPC diagnostics'));
+  expect((await request(path, body, {origin:'https://wrong.invalid'})).status).toBe(403);
+  expect((await request(path, {...body, data:'0x01'})).status).toBe(400);
+  expect((await request(path, {...body, id:'1'})).status).toBe(422);
+  expect(check).not.toHaveBeenCalled();
+  const preview = await request(path, body);
+  expect(preview.status).toBe(200);
+  expect(await preview.json()).toMatchObject({tx:{
+    chainId:100, from:actor, to:syntheticAddresses.conviction, intent, simulation:checked.simulation,
+  }});
+  expect(check).toHaveBeenCalledWith(expect.objectContaining({
+    deployment:expect.objectContaining({contracts:expect.objectContaining({
+      ConvictionVoting:expect.objectContaining({address:syntheticAddresses.conviction}),
+    })}),
+  }), actor, intent);
+  const refused = await request(path, body);
+  expect(refused.status).toBe(422);
+  expect(await refused.json()).toEqual({error:{
+    code:'cancellation-not-ready',
+    message:'This proposal could not be cancelled. Check that it is still open and you are using the wallet that submitted it.',
+  }});
+});
+
 it('charges receipt-triggered publication against the draft author across client IPs', async () => {
   const request = await start();
   const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now);

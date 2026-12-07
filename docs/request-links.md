@@ -4,9 +4,10 @@ An agent posts an action summary in chat, followed by a link to the Honey app.
 Honey opens the action's usual page with its signing panel already open.
 A proposal request fills in the title, source link, amount and type on the
 new proposal page. A support request shows the amount to add or withdraw on
-the proposal page. A vote request shows the requested choice on the Decision
-page. Request values are locked. **Edit** clears the request and opens the
-usual flow. The new proposal form keeps its prefilled values as editable fields.
+the proposal page. A cancellation request opens the cancellation review for the
+submitter of an open proposal. A vote request shows the requested choice on the
+Decision page. Request values are locked. **Edit** clears the request and opens
+the usual flow. The new proposal form keeps its prefilled values as editable fields.
 
 The signing panel shows what will change and checks the request, the connected
 account and the network. The wallet receives a transaction or batch only after
@@ -54,6 +55,7 @@ The top-level keys, in encoder order, are `v`, `chainId`, `account`, optional
 | `proposal.create` | `title` (1–160 characters), `link` (HTTP, HTTPS or IPFS URL), `amount` (decimal string, zero for signaling), `stable` (literal `false`) |
 | `conviction.support` | `proposalId` (integer decimal string), `amount` (positive decimal string) |
 | `conviction.withdraw` | `proposalId` (integer decimal string), `amount` (positive decimal string) |
+| `conviction.cancel` | `proposalId` (integer decimal string) |
 | `decision.vote` | `voteId` (integer decimal string), `supports` (boolean) |
 
 Amounts are in token units with up to 18 decimal places, for example `"10"` or
