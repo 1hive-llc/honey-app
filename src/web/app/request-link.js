@@ -47,7 +47,7 @@ export function requestWalletMismatch(request, account) {
   return account.toLowerCase() !== request.account.toLowerCase();
 }
 
-export function decodeRequestLink(payload, now = Date.now()) {
+export function parseRequestLink(payload) {
   const invalid = () => { throw Error(requestRefusal.invalid); };
   if (payload.length > 2048) throw Error(requestRefusal.tooLong);
   if (!/^[A-Za-z0-9_-]+$/.test(payload)) invalid();
@@ -87,6 +87,11 @@ export function decodeRequestLink(payload, now = Date.now()) {
     default:
       throw Error(requestRefusal.unsupported);
   }
+  return request;
+}
+
+export function decodeRequestLink(payload, now = Date.now()) {
+  const request = parseRequestLink(payload);
   if (requestExpired(request, now)) throw Error(requestRefusal.expired);
   return request;
 }
