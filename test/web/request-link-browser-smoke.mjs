@@ -2,22 +2,65 @@ import assert from 'node:assert/strict';
 import { actor, other, withSyntheticBrowser } from './fixture-browser-helper.mjs';
 
 const blockHash = '0x' + 'ab'.repeat(32);
+const transactionHash = '0x' + 'cd'.repeat(32);
+const agentMessage = "You can tell your agent it's done.";
 const request = (action, params, account = actor, chainId = 100) =>
   'request/' + Buffer.from(JSON.stringify({v:1, chainId, account, action, params})).toString('base64url');
 
+const proposalDetail = (title, token) => ({
+  metadata:{title},
+  data:{status:'Active', requestedAmount:'0', stakedTokens:'0', submitter:actor, beneficiary:actor},
+  tokens:{requested:token, support:token},
+});
+
+async function assertCompletion(page, destination, title, label, hash) {
+  const result = page.locator(`main[data-item-route="#/${destination}"]`);
+  const notice = page.locator('main > .notice').filter({hasText:agentMessage});
+  await page.waitForURL(`**/#/${destination}`);
+  await result.getByRole('heading', {level:1, name:title, exact:true}).waitFor();
+  await notice.getByText(label, {exact:true}).waitFor();
+  await notice.getByText(agentMessage, {exact:true}).waitFor();
+  const link = notice.getByRole('link', {name:hash, exact:true});
+  await link.waitFor();
+  assert.equal(await link.getAttribute('href'), 'https://gnosisscan.io/tx/' + hash);
+  assert.equal(await notice.evaluate(element => document.activeElement === element), true);
+  assert.equal(await page.getByRole('dialog', {name:'Confirmation'}).count(), 0);
+}
+
+async function assertCompletionHistory(page, destination, {reload = true} = {}) {
+  const pageHeading = page.locator(`main[data-item-route="#/${destination}"] h1`);
+  const notice = page.getByText(agentMessage, {exact:true});
+  if (reload) {
+    await page.reload();
+    await pageHeading.waitFor();
+    assert.equal(await notice.count(), 0);
+  }
+  await page.goBack();
+  await page.waitForURL('**/#/forum');
+  assert.equal(await page.getByRole('heading', {name:'Request from your agent'}).count(), 0);
+  await page.goForward();
+  await pageHeading.waitFor();
+  assert.equal(await notice.count(), 0);
+}
+
 await withSyntheticBrowser({}, async ({page, open}) => {
-  await page.addInitScript(({actor, blockHash}) => {
+  const releaseReceipt = Promise.withResolvers();
+  let leaveBeforeReceipt = false;
+  await page.addInitScript(({actor, blockHash, transactionHash}) => {
     window.walletMethods = [];
-    window.ethereum = { on() {}, request: async ({method}) => {
+    window.ethereum = { on() {}, request: async ({method, params}) => {
       window.walletMethods.push(method);
       if (method === 'eth_accounts') return [actor];
       if (method === 'eth_chainId') return '0x64';
       if (method === 'eth_getBlockByNumber') return {hash:blockHash};
+      if (method === 'eth_sendTransaction') return transactionHash;
+      if (method === 'eth_getTransactionReceipt') return {transactionHash:params[0], blockNumber:'0x2', status:'0x1'};
       throw Error('Unexpected wallet request: ' + method);
     }};
-  }, {actor, blockHash});
+  }, {actor, blockHash, transactionHash});
 
-  const previews = [];
+  const previews = [], checked = [];
+  let prepared;
   const token = { symbol:'HNY', decimals:18 };
   await page.route('**/api/**', async route => {
     const path = new URL(route.request().url()).pathname.slice(5);
@@ -26,19 +69,32 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     else if (path === 'signing-binding') json = {allowed:true, chainId:100, checkpoint:{blockNumber:1, blockHash}};
     else if (path === 'auth/session') json = {account:actor};
     else if (path === 'proposal-config') json = {creationStatus:'ready', token};
-    else if (path === 'decisions/3') json = {data:{voter:{state:'Absent'}, yea:'0', nay:'0'}, power:'1', token};
+    else if (path === 'proposals/7') json = proposalDetail('Fixture support proposal', token);
+    else if (path === 'decisions/3') json = {title:'Fixture Decision', data:{voter:{state:'Absent'}, yea:'0', nay:'0'}, power:'1', token};
     else if (path === 'index-status') json = {};
-    else if (path.startsWith('preview/')) {
+    else if (path === 'signing-check') {
+      assert.deepEqual(route.request().postDataJSON(), {from:actor, intent:prepared.intent});
+      json = {tx:prepared, simulation:prepared.simulation};
+    } else if (path === 'signing-receipt') {
+      const receipt = route.request().postDataJSON();
+      assert.deepEqual(receipt, {from:actor, intent:prepared.intent, hash:transactionHash});
+      checked.push(receipt.intent.kind);
+      if (leaveBeforeReceipt) await releaseReceipt.promise;
+      json = {hash:receipt.hash, block:'2'};
+    } else if (path.startsWith('preview/')) {
       const input = route.request().postDataJSON();
       previews.push({path, input});
       const intent = path === 'preview/decision-vote' ? {kind:'decision.vote', voteId:'3', supports:input.supports}
         : path === 'preview/proposal-create' ? {kind:'agreement.sign'}
-        : {kind:path.endsWith('withdraw') ? 'conviction.withdraw' : 'conviction.stake', proposalId:input.id};
+        : path.endsWith('withdraw')
+          ? {kind:'conviction.withdraw', proposalId:input.id, amount:'1000000000000000000'}
+          : {kind:'conviction.stake', proposalId:input.id, amount:'2500000000000000000'};
       const tx = {
         intent, from:actor, to:other, data:'0x01', value:'0', deployment:'test-dao', chainId:100,
         contract:path === 'preview/decision-vote' ? 'DecisionVoting' : path === 'preview/proposal-create' ? 'Agreement' : 'ConvictionVoting',
         simulation:{status:'success', blockNumber:'1', blockHash},
       };
+      prepared = tx;
       json = {tx};
       if (path === 'preview/proposal-create') Object.assign(json, {
         step:'sign', collateralRaw:'0', sequence:[{kind:'agreement.sign'}, {kind:'conviction.addSignalingProposal'}],
@@ -94,6 +150,37 @@ await withSyntheticBrowser({}, async ({page, open}) => {
       ['eth_accounts', 'eth_chainId', 'eth_getBlockByNumber']);
     await page.getByRole('button', {name:'Cancel', exact:true}).click();
   }
+
+  const confirm = async ({action, params}) => {
+    await open('forum');
+    await open(request(action, params));
+    await page.getByRole('button', {name:'Review in Honey'}).click();
+    await page.locator('[data-confirm-action]:visible').click();
+  };
+  for (const [index, destination, title, label] of [
+    [1, 'proposal/7', 'Fixture support proposal', 'Support added'],
+    [2, 'proposal/7', 'Fixture support proposal', 'Support lowered'],
+    [3, 'decisions/3', 'Fixture Decision', 'Vote recorded'],
+  ]) {
+    await confirm(cases[index]);
+    await assertCompletion(page, destination, title, label, transactionHash);
+    await assertCompletionHistory(page, destination);
+  }
+
+  leaveBeforeReceipt = true;
+  await Promise.all([
+    page.waitForRequest('**/api/signing-receipt'),
+    confirm(cases[1]),
+  ]);
+  await open('forum');
+  releaseReceipt.resolve();
+  await page.getByRole('dialog', {name:'Confirmation'}).getByRole('button', {name:'Done', exact:true}).waitFor();
+  assert.equal(new URL(page.url()).hash, '#/forum');
+  assert.equal(await page.getByText(agentMessage).count(), 0);
+  await open('proposal/7');
+  await page.locator('main[data-item-route="#/proposal/7"] h1').waitFor();
+  assert.equal(await page.getByText(agentMessage).count(), 0);
+  assert.deepEqual(checked, ['conviction.stake', 'conviction.withdraw', 'decision.vote', 'conviction.stake']);
 });
 
 const token = {symbol:'DEMOHNY', decimals:18};
@@ -171,6 +258,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
       else if (path === 'signing-binding') json = {allowed:true, chainId:100, checkpoint:{blockNumber:1, blockHash}};
       else if (path === 'auth/session') json = {account:actor};
       else if (path === 'proposal-config') json = {creationStatus:'ready', token};
+      else if (path === 'proposals/42') json = proposalDetail('Fixture proposal', token);
       else if (path === 'wallet-balance') json = {balanceRaw:'20000000000000000000', token};
       else if (path === 'index-status') json = {};
       else if (path === 'preview/proposal-create') {
@@ -201,6 +289,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
       else await route.fallback();
     });
 
+    await open('forum');
     await open(proposal);
     await page.getByRole('button', {name:'Review in Honey'}).click();
     const dialog = page.getByRole('dialog', {name:'Confirmation'});
@@ -221,11 +310,12 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
       };
       assert.deepEqual(await wallet(), {sent:[], batches:[batch]});
       await approve();
-      await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
+      await assertCompletion(page, 'proposal/42', 'Fixture proposal', 'Proposal created', hashes[0]);
       assert.deepEqual(checked, intents.map(intent => ({
         from:actor, intent, ...(intent !== create && {fundingIntent:create}), walletBatch:true, hash:hashes[0],
       })));
       assert.deepEqual(await wallet(), {sent:[], batches:[batch]});
+      await assertCompletionHistory(page, 'proposal/42', {reload:false});
       return;
     }
 
@@ -271,12 +361,13 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
     await status.getByText('Step 3 of 3: create signaling proposal. Approve it in your wallet.', {exact:true}).waitFor();
     assert.equal(checked.length, 2);
     await approve();
-    await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
+    await assertCompletion(page, 'proposal/42', 'Fixture proposal', 'Proposal created', hashes[2]);
     assert.deepEqual((await wallet()).sent.map(tx => tx.to), targets);
     assert.deepEqual((await wallet()).batches, []);
     assert.deepEqual(checked.map(({intent, hash}) => [intent, hash]), [
       [deposit, hashes[0]], [scenario === 'amount changed' ? {...manager, amount:twelve} : manager, hashes[1]], [create, hashes[2]],
     ]);
+    await assertCompletionHistory(page, 'proposal/42');
   });
 }
-console.log('PASS: request review, sequential progress, changed amount, cancellation, failed check, network and account changes, atomic batch');
+console.log('PASS: request review, sequential progress, changed amount, cancellation, failed check, network and account changes, atomic batch, result redirects, one-time confirmations, and leaving before verification');

@@ -3519,6 +3519,8 @@ function loadingView() {
   main.innerHTML = (title ? '<div class="head"><h1>' + title + '</h1></div>' : '') + (aside ? `<div class="grid loading-grid">${block}<aside class="skeleton" aria-hidden="true"><i></i><i></i></aside></div>` : block);
 }
 
+let requestConfirmation;
+
 function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusal, requestWalletMismatch }) {
   main.innerHTML = heading('Request from your agent', 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.');
   const section = document.createElement('section');
@@ -3612,6 +3614,19 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
   const complete = receipt => {
     const hash = receipt.hash;
     if (!section.isConnected || route !== location.hash || !/^0x[0-9a-f]{64}$/i.test(hash)) return;
+    const destination = decision ? `#/decisions/${params.voteId}`
+      : `#/proposal/${proposal ? receipt.proposalId : params.proposalId}`;
+    const labels = {
+      'proposal.create':'Proposal created',
+      'conviction.support':'Support added',
+      'conviction.withdraw':'Support lowered',
+      'decision.vote':'Vote recorded',
+    };
+    const notice = document.createElement('p');
+    notice.className = 'notice request-confirmation';
+    notice.tabIndex = -1;
+    const label = document.createElement('strong');
+    label.textContent = labels[action];
     const explorer = {100:'https://gnosisscan.io/tx/', 10200:'https://blockscout.chiadochain.net/tx/'}[request.chainId];
     const transaction = document.createElement(explorer ? 'a' : 'span');
     transaction.textContent = hash;
@@ -3619,9 +3634,11 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
       transaction.href = explorer + hash;
       transaction.target = '_blank'; transaction.rel = 'noopener noreferrer';
     }
-    const message = document.createElement('p');
+    const message = document.createElement('span');
     message.textContent = "You can tell your agent it's done.";
-    output.replaceChildren('Transaction confirmed. ', transaction, message);
+    notice.append(label, ' · ', transaction, document.createElement('br'), message);
+    requestConfirmation = { destination, notice };
+    location.replace(destination);
   };
 
   if (proposal) {
@@ -3688,6 +3705,7 @@ async function render() {
   const redirect = redirects[location.hash] || (legacyCases && `#/disputes/your-cases${legacyCases[1] || ''}`);
   if (redirect) location.replace(redirect);
   const route = redirect || location.hash;
+  if (requestConfirmation?.destination !== route) requestConfirmation = undefined;
   const turn = ++generation;
   main.onclick = null;
   delete main.dataset.itemRoute;
@@ -3855,6 +3873,13 @@ async function render() {
     else await wireKeeperCase(id, kind, () => turn === generation);
   } catch (err) {
     if (turn === generation) failure(err);
+  } finally {
+    if (turn === generation && route === location.hash && requestConfirmation?.destination === route) {
+      const { notice } = requestConfirmation;
+      requestConfirmation = undefined;
+      main.prepend(notice);
+      notice.focus();
+    }
   }
 }
 async function startApp() {
@@ -3912,6 +3937,10 @@ document.addEventListener('pointerdown', event => {
   if (!document.querySelector('#wallet-control').contains(event.target)) walletConnectError.hidden = true;
 });
 const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api), loadPosts: async () => recentFeed.size ? [...recentFeed.values()] : (await loadForumFeed(1, 'active')).posts});
+window.addEventListener('pagehide', () => {
+  requestConfirmation = undefined;
+  main.querySelector('.request-confirmation')?.remove();
+});
 window.addEventListener("hashchange", () => {
   if (activeSigningPanel?.hasAttribute('data-request-review') &&
       !activeSigningPanel.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])')) {
