@@ -4,8 +4,9 @@ import { actor, other, withSyntheticBrowser } from './fixture-browser-helper.mjs
 const blockHash = '0x' + 'ab'.repeat(32);
 const transactionHash = '0x' + 'cd'.repeat(32);
 const agentMessage = "You can tell your agent it's done.";
-const request = (action, params, account = actor, chainId = 100) =>
-  'request/' + Buffer.from(JSON.stringify({v:1, chainId, account, action, params})).toString('base64url');
+const agentNotice = 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.';
+const request = (action, params, account = actor, chainId = 100, expires) =>
+  'request/' + Buffer.from(JSON.stringify({v:1, chainId, account, expires, action, params})).toString('base64url');
 
 const proposalDetail = (title, token) => ({
   metadata:{title},
@@ -37,7 +38,7 @@ async function assertCompletionHistory(page, destination, {reload = true} = {}) 
   }
   await page.goBack();
   await page.waitForURL('**/#/forum');
-  assert.equal(await page.getByRole('heading', {name:'Request from your agent'}).count(), 0);
+  assert.equal(await page.getByText(agentNotice, {exact:true}).count(), 0);
   await page.goForward();
   await pageHeading.waitFor();
   assert.equal(await notice.count(), 0);
@@ -51,7 +52,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     window.ethereum = { on() {}, request: async ({method, params}) => {
       window.walletMethods.push(method);
       if (method === 'eth_accounts') return [actor];
-      if (method === 'eth_chainId') return '0x64';
+      if (method === 'eth_chainId') return sessionStorage.getItem('fixture-chain') || '0x64';
       if (method === 'eth_getBlockByNumber') return {hash:blockHash};
       if (method === 'eth_sendTransaction') return transactionHash;
       if (method === 'eth_getTransactionReceipt') return {transactionHash:params[0], blockNumber:'0x2', status:'0x1'};
@@ -70,7 +71,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     else if (path === 'auth/session') json = {account:actor};
     else if (path === 'proposal-config') json = {creationStatus:'ready', token};
     else if (path === 'proposals/7') json = proposalDetail('Fixture support proposal', token);
-    else if (path === 'decisions/3') json = {title:'Fixture Decision', data:{voter:{state:'Absent'}, yea:'0', nay:'0'}, power:'1', token};
+    else if (path === 'decisions/3') json = {title:'Fixture Decision', status:'Open', data:{voter:{state:'Absent', canVote:true}, yea:'0', nay:'0'}, power:'1', token};
     else if (path === 'index-status') json = {};
     else if (path === 'signing-check') {
       assert.deepEqual(route.request().postDataJSON(), {from:actor, intent:prepared.intent});
@@ -97,7 +98,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
       prepared = tx;
       json = {tx};
       if (path === 'preview/proposal-create') Object.assign(json, {
-        step:'sign', collateralRaw:'0', sequence:[{kind:'agreement.sign'}, {kind:'conviction.addSignalingProposal'}],
+        step:'sign', collateralRaw:'0', sequence:[{kind:'agreement.sign'}, {kind:'conviction.addProposal'}],
       });
       if (path.startsWith('preview/conviction-')) json.support = {
         accountBeforeRaw:'1000000000000000000', accountAfterRaw:path.endsWith('withdraw') ? '0' : '3500000000000000000',
@@ -108,54 +109,120 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     else await route.fallback();
   });
 
-  // Start with the restored wallet, then verify a different intended signer blocks preview.
-  await open(request('decision.vote', {voteId:'3', supports:true}, other));
-  await page.getByText('The connected wallet does not match the account in this request.', {exact:true}).waitFor();
-  assert.equal(await page.getByRole('button', {name:'Review in Honey'}).count(), 0);
-  assert.deepEqual(previews, []);
+  const dialog = page.getByRole('dialog', {name:'Confirmation'});
+  const confirmButton = dialog.locator('[data-confirm-action]');
+  const sent = () => page.evaluate(() => window.walletMethods.filter(method => method === 'eth_sendTransaction'));
+  const voteLink = {voteId:'3', supports:true};
+  const assertGuard = async copy => {
+    await page.waitForURL('**/#/decisions/3');
+    await dialog.getByText(copy, {exact:true}).waitFor();
+    await dialog.getByText(agentNotice, {exact:true}).waitFor();
+    assert.equal(await confirmButton.count(), 0);
+    assert.deepEqual(previews, []);
+    assert.deepEqual(await sent(), []);
+  };
+  await open(request('decision.vote', voteLink, other));
+  await assertGuard('The connected wallet does not match the account in this request.');
+  await dialog.getByRole('button', {name:'Connect wallet', exact:true}).waitFor();
 
-  await open(request('decision.vote', {voteId:'3', supports:true}, actor, 1));
-  await page.getByText('This request is for a different network.', {exact:true}).waitFor();
-  assert.deepEqual(previews, []);
+  await open(request('decision.vote', voteLink, actor, 1));
+  await assertGuard('This request is for a different network.');
+
+  await open(request('decision.vote', voteLink, actor, 100, 1000000000));
+  await assertGuard('This request link has expired.');
+  await dialog.getByRole('button', {name:'Edit', exact:true}).click();
+  await page.getByRole('button', {name:'Vote Yes', exact:true}).waitFor();
+  assert.equal(await dialog.count(), 0);
+  assert.equal(await page.getByText(agentNotice, {exact:true}).count(), 0);
+  assert.equal(await page.evaluate(() => history.state), null);
+
+  await page.evaluate(() => sessionStorage.setItem('fixture-chain', '0x1'));
+  await open(request('decision.vote', voteLink));
+  await page.waitForURL('**/#/decisions/3');
+  await page.reload();
+  await assertGuard('Switch your wallet to the configured network to review this request.');
+  await dialog.getByRole('button', {name:'Switch network', exact:true}).waitFor();
+  await page.evaluate(() => sessionStorage.removeItem('fixture-chain'));
+  await open('forum');
+  await page.reload();
+  await page.locator('#wallet-account').filter({visible:true}).waitFor();
 
   const title = '<img src=x onerror=alert(1)> & "Bees"';
   const link = 'https://example.test/topic?one=1&two=2';
   const cases = [
-    {action:'proposal.create', params:{title, link, amount:'0', stable:false}, path:'proposal-create',
-      input:{from:actor, title, link, amount:'0', stable:false, beneficiary:'0x'+'0'.repeat(40)}},
+    {action:'proposal.create', params:{title, link, amount:'10.5', stable:false}, path:'proposal-create',
+      route:'proposal/new', heading:'Funding proposal', reviewCopy:'Accept the Agreement',
+      input:{from:actor, title, link, amount:'10.5', stable:false, beneficiary:actor}},
     {action:'conviction.support', params:{proposalId:'7', amount:'2.5'}, path:'conviction-stake',
+      route:'proposal/7', heading:'Fixture support proposal', reviewCopy:'Support with 2.5 HNY',
       input:{id:'7', account:actor, amount:'2.5'}},
     {action:'conviction.withdraw', params:{proposalId:'7', amount:'1'}, path:'conviction-withdraw',
+      route:'proposal/7', heading:'Fixture support proposal', reviewCopy:'Remove all support',
       input:{id:'7', account:actor, amount:'1'}},
     {action:'decision.vote', params:{voteId:'3', supports:false}, path:'decision-vote',
+      route:'decisions/3', heading:'Fixture Decision', reviewCopy:'Vote No',
       input:{id:'3', account:actor, supports:false}},
   ];
-  for (const [index, {action, params, path, input}] of cases.entries()) {
+  for (const [index, fixture] of cases.entries()) {
+    const {action, params, path, input, route, heading, reviewCopy} = fixture;
     await open(request(action, params));
-    await page.getByRole('heading', {name:'Request from your agent'}).waitFor();
-    const review = page.getByRole('button', {name:'Review in Honey'});
-    await review.waitFor();
-    assert.equal(previews.length, index);
-    assert.equal(await page.locator('[data-confirm-action]:visible').count(), 0);
-    if (action === 'proposal.create') {
-      await page.getByRole('heading', {name:`Create '${title}'`, exact:true}).waitFor();
-      await page.getByText(link, {exact:true}).waitFor();
-      assert.equal(await page.locator('.request-details img').count(), 0);
-      assert.equal(await page.getByRole('link', {name:link, exact:true}).count(), 0);
-    }
-    await review.click();
-    await page.locator('[data-confirm-action]:visible').waitFor();
+    await page.waitForURL(`**/#/${route}`);
+    await page.getByRole('heading', {name:heading, level:1, exact:true}).waitFor();
+    await dialog.getByText(agentNotice, {exact:true}).waitFor();
+    await confirmButton.waitFor();
+    assert(await dialog.getByText(reviewCopy, {exact:true}).first().isVisible());
     assert.deepEqual(previews.slice(index), [{path:'preview/' + path, input}]);
-    assert.deepEqual(await page.evaluate(() => [...new Set(window.walletMethods)].sort()),
-      ['eth_accounts', 'eth_chainId', 'eth_getBlockByNumber']);
-    await page.getByRole('button', {name:'Cancel', exact:true}).click();
+    assert.deepEqual(await sent(), []);
+    if (action === 'proposal.create') {
+      const form = page.locator('#new-proposal');
+      assert.equal(await form.getByLabel('Title').inputValue(), title);
+      assert.equal(await form.getByLabel('Existing post URL').inputValue(), link);
+      assert.equal(await form.getByLabel('Requested amount').inputValue(), '10.5');
+      assert(await form.getByRole('radio', {name:/Funding/}).isChecked());
+      assert(await form.getByLabel('Title').isDisabled());
+      await dialog.getByText(link, {exact:true}).waitFor();
+      assert.equal(await dialog.locator('img').count(), 0);
+      assert.equal(await dialog.getByRole('link', {name:link, exact:true}).count(), 0);
+      await dialog.getByRole('button', {name:'Edit', exact:true}).click();
+      await form.getByRole('button', {name:'Create proposal', exact:true}).waitFor();
+      await form.getByLabel('Title').fill('Member edited title');
+      assert.equal(await form.getByLabel('Requested amount').inputValue(), '10.5');
+      assert.equal(await dialog.count(), 0);
+      assert.equal(await page.getByText(agentNotice, {exact:true}).count(), 0);
+    } else {
+      if ('amount' in params) {
+        const amount = page.getByLabel(path === 'conviction-withdraw' ? 'Support to withdraw (HNY)' : 'Support to add (HNY)');
+        assert.equal(await amount.inputValue(), params.amount);
+        assert(await amount.evaluate(input => input.readOnly));
+      } else {
+        await page.locator('main .decision-vote').getByText('Vote No', {exact:true}).waitFor();
+        assert.equal(await page.locator('main .decision-vote').getByRole('button', {name:'Vote Yes', exact:true}).count(), 0);
+      }
+      await dialog.getByRole('button', {name:'Cancel', exact:true}).click();
+    }
   }
+
+  // Back and Forward can land on different history entries with the same action hash.
+  await open('decisions/3');
+  await page.getByRole('button', {name:'Vote No', exact:true}).waitFor();
+  await open(request('decision.vote', voteLink));
+  await confirmButton.waitFor();
+  await page.goBack();
+  await page.getByRole('button', {name:'Vote No', exact:true}).waitFor();
+  assert.equal(await dialog.count(), 0);
+  await page.goForward();
+  await dialog.getByRole('heading', {name:'Vote Yes', exact:true}).waitFor();
+  await page.reload();
+  await confirmButton.waitFor();
+  assert.equal(new URL(page.url()).hash, '#/decisions/3');
+  assert.deepEqual(await sent(), []);
 
   const confirm = async ({action, params}) => {
     await open('forum');
     await open(request(action, params));
-    await page.getByRole('button', {name:'Review in Honey'}).click();
-    await page.locator('[data-confirm-action]:visible').click();
+    const before = (await sent()).length;
+    await confirmButton.click();
+    await page.waitForFunction(count => window.walletMethods.filter(method => method === 'eth_sendTransaction').length === count, before + 1);
   };
   for (const [index, destination, title, label] of [
     [1, 'proposal/7', 'Fixture support proposal', 'Support added'],
@@ -291,7 +358,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
 
     await open('forum');
     await open(proposal);
-    await page.getByRole('button', {name:'Review in Honey'}).click();
+    await page.waitForURL('**/#/proposal/new');
     const dialog = page.getByRole('dialog', {name:'Confirmation'});
     const start = dialog.getByRole('button', {name:'Start wallet confirmation'});
     const status = dialog.locator('.tx-status');
