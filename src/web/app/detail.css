@@ -221,5 +221,6 @@ form:has(+ div .tx:not([data-complete])) button.btn-primary,
 .challenge-actions:has(.tx:not([data-complete])) > [data-dispute] { display:none; }
 .tx .btn { white-space:normal; height:auto; min-height:38px; padding-block:9px; line-height:1.3; }
 
-.request-details { overflow-wrap:anywhere; }
+.request-details, .request-confirmation { overflow-wrap:anywhere; }
+.request-confirmation a { text-decoration: underline; }
 .request-details [role="status"] { margin-block: .75rem; }

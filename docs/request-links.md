@@ -8,6 +8,13 @@ Honey opens each wallet prompt after checking the previous receipt. The member
 can stop the remaining steps, and Honey asks for a fresh review if the plan,
 wallet or network changes or a check fails.
 
+After the last receipt is verified, Honey opens the new or updated proposal or
+the Decision that received the vote. The result page shows a one-time
+confirmation with the transaction link when an explorer is available and the
+message “You can tell your agent it's done.” Back skips the completed request,
+and reloading the result page clears the confirmation. If the member has
+already left the request page, Honey leaves them where they are.
+
 ## Format
 
 Use `<app base URL>/#/request/<payload>`. Encode the UTF-8 bytes of

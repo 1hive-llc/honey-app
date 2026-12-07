@@ -234,6 +234,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
     assert.equal(receipts.length, index);
     await applyWalletApproval();
   }
+  await page.waitForURL('**/#/proposal/42');
   await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
   assert.deepEqual(receipts, steps.map(({intent}, index) => ({
     from:actor, intent, ...(index < 2 && {fundingIntent:create}), hash:hashes[index],
@@ -241,7 +242,6 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.deepEqual((await calls()).filter(call => call.method === 'eth_sendTransaction').map(call => call.params[0].data), ['0x01', '0x02', '0x03']);
   assert((await calls()).some(call => call.method === 'wallet_getCapabilities'));
   assert(!(await calls()).some(call => call.method === 'wallet_sendCalls'));
-  await page.getByRole('button', {name:'Done', exact:true}).click();
 
   async function disconnect() {
     await page.locator('#wallet-account').click();
@@ -254,6 +254,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   mined = 0;
   identifyProposal = false;
   receipts.length = 0;
+  await open(request);
   await page.reload();
   await page.evaluate(() => { window.honeyFixture.atomic = true; });
   await pair();
@@ -269,6 +270,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.equal(await page.getByText("You can tell your agent it's done.", {exact:true}).count(), 0);
   identifyProposal = true;
   await page.getByRole('button', {name:'Check confirmation again'}).click();
+  await page.waitForURL('**/#/proposal/42');
   await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
   const batchCalls = (await calls()).filter(call => call.method === 'wallet_sendCalls');
   assert.deepEqual(batchCalls, [{
@@ -280,11 +282,11 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.deepEqual(receipts.slice(-3), steps.map(({intent}, index) => ({
     from:actor, intent, ...(index < 2 && {fundingIntent:create}), walletBatch:true, hash:hashes[0],
   })));
-  await page.getByRole('button', {name:'Done', exact:true}).click();
   await disconnect();
 
   // A wallet-side drop releases an unanswered transaction and the member can pair again.
   mined = 0;
+  await open(request);
   await page.reload();
   await pair();
   await page.getByRole('button', { name: 'Review in Honey' }).click();
