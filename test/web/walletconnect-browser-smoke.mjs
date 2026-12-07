@@ -180,23 +180,34 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   const signIn = page.locator('#wallet-connect');
   const choice = page.getByRole('button', { name: 'WalletConnect', exact: true });
   await open(request);
+  await page.waitForURL('**/#/proposal/new');
   await signIn.waitFor();
+  const review = page.getByRole('dialog', {name:'Confirmation'});
+  const start = review.getByRole('button', {name:'Start wallet confirmation'});
+  const notice = 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.';
+  await review.getByText(notice, {exact:true}).waitFor();
+  await review.getByText('Connect your wallet to review this request.', {exact:true}).waitFor();
   assert.equal(await choice.count(), 0);
   assert.equal(providerLoads, 0);
 
   enabled = true;
   await page.reload();
   const dialog = page.getByRole('dialog', { name: 'WalletConnect' });
-  async function pair(opener = signIn) {
+  const transactionRequests = () => page.evaluate(() => window.honeyFixture.requests.filter(
+    call => ['eth_sendTransaction', 'wallet_sendCalls'].includes(call.method)));
+  async function pair(opener = review.getByRole('button', {name:'Connect wallet', exact:true})) {
+    const before = await transactionRequests();
     await opener.click();
     await choice.click();
     await dialog.getByText('Scan with your wallet app').waitFor();
     await page.evaluate(() => window.honeyFixture.approve());
     await dialog.waitFor({ state: 'hidden' });
-    await page.getByRole('button', { name: 'Review in Honey' }).waitFor();
+    await start.waitFor();
+    await review.getByText(notice, {exact:true}).waitFor();
+    assert.deepEqual(await transactionRequests(), before);
   }
 
-  await page.getByRole('button', { name: 'Connect wallet', exact: true }).click();
+  await review.getByRole('button', { name: 'Connect wallet', exact: true }).click();
   assert(await page.getByRole('button', { name: 'Browser wallet', exact: true }).isVisible());
   await choice.focus();
   await page.keyboard.press('Enter');
@@ -217,16 +228,15 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.emulateMedia({ colorScheme: 'dark' });
-  await pair();
+  await pair(signIn);
+  assert.deepEqual(await transactionRequests(), []);
   assert.deepEqual(await page.evaluate(() => window.honeyFixture.config), { projectId, origin: publicOrigin, chainId: 100 });
   const calls = () => page.evaluate(() => window.honeyFixture.requests);
   assert((await calls()).some(call => call.method === 'personal_sign' && call.params[1] === actor));
   assert((await calls()).some(call => call.method === 'wallet_switchEthereumChain' && call.params[0].chainId === '0x64'));
 
-  const start = page.getByRole('button', {name:'Start wallet confirmation'});
   const status = page.locator('.tx-status');
   const applyWalletApproval = () => page.evaluate(() => window.honeyFixture.approveTransaction());
-  await page.getByRole('button', {name:'Review in Honey'}).click();
   await page.getByText('3 wallet confirmations', {exact:true}).waitFor();
   await start.click();
   for (const [index, label] of ['deposit 10 DEMOHNY', 'allow the Agreement to use 10 DEMOHNY as a deposit', 'create signaling proposal'].entries()) {
@@ -234,6 +244,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
     assert.equal(receipts.length, index);
     await applyWalletApproval();
   }
+  await page.waitForURL('**/#/proposal/42');
   await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
   assert.deepEqual(receipts, steps.map(({intent}, index) => ({
     from:actor, intent, ...(index < 2 && {fundingIntent:create}), hash:hashes[index],
@@ -241,7 +252,6 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.deepEqual((await calls()).filter(call => call.method === 'eth_sendTransaction').map(call => call.params[0].data), ['0x01', '0x02', '0x03']);
   assert((await calls()).some(call => call.method === 'wallet_getCapabilities'));
   assert(!(await calls()).some(call => call.method === 'wallet_sendCalls'));
-  await page.getByRole('button', {name:'Done', exact:true}).click();
 
   async function disconnect() {
     await page.locator('#wallet-account').click();
@@ -254,10 +264,11 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   mined = 0;
   identifyProposal = false;
   receipts.length = 0;
+  await open(request);
+  await page.waitForURL('**/#/proposal/new');
   await page.reload();
   await page.evaluate(() => { window.honeyFixture.atomic = true; });
   await pair();
-  await page.getByRole('button', {name:'Review in Honey'}).click();
   for (const label of ['Deposit 10 DEMOHNY', 'Allow the Agreement to use 10 DEMOHNY as a deposit', 'Create signaling proposal']) {
     await page.getByText(label, {exact:true}).waitFor();
   }
@@ -269,6 +280,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.equal(await page.getByText("You can tell your agent it's done.", {exact:true}).count(), 0);
   identifyProposal = true;
   await page.getByRole('button', {name:'Check confirmation again'}).click();
+  await page.waitForURL('**/#/proposal/42');
   await page.getByText("You can tell your agent it's done.", {exact:true}).waitFor();
   const batchCalls = (await calls()).filter(call => call.method === 'wallet_sendCalls');
   assert.deepEqual(batchCalls, [{
@@ -280,14 +292,14 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.deepEqual(receipts.slice(-3), steps.map(({intent}, index) => ({
     from:actor, intent, ...(index < 2 && {fundingIntent:create}), walletBatch:true, hash:hashes[0],
   })));
-  await page.getByRole('button', {name:'Done', exact:true}).click();
   await disconnect();
 
   // A wallet-side drop releases an unanswered transaction and the member can pair again.
   mined = 0;
+  await open(request);
+  await page.waitForURL('**/#/proposal/new');
   await page.reload();
   await pair();
-  await page.getByRole('button', { name: 'Review in Honey' }).click();
   await page.evaluate(() => { window.honeyFixture.hold = true; });
   await start.click();
   await page.waitForFunction(() => window.honeyFixture.requests.some(call => call.method === 'eth_sendTransaction'));

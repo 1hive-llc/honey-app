@@ -463,7 +463,7 @@ document.addEventListener('keydown', event => {
   else if (!options.hidden) { options.hidden = true; walletButton.setAttribute('aria-expanded', 'false'); walletButton.focus(); }
 });
 switchButton.onclick = async () => {
-  try { const selected = provider, current = walletGeneration; await switchNetwork(selected, await walletBinding()); const chain = await selected.request({method: "eth_chainId"}); if (selected !== provider || current !== walletGeneration) return; walletChain = chain; deploymentValidated = false; try { await checkDeployment(selected, await walletBinding()); deploymentValidated = true; } catch {} walletHeader(); if (location.hash.startsWith('#/request/')) await render(); }
+  try { const selected = provider, current = walletGeneration; await switchNetwork(selected, await walletBinding()); const chain = await selected.request({method: "eth_chainId"}); if (selected !== provider || current !== walletGeneration) return; walletChain = chain; deploymentValidated = false; try { await checkDeployment(selected, await walletBinding()); deploymentValidated = true; } catch {} walletHeader(); if (history.state?.requestPayload) await render(); }
   catch (err) { walletStatus.textContent = err.code === 4001 ? "Wallet request rejected." : displayError(err); }
 };
 async function clearSession() {
@@ -530,11 +530,12 @@ async function accountsChanged(accounts) {
   }
   if (walletConnected && accounts[0]?.toLowerCase() === account.toLowerCase()) { walletGeneration++; invalidatePreviews(); walletHeader(); return; }
   walletGeneration++;
+  const pendingRequest = requestSigningPending();
   const hadPreview = invalidatePreviews(undefined, 'The connected account changed. Reconnect and review the request again.');
   walletConnected = false; account = disconnectedAccount(); walletChain = null; walletHeader();
   if (sessionAccount && (!accounts[0] || accounts[0].toLowerCase() !== sessionAccount.toLowerCase())) { try { await clearSession(); } catch { walletStatus.textContent = 'Could not end the session.'; return; } }
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
-  walletHeader(); if (!hadPreview) render();
+  walletHeader(); if (!hadPreview && !pendingRequest) render();
 }
 async function chainChanged(chain) {
   if (!appReady) return;
@@ -542,6 +543,7 @@ async function chainChanged(chain) {
   if (connecting && (chain === walletSwitchTarget || chain === walletChain)) return;
   deploymentValidated = false;
   walletGeneration++;
+  const pendingRequest = requestSigningPending();
   const hadPreview = invalidatePreviews(undefined, 'The wallet network changed. Switch back and review the request again.');
   walletChain = chain;
   if (connecting) return;
@@ -550,7 +552,7 @@ async function chainChanged(chain) {
     try { await checkDeployment(provider, await walletBinding()); deploymentValidated = true; walletHeader(); walletStatus.textContent = ""; }
     catch (err) { walletStatus.textContent = displayError(err); }
   }
-  if (!hadPreview) render();
+  if (!hadPreview && !pendingRequest) render();
 }
 provider?.on?.("accountsChanged", accountsChanged);
 provider?.on?.("chainChanged", chainChanged);
@@ -597,9 +599,16 @@ signingIndicator.textContent = 'Confirmation pending';
 signingIndicator.hidden = true;
 document.querySelector('.shell-account').prepend(signingIndicator);
 signingIndicator.onclick = () => { if (activeSigningPanel) { activeSigningPanel.classList.remove('signing-panel-closed'); signingIndicator.hidden = true; } };
+function signingPending() {
+  return activeSigningPanel?.hasAttribute('data-pending-signature') ||
+    activeSigningPanel?.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])');
+}
+function requestSigningPending() {
+  return history.state?.requestPayload && activeSigningPanel?.hasAttribute('data-request-review') && signingPending();
+}
 function openSigningPanel(target, title = 'Review') {
   if (activeSigningPanel && activeSigningPanel !== target) {
-    if (activeSigningPanel.hasAttribute('data-pending-signature') || activeSigningPanel.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])')) throw Error('Finish the pending confirmation before starting another action.');
+    if (signingPending()) throw Error('Finish the pending confirmation before starting another action.');
     const previous = activeSigningPanel;
     dismissSigningPanel(previous);
     if (previous === transactionPanel) { transactionPanel.hidden = true; } else previous.replaceChildren();
@@ -627,6 +636,7 @@ function dismissSigningPanel(target) {
   if (target.dataset.originalRole) target.setAttribute('role',target.dataset.originalRole); else target.removeAttribute('role');
   delete target.dataset.originalRole; target.removeAttribute('aria-label');
   target.querySelector('.signing-panel-heading')?.remove();
+  target.querySelector('.request-notice')?.remove();
   if (activeSigningPanel === target) { activeSigningPanel = null; signingIndicator.hidden = true; }
 }
 function showSequence(output, steps, completed, mode = 'separate') {
@@ -956,6 +966,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   openSigningPanel(target);
   if (wasClosed) { target.classList.add('signing-panel-closed'); signingIndicator.hidden = false; }
   target.querySelector('.signing-panel-heading').after(title);
+  tx._signingContext?.showRequestNotice?.(target);
   if (state.dataset.confirmChange !== undefined) { target.querySelector('.signing-panel-heading span').textContent = 'Review again'; target.querySelector('.support-preview')?.setAttribute('data-changed',''); }
   if (target.querySelector('.support-preview>div')) {
     const caption = document.createElement('p'); caption.className = 'signing-caption'; caption.textContent = keeperReview?.caption || 'What changes'; title.after(caption);
@@ -1228,7 +1239,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         for (const row of groupRows) if (row.querySelector('small')) row.querySelector('small').textContent = 'Done';
         const hasRemaining = [...target.querySelectorAll('.proposal-sequence li')].some(row => !['done','satisfied'].includes(row.dataset.state));
         if (hasRemaining) target.dataset.continuing = 'true';
-        try { await refreshTransactionCards(hasRemaining); } catch { if (!hasRemaining) progress('Confirmed. The page could not be updated; refresh it after closing.', true); }
+        try { if (!tx._signingContext.guard) await refreshTransactionCards(hasRemaining); } catch { if (!hasRemaining) progress('Confirmed. The page could not be updated; refresh it after closing.', true); }
         if (!hasRemaining) { const count = target.querySelector('.confirmation-count'); if (count) count.textContent = `${target.querySelectorAll('.proposal-sequence li').length} steps complete`; cancel.hidden = false; cancel.textContent = 'Done'; }
         try { await onConfirmed?.(finalReceipt); } finally { cancel.disabled = false; if (!hasRemaining) target.scrollTop = 0; }
         return;
@@ -1276,7 +1287,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           state.dataset.heading = !amount || amount === 'Unavailable' ? 'The change is confirmed' : abstain ? `Your Abstain is now ${amount}` : `Your support here is now ${amount}`;
           state.textContent = abstain ? free : `${free} What your support built up fades gradually.`;
         }
-        if (/^#\/proposal\//.test(route)) {
+        if (!tx._signingContext.guard && /^#\/proposal\//.test(route)) {
           cancel.textContent = abstain ? 'Back to Abstain' : 'Back to the proposal';
           cancel.classList.add('btn-primary');
           const all = document.createElement('a'); all.className = 'signing-all-support'; all.href = '#/my-support'; all.textContent = 'See all my support';
@@ -1309,7 +1320,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         progress(requestWalletChange(), true);
       }
       if (location.hash !== route || network !== selectedNetwork) { cancel.disabled = false; return; }
-      try { await refreshTransactionCards(intermediateStep); }
+      try { if (!tx._signingContext.guard) await refreshTransactionCards(intermediateStep); }
       catch { if (!intermediateStep) progress('Confirmed. The page could not be updated; refresh it after closing.', true); }
       try { if (onConfirmed) await onConfirmed(checkedReceipt, preparedNext); } finally { cancel.disabled = false; if (!intermediateStep) target.scrollTop = 0; }
     } catch (err) {
@@ -1518,8 +1529,8 @@ function convictionView(d) {
   return journeyMeter(d, d.display);
 }
 let creationReceipt;
-function newProposal(kind, fromRequest = false) {
-  const types = `<div class="proposal-types"${kind ? ' hidden' : ''} role="radiogroup" aria-label="Proposal type">
+function newProposal(kind, request, editedProposal) {
+  const types = `<div class="proposal-types"${kind && !request && !editedProposal ? ' hidden' : ''} role="radiogroup" aria-label="Proposal type">
     <label><input type="radio" name="kind" value="signaling" ${kind !== 'funding' ? 'checked' : ''}><b>Signaling</b><small>Ask for support without requesting funds</small></label>
     <label><input type="radio" name="kind" value="funding" ${kind === 'funding' ? 'checked' : ''}><b>Funding</b><small>Request <span id="pool-symbol">funds</span> from the common pool</small></label>
   </div>`;
@@ -1540,11 +1551,11 @@ function newProposal(kind, fromRequest = false) {
   </fieldset>`;
   const form = `<form class="form" id="new-proposal">
     <p class="notice" id="proposal-readiness" role="status">Checking proposal availability…</p>
-    <fieldset disabled>${fromRequest ? '<div hidden>' : ''}${types}<label>Title<input name="title" maxlength="160" required></label>${editor}${funding}${fromRequest ? '</div>' : ''}
-      <button class="btn btn-primary" aria-describedby="proposal-readiness">${fromRequest ? 'Review in Honey' : 'Create proposal'}</button>
+    <fieldset disabled>${types}<label>Title<input name="title" maxlength="160" required></label>${editor}${funding}
+      ${request ? '' : '<button class="btn btn-primary" aria-describedby="proposal-readiness">Create proposal</button>'}
     </fieldset>
+    ${request ? '<button class="btn btn-primary" data-review-request>Review in Honey</button>' : ''}
   </form><div id="new-proposal-result" role="status"></div>`;
-  if (fromRequest) return form;
   return `<nav class="crumbs"><a href="#/">Proposals</a> › New proposal</nav>
     ${heading(kind === 'funding' ? 'Funding proposal' : kind === 'signaling' ? 'Signaling proposal' : 'New proposal','')}
     <div class="d-grid"><div class="col">${card('Proposal',form)}</div>
@@ -1561,7 +1572,7 @@ function proposalSequenceChange(reviewed, rebuilt, label) {
   return '';
 }
 
-function wireNewProposal(postId, request) {
+function wireNewProposal(postId, request, editedProposal) {
   const form = main.querySelector('#new-proposal'), output = main.querySelector('#new-proposal-result');
   let collateralToken, currentConfig, poolWarning;
   const readiness = form.querySelector('#proposal-readiness');
@@ -1585,13 +1596,17 @@ function wireNewProposal(postId, request) {
   }).catch(() => {});
   if (request) {
     form.noValidate = true;
-    form.elements.title.value = request.params.title;
-    form.elements.amount.value = request.params.amount;
+    form.elements.beneficiary.value = request.expectedAccount;
+  }
+  const prefill = request?.params ?? editedProposal;
+  if (prefill) {
+    form.elements.title.value = prefill.title;
+    form.elements.amount.value = prefill.amount;
     form.elements.source.value = 'external';
     form.elements.source.onchange();
-    form.elements.link.value = request.params.link;
+    form.elements.link.value = prefill.link;
   }
-  if (!request && !postId && sessionAccount && walletConnected) api('proposal-draft').then(({draft}) => {
+  if (!prefill && !postId && sessionAccount && walletConnected) api('proposal-draft').then(({draft}) => {
     if (draft && form.isConnected && !form.elements.title.value && !form.elements.description.value && draft.author.toLowerCase() === account.toLowerCase()) {
       form.elements.title.value = draft.title;
       form.elements.description.value = draft.body;
@@ -1607,7 +1622,9 @@ function wireNewProposal(postId, request) {
     }
   }).catch(() => {});
   const fundingFields = form.querySelector('#funding-fields');
-  form.addEventListener('change', () => { fundingFields.hidden = fundingFields.disabled = form.elements.kind.value !== 'funding'; });
+  const updateFunding = () => { fundingFields.hidden = fundingFields.disabled = form.elements.kind.value !== 'funding'; };
+  form.addEventListener('change', updateFunding);
+  if (prefill) updateFunding();
   const showConfig = config => {
     if (!form.isConnected) return;
     currentConfig = config;
@@ -1649,16 +1666,18 @@ function wireNewProposal(postId, request) {
     value.textContent = collateralToken.symbol;
     value.hidden = config.stableAvailable;
     form.querySelector('#stable-availability').textContent = config.stableAvailable ? '' : 'Stable requests are unavailable on this DAO.';
-    controls.disabled = config.creationStatus !== 'ready';
-    readiness.hidden = !controls.disabled;
-    readiness.textContent = config.creationStatus === 'inactive' ? "Proposal creation opens once this DAO's Agreement is activated." : controls.disabled ? 'Proposal creation is not available on this deployment yet.' : '';
+    const ready = config.creationStatus === 'ready';
+    controls.disabled = Boolean(request) || !ready;
+    readiness.hidden = ready;
+    readiness.textContent = config.creationStatus === 'inactive' ? "Proposal creation opens once this DAO's Agreement is activated." : !ready ? 'Proposal creation is not available on this deployment yet.' : '';
   };
-  api('proposal-config').then(showConfig).catch(() => { readiness.textContent = 'Proposal availability could not be verified. Reload to try again.'; });
   const prepare = input => request ? request.preview('preview/proposal-create', input) : api('preview/proposal-create', input);
   let revision = 0, completedSteps = [], continuation, proposalRecovery;
   form.addEventListener('input', () => { revision++; completedSteps = []; if (!proposalRecovery) continuation = undefined; output.replaceChildren(); });
   form.addEventListener('submit', async event => {
-    event.preventDefault(); if (controls.disabled) return; const turn = ++revision, actor = account;
+    event.preventDefault();
+    if (request ? signingPending() || currentConfig?.creationStatus !== 'ready' : controls.disabled) return;
+    const turn = ++revision, actor = account;
     let next = request ? continuation : undefined;
     try {
       request?.guard();
@@ -1683,7 +1702,7 @@ function wireNewProposal(postId, request) {
         input.link = draft.url;
         if (turn !== revision || !form.isConnected || account !== actor) return;
       }
-      if (!completedSteps.length) output.textContent = 'Checking the Agreement and collateral…';
+      if (!completedSteps.length && !request) output.textContent = 'Checking the Agreement and collateral…';
       const prepared = await next?.preview;
       if (request && prepared?.error) throw prepared.error;
       const result = (request ? prepared?.value : prepared) ?? await prepare(input);
@@ -1818,7 +1837,19 @@ function wireNewProposal(postId, request) {
         stop.textContent = 'Close';
         stop.onclick = () => { dismissSigningPanel(transactionPanel); transactionPanel.hidden = true; };
       } else if (proposalRecovery && status) status.textContent = `Could not check the chain. ${displayError(err)}. Try again.`;
+      else if (request) request.show(output, displayError(err), () => form.requestSubmit());
     }
+  });
+  if (request) request.show(output, 'Checking the Agreement and collateral…');
+  api('proposal-config').then(config => {
+    showConfig(config);
+    if (!request || !form.isConnected) return;
+    if (request.refusal()) return;
+    if (config.creationStatus === 'ready') form.requestSubmit();
+    else request.show(output, readiness.textContent);
+  }).catch(() => {
+    readiness.textContent = 'Proposal availability could not be verified. Reload to try again.';
+    if (request && form.isConnected) request.show(output, readiness.textContent);
   });
 }
 const supportWikiLink = () => network === 'offline' ? '' : '<p class="note"><a class="textlink support-wiki-link" href="#/wiki/how-support-works">How support works</a></p>';
@@ -1842,12 +1873,12 @@ function supportControl(d, tucked = false) {
   const symbol = e(d.tokens?.support?.symbol || 'tokens'), id = d.id ?? (d.data?.reservedAbstain ? '1' : '');
   return `<section class="panel support-panel"${tucked ? ' hidden' : ''}><h2><span data-support-title>Your support</span><span class="support-free" data-available></span></h2><form class="form" id="support-form" data-proposal-id="${e(id)}" data-current="${e(d.accountStakeRaw ?? '')}" data-status="${e(d.data?.status ?? '')}" data-projection="${e(JSON.stringify({display:d.display,convictionParameters:d.convictionParameters,data:d.data,tokens:d.tokens}))}" data-total="${e(d.data?.stakedTokens ?? '')}" data-decimals="${e(d.tokens?.support?.decimals ?? '')}" data-symbol="${symbol}"><button type="button" class="btn btn-quiet" data-retry-support hidden>Try again</button><label data-move-picker hidden>Move support from<select name="moveSource"></select></label><div class="support-input"><input name="amount" inputmode="decimal" aria-label="Your support amount" autocomplete="off" required disabled><span>${symbol}</span></div><input type="range" name="slider" min="0" max="10000" value="0" aria-label="Your support" disabled><div class="support-bounds"><span>0</span><button type="button" data-max disabled aria-label="Use the most you can"><span data-support-max></span><span data-support-max-unit></span></button></div><p class="support-error" data-support-error role="status" hidden></p><div class="support-rows" data-support-change></div><p class="note support-estimate" data-support-estimate hidden></p><button class="btn btn-primary" type="submit" disabled>Support</button><button type="button" class="btn btn-quiet" data-remove hidden>Withdraw all support</button><button type="button" class="btn btn-primary" data-connect hidden>Connect wallet</button><button type="button" class="btn btn-quiet" data-use-free hidden>Use free ${symbol} instead</button><p class="note" data-support-note></p>${supportWikiLink()}</form><div id="support-result"></div></section>`;
 }
-async function detail(id, supplied) {
+async function detail(id, supplied, request) {
   let d; try { d = await api("proposals/" + encodeURIComponent(id) + (walletConnected ? `?account=${encodeURIComponent(account)}` : "")); } catch { const known = list.find(row => row.id === id)?.title; return `${journeyCrumbs}<div class="d-head journey-head"><div class="d-title"><div class="line1"><span class="meta">Proposal #${e(id)}</span></div><h1>${known ? e(known) : `Proposal #${e(id)}: details unavailable`}</h1>${known ? '' : "<p>This proposal can't be read on this DAO.</p>"}</div></div><div class="d-grid journey-grid"><div class="col">${card('Support', `<div class="cv-display unread"><div class="status-top"><span class="pct">–</span><span class="of">Support figures unavailable</span></div><div class="cv-track"></div><div class="cv-scale"><span>0%</span><span>6%</span></div></div>${journeyStats(null,'not available')}${supportWikiLink()}`)}</div><aside class="rail"><section class="panel support-panel"><h2>Your support</h2><button type="button" class="btn btn-primary" data-retry-proposal>Try again</button></section></aside></div>`; }
   const p = d.data;
   if (p.reservedAbstain) {
     if (id !== '1') return `<nav class="crumbs"><a href="#/">Proposals</a></nav><h1>Abstain unavailable</h1><p>This reserved option is not supported on this deployment.</p>`;
-    return `${journeyCrumbs}<div class="d-head journey-head abstain-heading"><div class="d-title"><div class="line1">${journeyPill('Always open')}<span class="meta">Not a proposal</span></div><h1>Abstain</h1></div></div><div class="d-grid journey-grid"><div class="col">${card("Abstain", `${abstainMeter(d)}${journeyStats(d)}${network === 'deployment' ? '' : supportWikiLink()}`)}</div><aside class="rail">${signingAllowed ? supportControl({...d,id}) : ''}<section class="journey-where" data-journey-where></section></aside></div>`;
+    return `${journeyCrumbs}<div class="d-head journey-head abstain-heading"><div class="d-title"><div class="line1">${journeyPill('Always open')}<span class="meta">Not a proposal</span></div><h1>Abstain</h1></div></div><div class="d-grid journey-grid"><div class="col">${card("Abstain", `${abstainMeter(d)}${journeyStats(d)}${network === 'deployment' ? '' : supportWikiLink()}`)}</div><aside class="rail">${request ? requestActionControl(request, d.tokens?.support?.symbol) : signingAllowed ? supportControl({...d,id}) : ''}<section class="journey-where" data-journey-where></section></aside></div>`;
   }
   const link = proposalLink(d.metadata?.link || list.find(row => row.id === id)?.link);
   const postId = linkedPostId(link);
@@ -1862,9 +1893,9 @@ async function detail(id, supplied) {
   const eta = passEstimate(d.display?.blocksToPass);
   const status = isSignal ? signalStatus({...d,id}) : fundingStatus(d,true);
   const facts = isSignal ? '' : `${eta && d.display?.outcome === 'mayPass' ? `<p class="note">May pass in ${e(eta)}</p>` : ''}${journeyRows([['Requested',requested],['Support',supported]])}`;
-  const canCarry = signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
+  const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
   const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
-  const control = signingAllowed && !d.creationOnly ? supportControl({...d,id}, canCarry) : '';
+  const control = request ? requestActionControl(request, d.tokens?.support?.symbol) : signingAllowed && !d.creationOnly ? supportControl({...d,id}, canCarry) : '';
   const dispute = {
     Accepted:'Dispute resolved: the proposal was rejected.',
     Rejected:'Dispute resolved: the proposal stands.',
@@ -2175,7 +2206,7 @@ function decisionScript(script, token) {
 }
 const decisionDelegationEnabled = false;
 
-async function voteDetail(id, supplied) {
+async function voteDetail(id, supplied, request) {
   const row = await decisionRead(`decisions/${encodeURIComponent(id)}${decisionAccount()}`), vote = row.data;
   const context = proposalLink(row.context), power = formatAmount(row.power,row.token);
   const voter = vote.voter, state = voter?.state === 'Yea' ? 'Yes' : voter?.state === 'Nay' ? 'No' : voter?.state === 'Absent' ? 'Not voted' : 'Unavailable';
@@ -2199,7 +2230,7 @@ async function voteDetail(id, supplied) {
     : row.status === 'Paused' ? '<p class="note">Voting is paused while the dispute is considered.</p>'
     : noPower ? `<p>You held no ${e(symbol)} when voting opened, so you cannot vote on this decision.</p>${voteForm}`
     : `${hasPower ? `<p class="decision-vote-power">Your vote counts with ${e(power.text)}, the amount you held when voting opened.</p>` : ''}${voteForm}`;
-  const votePanel = `<section class="panel decision-vote"><h2>${e(voteTitle)}</h2>${voteBody}${execute ? '' : '<div id="decision-result" role="status"></div><div id="decision-execute-result" role="status"></div>'}</section>`;
+  const votePanel = request ? requestActionControl(request) : `<section class="panel decision-vote"><h2>${e(voteTitle)}</h2>${voteBody}${execute ? '' : '<div id="decision-result" role="status"></div><div id="decision-execute-result" role="status"></div>'}</section>`;
   const discussion = await linkedDiscussion('decision', id, supplied);
   const href = row.status === 'Paused' && row.court?.coreDispute != null ? `<a class="textlink" href="#/decision-case/${e(id)}">View dispute</a>` : '';
   const side = statusCard(decisionStatusLine(row),href) + votePanel;
@@ -3519,65 +3550,71 @@ function loadingView() {
   main.innerHTML = (title ? '<div class="head"><h1>' + title + '</h1></div>' : '') + (aside ? `<div class="grid loading-grid">${block}<aside class="skeleton" aria-hidden="true"><i></i><i></i></aside></div>` : block);
 }
 
-function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusal, requestWalletMismatch }) {
-  main.innerHTML = heading('Request from your agent', 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.');
-  const section = document.createElement('section');
-  section.className = 'panel request-details';
-  main.append(section);
-  let request;
-  try { request = decodeRequestLink(route.slice('#/request/'.length)); }
-  catch (error) { section.textContent = error.message; return; }
+let requestConfirmation;
 
+const requestRoute = ({action, params}) => action === 'proposal.create' ? '#/proposal/new'
+  : action === 'decision.vote' ? `#/decisions/${params.voteId}` : `#/proposal/${params.proposalId}`;
+const proposalKind = ({amount}) => /[1-9]/.test(amount) ? 'funding' : 'signaling';
+const requestNotice = 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.';
+let renderedRoute, renderedRequest;
+
+function requestContext(route, payload, request, { requestExpired, requestRefusal, requestWalletMismatch }) {
   const { action, params } = request;
   const proposal = action === 'proposal.create';
   const decision = action === 'decision.vote';
   const withdraw = action === 'conviction.withdraw';
-  const funding = proposal && /[1-9]/.test(params.amount);
-  const voteLabel = () => `Vote ${params.supports ? 'Yes' : 'No'} on Decision #${params.voteId}`;
-  const proposalLabel = funding ? `Create '${params.title}', asking for ${params.amount}` : `Create '${params.title}'`;
-  const summary = proposal ? proposalLabel : decision ? voteLabel()
-    : withdraw ? `Withdraw ${params.amount} of support from Proposal #${params.proposalId}`
-    : `Support Proposal #${params.proposalId} with ${params.amount}`;
-  const title = document.createElement('h2');
-  title.textContent = summary;
-  section.append(title);
-  const details = [['Account', { text:request.account, title:request.account }]];
-  if (proposal) details.push(['Proposal type', funding ? 'Funding' : 'Signaling'], ['Proposal source', params.link]);
-  section.insertAdjacentHTML('beforeend', fields(details));
-  const output = document.createElement('div');
-  output.id = 'request-result';
-  output.setAttribute('role', 'status');
-
-  const wrongWalletChain = () => walletChain && BigInt(walletChain) !== BigInt(request.chainId);
+  const connectCopy = 'Connect your wallet to review this request.';
+  const switchCopy = 'Switch your wallet to the configured network to review this request.';
+  const summary = proposal ? params.title : decision ? `Vote ${params.supports ? 'Yes' : 'No'}`
+    : `${withdraw ? 'Withdraw' : 'Add'} ${params.amount} of support`;
+  let source;
+  const current = () => source?.isConnected && route === location.hash && history.state?.requestPayload === payload;
   const refusal = () => {
     if (requestExpired(request)) return requestRefusal.expired;
     if (boundChainId !== null && request.chainId !== boundChainId) return requestRefusal.chain;
     if (network !== 'deployment' || !signingAllowed) return requestRefusal.deployment;
-    if (!walletConnected) return 'Connect your wallet to review this request.';
+    if (!walletConnected) return connectCopy;
     if (requestWalletMismatch(request, account)) return requestRefusal.account;
-    if (wrongWalletChain()) return 'Switch your wallet to the configured network to review this request.';
+    if (walletChain && BigInt(walletChain) !== BigInt(request.chainId)) return switchCopy;
     if (!deploymentValidated) return 'This wallet could not verify the configured network.';
     return '';
   };
-  const reason = refusal();
-  if (reason) {
-    output.textContent = reason;
-    section.append(output);
-    if (!walletConnected && reason === 'Connect your wallet to review this request.') {
-      section.insertAdjacentHTML('beforeend','<button type="button" class="btn btn-primary" data-connect-wallet>Connect wallet</button>');
-    } else if (reason.startsWith('Switch your wallet')) {
-      const button = document.createElement('button');
-      button.type = 'button'; button.className = 'btn btn-primary'; button.textContent = 'Switch network';
-      button.onclick = () => switchButton.click();
-      section.append(button);
-    }
-    return;
-  }
-
   const guard = () => {
-    if (!section.isConnected || route !== location.hash) throw Error(STALE_REFUSAL);
+    if (!current()) throw Error(STALE_REFUSAL);
     const reason = refusal();
     if (reason) throw Error(reason);
+  };
+  const showNotice = target => {
+    const note = document.createElement('div');
+    note.className = 'request-notice';
+    const rows = [['Account', {text:request.account, title:request.account}]];
+    if (proposal) rows.push(['Proposal type', proposalKind(params) === 'funding' ? 'Funding' : 'Signaling'], ['Proposal source', params.link]);
+    note.innerHTML = `<p class="notice">${e(requestNotice)}</p>${fields(rows)}<button type="button" class="btn btn-quiet" data-edit-request>Edit</button>`;
+    note.querySelector('[data-edit-request]').onclick = () => {
+      if (!current() || signingPending()) return;
+      history.replaceState(null, '', route);
+      void render({editedProposal:proposal ? params : undefined});
+    };
+    target.querySelector('.signing-panel-heading').after(note);
+  };
+  const show = (output, message, retry) => {
+    source = output;
+    if (!current() || signingPending()) return;
+    const reason = refusal();
+    const status = reason || message;
+    const connect = status === connectCopy || status === requestRefusal.account;
+    output.innerHTML = `<h2 class="signing-title">${e(summary)}</h2><p role="status">${e(status)}</p>${
+      connect ? '<button type="button" class="btn btn-primary" data-connect-wallet>Connect wallet</button>'
+        : status === switchCopy ? '<button type="button" class="btn btn-primary" data-request-switch>Switch network</button>'
+        : !reason && retry ? '<button type="button" class="btn btn-primary" data-request-retry>Review in Honey</button>' : ''}`;
+    output.toggleAttribute('data-request-review', true);
+    openSigningPanel(output);
+    showNotice(output);
+    output.querySelector('[data-connect-wallet]')?.addEventListener('click', () => {
+      output.querySelector('.signing-panel-heading button').click();
+    });
+    output.querySelector('[data-request-switch]')?.addEventListener('click', () => switchButton.click());
+    output.querySelector('[data-request-retry]')?.addEventListener('click', retry);
   };
   const preview = async (path, body) => {
     guard();
@@ -3588,7 +3625,7 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
         selected.request({method:'eth_accounts'}), selected.request({method:'eth_chainId'})
       ]);
       if (!accounts?.[0] || requestWalletMismatch(request, accounts[0])) throw Error(requestRefusal.account);
-      if (BigInt(chain) !== BigInt(request.chainId)) throw Error('Switch your wallet to the configured network to review this request.');
+      if (BigInt(chain) !== BigInt(request.chainId)) throw Error(switchCopy);
       guard();
       if (generation !== walletGeneration || selected !== provider) throw Error(STALE_REFUSAL);
     };
@@ -3600,18 +3637,32 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
     }
     guard();
     if (generation !== walletGeneration) throw Error(STALE_REFUSAL);
-    if (!result.tx && result.step !== 'refused') throw Error(requestRefusal.deployment);
+    if (!result.tx && (!proposal || result.step !== 'refused')) throw Error(requestRefusal.deployment);
     if (result.tx) {
       if (result.tx.chainId !== request.chainId) throw Error(requestRefusal.chain);
       if (!result.tx.from || requestWalletMismatch(request, result.tx.from)) throw Error(requestRefusal.account);
       result.tx._signingContext.guard = guard;
+      result.tx._signingContext.showRequestNotice = showNotice;
     }
     return result;
   };
 
   const complete = receipt => {
     const hash = receipt.hash;
-    if (!section.isConnected || route !== location.hash || !/^0x[0-9a-f]{64}$/i.test(hash)) return;
+    if (!current() || !/^0x[0-9a-f]{64}$/i.test(hash)) return;
+    const destination = decision ? `#/decisions/${params.voteId}`
+      : `#/proposal/${proposal ? receipt.proposalId : params.proposalId}`;
+    const labels = {
+      'proposal.create':'Proposal created',
+      'conviction.support':'Support added',
+      'conviction.withdraw':'Support lowered',
+      'decision.vote':'Vote recorded',
+    };
+    const notice = document.createElement('p');
+    notice.className = 'notice request-confirmation';
+    notice.tabIndex = -1;
+    const label = document.createElement('strong');
+    label.textContent = labels[action];
     const explorer = {100:'https://gnosisscan.io/tx/', 10200:'https://blockscout.chiadochain.net/tx/'}[request.chainId];
     const transaction = document.createElement(explorer ? 'a' : 'span');
     transaction.textContent = hash;
@@ -3619,39 +3670,58 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
       transaction.href = explorer + hash;
       transaction.target = '_blank'; transaction.rel = 'noopener noreferrer';
     }
-    const message = document.createElement('p');
+    const message = document.createElement('span');
     message.textContent = "You can tell your agent it's done.";
-    output.replaceChildren('Transaction confirmed. ', transaction, message);
+    notice.append(label, ' · ', transaction, document.createElement('br'), message);
+    requestConfirmation = { destination, notice };
+    history.replaceState(null, '', destination);
+    dismissSigningPanel(transactionPanel);
+    transactionPanel.hidden = true;
+    if (destination !== route) window.scrollTo(0, 0);
+    void render();
   };
 
-  if (proposal) {
-    section.insertAdjacentHTML('beforeend', newProposal(funding ? 'funding' : 'signaling', true));
-    section.append(output);
-    wireNewProposal(null, { params, guard, preview, complete });
+  return { action, params, expectedAccount:request.account, refusal, guard, preview, complete, show };
+}
+
+function requestActionControl({action, params}, symbol) {
+  const decision = action === 'decision.vote';
+  const label = action === 'conviction.withdraw' ? 'Support to withdraw' : 'Support to add';
+  const input = decision ? `<p>Vote ${params.supports ? 'Yes' : 'No'}</p>`
+    : `<label>${label} (${e(symbol || 'tokens')})<input name="amount" value="${e(params.amount)}" readonly></label>`;
+  return `<section class="panel ${decision ? 'decision-vote' : 'support-panel'}">
+    <h2>${decision ? 'Your vote' : 'Your support'}</h2><div class="form">${input}
+    <button type="button" class="btn btn-primary" data-review-request>Review in Honey</button></div>
+    <div id="${decision ? 'decision-result' : 'support-result'}"></div></section>`;
+}
+
+function wireRequestAction(request) {
+  const { action, params } = request;
+  const decision = action === 'decision.vote', withdraw = action === 'conviction.withdraw';
+  const output = main.querySelector(decision ? '#decision-result' : '#support-result');
+  if (!output) {
+    showUnavailableRequest(request, 'Details are unavailable. Reload to try again.');
     return;
   }
-
-  const review = document.createElement('button');
-  review.type = 'button'; review.className = 'btn btn-primary'; review.textContent = 'Review in Honey';
-  section.append(review, output);
+  const review = main.querySelector('[data-review-request]');
   const prepare = async () => {
-    if (review.disabled) return;
+    if (!output.isConnected || review.disabled || signingPending()) return;
     review.disabled = true;
-    output.textContent = 'Checking details…';
+    request.show(output, 'Checking details…');
     try {
-      guard();
+      request.guard();
       const actor = account;
       let result, description;
       if (decision) {
         const path = `decisions/${params.voteId}?account=${encodeURIComponent(actor)}`;
         const observed = await decisionRead(path);
-        result = await preview('preview/decision-vote', { id:params.voteId, account:actor, supports:params.supports });
+        result = await request.preview('preview/decision-vote', {id:params.voteId, account:actor, supports:params.supports});
         output.replaceChildren();
         decisionReview(output, result, observed, path, params.supports);
-        description = voteLabel();
+        description = `Vote ${params.supports ? 'Yes' : 'No'} on Decision #${params.voteId}`;
       } else {
         const id = params.proposalId;
-        result = await preview(withdraw ? 'preview/conviction-withdraw' : 'preview/conviction-stake', { id, account:actor, amount:params.amount });
+        result = await request.preview(withdraw ? 'preview/conviction-withdraw' : 'preview/conviction-stake', {id, account:actor, amount:params.amount});
         output.replaceChildren();
         const support = result.support;
         const token = support?.token;
@@ -3667,19 +3737,22 @@ function renderRequest(route, { decodeRequestLink, requestExpired, requestRefusa
         description = !withdraw ? `Support with ${amount}` : support?.accountAfterRaw === '0' ? 'Remove all support'
           : support && token ? `Lower support to ${formatExactAmount(support.accountAfterRaw, token).text}` : `Withdraw ${amount} of support`;
       }
-      if (!result.tx) throw Error(requestRefusal.deployment);
-      attachSigning(output, result.tx, description, prepare, undefined, receipt => {
-        complete(receipt);
-        review.hidden = true;
-      });
+      attachSigning(output, result.tx, description, prepare, undefined, request.complete);
     } catch (error) {
-      if (section.isConnected) output.textContent = displayError(error);
+      request.show(output, displayError(error), prepare);
     } finally { review.disabled = false; }
   };
   review.onclick = prepare;
+  void prepare();
 }
 
-async function render() {
+function showUnavailableRequest(request, message) {
+  const output = document.createElement('div');
+  main.append(output);
+  request.show(output, message);
+}
+
+async function render({editedProposal} = {}) {
   const redirects = {'':'#/forum', '#/':'#/forum', '#/proposals':'#/forum',
     '#/decisions':'#/forum?type=decisions', '#/votes':'#/forum?type=decisions', '#/cases':'#/disputes',
     '#/my-support':'#/account/support', '#/staking':'#/disputes', '#/keepers':'#/disputes',
@@ -3687,8 +3760,15 @@ async function render() {
   const legacyCases = /^#\/keepers\/cases(\/\d+)?$/.exec(location.hash);
   const redirect = redirects[location.hash] || (legacyCases && `#/disputes/your-cases${legacyCases[1] || ''}`);
   if (redirect) location.replace(redirect);
-  const route = redirect || location.hash;
+  let route = redirect || location.hash;
+  renderedRoute = route;
+  renderedRequest = history.state?.requestPayload;
   const turn = ++generation;
+  if (activeSigningPanel?.hasAttribute('data-request-review') && !signingPending()) {
+    const panel = activeSigningPanel;
+    dismissSigningPanel(panel);
+    panel.hidden = true;
+  }
   main.onclick = null;
   delete main.dataset.itemRoute;
   main.classList.toggle('community-surface', network === 'deployment' && /^#\/wiki(?:\/|$)/.test(route));
@@ -3697,11 +3777,25 @@ async function render() {
   loadingView();
   const freshness=document.querySelector('#index-freshness');
   if (freshness) { freshness.hidden=true; void api('index-status').then(({status})=>{if(turn!==generation)return;const text=status?.lagSeconds!==null && status?.lagSeconds!==undefined ? `Updated ${status.lagSeconds} s ago` : status?.errors ? 'Some information may be incomplete.' : '';freshness.textContent=text;freshness.hidden=!text;}).catch(()=>{}); }
+  if (requestConfirmation?.destination !== route) requestConfirmation = undefined;
+  let request;
   try {
-    if (route === '#/request' || route.startsWith('#/request/')) {
+    const publicRequest = route === '#/request' || route.startsWith('#/request/');
+    const payload = publicRequest ? route.slice('#/request/'.length) : history.state?.requestPayload;
+    if (publicRequest || payload) {
       const requestLink = await import('./request-link.js');
-      if (turn === generation) renderRequest(route, requestLink);
-      return;
+      if (turn !== generation) return;
+      let parsed;
+      try { parsed = requestLink.parseRequestLink(payload); }
+      catch (error) { main.innerHTML = heading('Request link', error.message); return; }
+      const destination = requestRoute(parsed);
+      if (publicRequest) {
+        history.replaceState({requestPayload:payload}, '', destination);
+        route = renderedRoute = destination;
+        renderedRequest = payload;
+        updateShell(route);
+      }
+      if (route === destination) request = requestContext(route, payload, parsed, requestLink);
     }
     if (route === '#/new-post') { main.innerHTML = newPostChoices(); return; }
     if (route === '#/forum/new') { renderForumForm(main, api, forumActor(), network === 'offline'); return; }
@@ -3819,10 +3913,12 @@ async function render() {
     }
     const newProposalMatch = route.match(/^#\/proposal\/new(?:\?(.*))?$/i);
     if (newProposalMatch) {
-      if (!signingAllowed) { main.innerHTML = heading('New proposal', 'On-chain wallet actions are unavailable for this deployment.'); return; }
-      const params = new URLSearchParams(newProposalMatch[1]), kind = params.get('type'), post = params.get('post');
-      main.innerHTML = newProposal(['funding','signaling'].includes(kind) ? kind : null);
-      wireNewProposal(/^[a-f0-9-]{36}$/i.test(post || '') ? post : null);
+      if (!request && !signingAllowed) { main.innerHTML = heading('New proposal', 'On-chain wallet actions are unavailable for this deployment.'); return; }
+      const params = new URLSearchParams(newProposalMatch[1]), post = params.get('post');
+      const prefill = request?.params ?? editedProposal;
+      const kind = prefill ? proposalKind(prefill) : params.get('type');
+      main.innerHTML = newProposal(['funding','signaling'].includes(kind) ? kind : null, request, prefill);
+      wireNewProposal(/^[a-f0-9-]{36}$/i.test(post || '') ? post : null, request, prefill);
       return;
     }
     const postProposals = route.match(/^#\/proposals\/by-post\/([0-9a-f-]{36})$/i);
@@ -3838,8 +3934,8 @@ async function render() {
     const id = decision?.[1] ?? match?.[2];
     const kind = match?.[1] === 'decision-case' ? 'votes' : 'proposals';
     if (!id) { main.innerHTML = '<h1>Page unavailable</h1><a class="textlink" href="#/forum">Back to feed</a>'; return; }
-    const view = decision ? await voteDetail(id, discussion)
-      : match[1] === 'proposal' ? await detail(id, discussion)
+    const view = decision ? await voteDetail(id, discussion, request)
+      : match[1] === 'proposal' ? await detail(id, discussion, request)
       : match[1] === 'challenge' ? await challenge(id)
       : await caseView(id, kind, discussion);
     if (turn !== generation) return;
@@ -3847,14 +3943,25 @@ async function render() {
     main.innerHTML = typeof view === 'string' ? view : view.html;
     if (view.data) wireForumPost(main, view.data, api, e, render);
     else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api);
-    if (decision) wireDecision(id);
+    if (request) wireRequestAction(request);
+    else if (decision) wireDecision(id);
     else if (match[1] === 'proposal') {
       wireGovernance(id);
       main.querySelector('[data-retry-proposal]')?.addEventListener('click', render);
     } else if (match[1] === 'challenge') wireChallenge(id);
     else await wireKeeperCase(id, kind, () => turn === generation);
   } catch (err) {
-    if (turn === generation) failure(err);
+    if (turn === generation) {
+      failure(err);
+      if (request) showUnavailableRequest(request, displayError(err));
+    }
+  } finally {
+    if (turn === generation && route === location.hash && requestConfirmation?.destination === route) {
+      const { notice } = requestConfirmation;
+      requestConfirmation = undefined;
+      main.prepend(notice);
+      notice.focus();
+    }
   }
 }
 async function startApp() {
@@ -3912,12 +4019,15 @@ document.addEventListener('pointerdown', event => {
   if (!document.querySelector('#wallet-control').contains(event.target)) walletConnectError.hidden = true;
 });
 const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api), loadPosts: async () => recentFeed.size ? [...recentFeed.values()] : (await loadForumFeed(1, 'active')).posts});
+window.addEventListener('pagehide', () => {
+  requestConfirmation = undefined;
+  main.querySelector('.request-confirmation')?.remove();
+});
+window.addEventListener('popstate', () => {
+  // Different entries can have the same action hash, so hashchange alone misses Back/Forward.
+  if (appReady && renderedRoute === location.hash && (renderedRequest || history.state?.requestPayload)) void render();
+});
 window.addEventListener("hashchange", () => {
-  if (activeSigningPanel?.hasAttribute('data-request-review') &&
-      !activeSigningPanel.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])')) {
-    dismissSigningPanel(activeSigningPanel);
-    transactionPanel.hidden = true;
-  }
   for (const receipt of document.querySelectorAll("#transaction-progress [data-complete]")) if (!activeSigningPanel?.contains(receipt)) receipt.remove();
   walletMenu.open = false;
   window.scrollTo(0, 0);

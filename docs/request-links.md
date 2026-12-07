@@ -1,20 +1,42 @@
 # Request links v1
 
 An agent posts an action summary in chat, followed by a link to the Honey app.
-The member reviews the remaining steps together in Honey and then approves
-them in their wallet. A wallet that reports atomic batch support on the
-connected chain can approve the whole proposal sequence together. Otherwise,
-Honey opens each wallet prompt after checking the previous receipt. The member
-can stop the remaining steps, and Honey asks for a fresh review if the plan,
-wallet or network changes or a check fails.
+Honey opens the action's usual page with its signing panel already open.
+A proposal request fills in the title, source link, amount and type on the
+new proposal page. A support request shows the amount to add or withdraw on
+the proposal page. A vote request shows the requested choice on the Decision
+page. Request values are locked. **Edit** clears the request and opens the
+usual flow. The new proposal form keeps its prefilled values as editable fields.
+
+The signing panel shows what will change and checks the request, the connected
+account and the network. The wallet receives a transaction or batch only after
+the member clicks the panel's confirmation button. If the wallet reports
+atomic batch support on the connected chain, the member can approve the whole
+proposal sequence together. Otherwise Honey opens each wallet prompt after
+checking the previous receipt. The member can stop the remaining steps. Honey
+asks for a fresh review if the plan, wallet or network changes or a check fails.
+
+After the last receipt is verified, Honey opens the new or updated proposal or
+the Decision that received the vote. The result page shows a one-time
+confirmation with the transaction link when an explorer is available and the
+message “You can tell your agent it's done.” Back skips the completed request,
+and reloading the result page clears the confirmation. If the member has
+already left the request page, Honey leaves them where they are.
 
 ## Format
 
 Use `<app base URL>/#/request/<payload>`. Encode the UTF-8 bytes of
 `JSON.stringify(request)` as unpadded base64url. The encoded payload can be at
-most 2048 characters. The fragment is decoded in the browser. The app sends the
-action parameters to its existing preview endpoints only when the member asks
-to review the action with the expected wallet. Links carry parameters alone.
+most 2048 characters. Honey decodes the fragment in the browser, then replaces
+that history entry with the regular action URL. The encoded payload is stored
+in that entry's browser history state so reloading or returning to the entry
+restores request mode. Back goes to the preceding entry. Copying the action
+URL shares the regular page. Use the original request link to share the request.
+Edit and successful completion clear the stored request.
+
+Honey sends action parameters to its existing preview endpoints when the
+action page opens with the expected wallet and the request checks pass. Links
+carry parameters alone.
 
 The top-level keys, in encoder order, are `v`, `chainId`, `account`, optional
 `expires`, `action`, and `params`.
