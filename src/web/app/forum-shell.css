@@ -145,8 +145,6 @@ body > .ambient { display: none; }
 }
 .cancel-panel #cancel-preview:empty { display: none; }
 .cancel-panel .signing-panel :is(.signing-panel-heading, .signing-caption, .proposal-sequence, .confirmation-count, .signing-help, .tx-b > div, .signing-cancel:not([hidden])) { display: none !important; }
-.cancel-simulation { display: none; }
-.cancel-panel .signing-panel:has([data-confirm-action]:enabled:not([hidden])):not(:has(.tx-status[role=alert])) .cancel-simulation { display: block; order: 6; margin: 4px 0 0; color: var(--muted); font-size: 13px; }
 .cancel-panel .signing-panel h2.signing-title { order: 0; margin: 0 0 8px; font-size: 16px; letter-spacing: 0; }
 .cancel-panel .signing-panel .request-notice { order: 1; }
 .cancel-panel .journey-signing-body { overflow: visible; }

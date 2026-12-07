@@ -905,12 +905,6 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   const supportFlow = ['conviction.stake','conviction.withdraw'].includes(tx.intent?.kind);
   const keeperReview = tx._signingContext?.keeperReview;
   const cancelFlow = tx.intent?.kind === 'conviction.cancel';
-  if (cancelFlow) {
-    const simulation = document.createElement('p');
-    simulation.className = 'cancel-simulation';
-    simulation.textContent = 'This proposal can be cancelled.';
-    target.append(simulation);
-  }
   const journeyFlow = cancelFlow || supportFlow || Boolean(keeperReview) || ['decision.vote','decision.voteRepresentative','decision.execute','conviction.execute'].includes(tx.intent?.kind);
   const proposalFlow = target.id === 'new-proposal-result';
   const keeperFlow = Boolean(keeperReview);
@@ -1907,22 +1901,24 @@ async function detail(id, supplied, request) {
   const requested = formatAmount(p.requestedAmount, d.tokens?.requested).text;
   const [label, state] = proposalStatus(p, d, p.status);
   const status = {label:label || 'Unavailable', tone:{Cancelled:'t-rose', Executed:'t-green', Challenged:'t-amber', Paused:'t-amber'}[state]};
-  const summary = proposalStatusCard(d, isSignal, state, requested);
+  const closed = ['Cancelled','Executed'].includes(p.status);
+  const disputeOutcome = {
+    Accepted:'Dispute resolved: the proposal was rejected.',
+    Rejected:'Dispute resolved: the proposal stands.',
+    Voided:'Dispute voided: the proposal stands.',
+  }[d.court?.challengeState];
+  const summary = proposalStatusCard(d, isSignal, state, requested, closed ? disputeOutcome : undefined);
   const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
   const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
   const cancelRequest = request?.action === 'conviction.cancel';
   const canCancel = (!request || cancelRequest) && location.hash === `#/proposal/${id}` &&
     signingAllowed && walletConnected && BigInt(id) !== 1n && p.status === 'Active' &&
     p.submitter?.toLowerCase() === account.toLowerCase();
+  const canWithdraw = walletConnected && wholeAmount(d.accountStakeRaw) && BigInt(d.accountStakeRaw) > 0n;
   const control = request ? requestActionControl(request, d.tokens?.support?.symbol)
-    : signingAllowed && !d.creationOnly ? supportControl({...d,id}, canCarry) : '';
+    : signingAllowed && !d.creationOnly && (!closed || canWithdraw) ? supportControl({...d,id}, canCarry) : '';
   const cancel = canCancel || cancelRequest ? `<section class="panel cancel-panel" id="cancel-result" hidden><div id="cancel-preview"></div><button type="button" class="text-action" data-keep-proposal>Keep proposal</button></section>` : '';
-  const dispute = {
-    Accepted:'Dispute resolved: the proposal was rejected.',
-    Rejected:'Dispute resolved: the proposal stands.',
-    Voided:'Dispute voided: the proposal stands.',
-    Waiting:'Waiting for the proposer to respond.',
-  }[d.court?.challengeState];
+  const dispute = d.court?.challengeState === 'Waiting' ? 'Waiting for the proposer to respond.' : !closed && disputeOutcome;
   const action = d.court?.challengeState === 'Disputed' ? `<a class="textlink" href="#/case/${e(id)}">View dispute</a>`
     : (signingAllowed || network === 'offline') && p.status === 'Active' && d.court?.challengeState === 'Unchallenged' ? `<a class="textlink" href="#/challenge/${e(id)}">Challenge</a>` : dispute ? e(dispute) : '';
   const side = summary + carry + control + cancel + '<section class="journey-where" data-journey-where></section>' + (action ? `<p>${action}</p>` : '');
@@ -3300,15 +3296,15 @@ function fundingStatus(detail) {
   return fundingMeter(detail.display);
 }
 
-function proposalStatusCard(d, signal, state, requested) {
+function proposalStatusCard(d, signal, state, requested, disputeOutcome) {
   const rows = [['Support', formatAmount(d.data.stakedTokens, d.tokens?.support).text]];
-  let summary = {
-    Cancelled: 'Support is closed.',
-    Executed: signal ? 'Support is closed.' : 'Funding sent.',
+  let summary = disputeOutcome || {
+    Cancelled: 'Cancelled by the proposer',
+    Executed: 'Carried out',
     Challenged: 'Support is paused.',
     Paused: 'Support is paused.',
   }[state];
-  if (summary) summary = `<p>${summary}</p>`;
+  if (summary) summary = `<p>${e(summary)}</p>`;
   else if (!signal) {
     rows.unshift(['Requested', requested]);
     if (overPoolLimit(d)) summary = poolLimitStatus;

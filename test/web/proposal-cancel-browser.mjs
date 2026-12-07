@@ -34,6 +34,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     '6':'Create a garden seed library',
     '7':'Build a neighbourhood tool library',
     '10':'Add a new compost station',
+    '14':'Extend the community kitchen',
   };
   const titleFor = id => titles[id] || 'Fixture proposal ' + id;
   const postId = '11111111-1111-4111-8111-111111111111';
@@ -48,7 +49,9 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     '12':{status:'Active'},
     '13':{status:'Executed', ...funding},
     '14':{status:'Cancelled', ...funding},
+    '15':{status:'Cancelled'},
   };
+  const retainedStake = {'13':String(5n * unit), '14':String(12n * unit)};
   const token = {symbol:'HNY', decimals:18};
   const previews = [], receipts = [];
   let disconnected = false, revert = false, rejectReceipt = false;
@@ -78,9 +81,10 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     else if (path === 'wallet-balance') json = {balanceRaw:String(80n * unit), token, block:'1'};
     else if (id && proposals[id]) json = {
       metadata:{title:titleFor(id)},
-      accountStakeRaw:'0',
+      accountStakeRaw:retainedStake[id] || '0',
       data:{requestedAmount:'0', stakedTokens:String(125n * unit), submitter:actor, beneficiary:actor, ...proposals[id]},
       tokens:{requested:token, support:token},
+      ...(id === '15' && {court:{challengeState:'Accepted'}}),
       ...(id === '7' && {display:{currentShare:.039, neededShare:.044, outcome:'mayPass', blocksToPass:69120}}),
     };
     else if (path === 'preview/conviction-cancel') {
@@ -133,8 +137,8 @@ await withSyntheticBrowser({}, async ({page, open}) => {
   const assertReview = async () => {
     await panel.getByRole('heading', {name:'Cancel proposal', exact:true}).waitFor();
     await panel.getByText(cancelCopy, {exact:true}).waitFor();
-    await panel.getByText('This proposal can be cancelled.', {exact:true}).waitFor();
     await confirm.waitFor();
+    assert.equal(await panel.getByText('This proposal can be cancelled.', {exact:true}).count(), 0);
     await keep.waitFor();
     assert.equal(await support.isVisible(), false);
   };
@@ -144,6 +148,8 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     await status(type + ' · Cancelled');
     assert.equal(await control.count(), 0);
     assert.equal(await panel.isVisible(), false);
+    await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
+    assert.equal(await support.count(), 0);
   };
 
   const output = process.env.HONEY_SCREENSHOT_DIR;
@@ -164,9 +170,19 @@ await withSyntheticBrowser({}, async ({page, open}) => {
 
     await open('proposal/10');
     await status('Signaling · Cancelled');
-    await card.getByText('Support is closed.', {exact:true}).waitFor();
+    await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
     await card.getByText('125 HNY', {exact:true}).waitFor();
+    assert.equal(await support.count(), 0);
     await capture('cancelled');
+
+    if (width === 1280 && theme === 'light') {
+      await open('proposal/14');
+      await status('Funding · Cancelled');
+      await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
+      await support.getByRole('button', {name:'Withdraw 12 HNY', exact:true}).waitFor();
+      await support.getByText('Withdraw this support to use it elsewhere.', {exact:true}).waitFor();
+      await capture('cancelled-with-support');
+    }
 
     await open('proposal/7');
     await status('Funding · Open');
@@ -202,7 +218,8 @@ await withSyntheticBrowser({}, async ({page, open}) => {
 
   for (const [id, label] of [
     ['8', 'Signaling · Open'], ['9', 'Signaling · Carried out'], ['10', 'Signaling · Cancelled'],
-    ['11', 'Signaling · Challenged'], ['13', 'Funding · Carried out'], ['14', 'Funding · Cancelled'], ['1'],
+    ['11', 'Signaling · Challenged'], ['13', 'Funding · Carried out'], ['14', 'Funding · Cancelled'],
+    ['15', 'Signaling · Cancelled'], ['1'],
   ]) {
     await open('proposal/' + id);
     await opened(id);
@@ -211,12 +228,24 @@ await withSyntheticBrowser({}, async ({page, open}) => {
       await card.getByText('125 HNY', {exact:true}).waitFor();
       assert.equal(await card.locator('.feed-meter').count(), 0);
     }
+    if (id === '9' || id === '13') await card.getByText('Carried out', {exact:true}).waitFor();
+    if (id === '9') assert.equal(await support.count(), 0);
+    if (id === '13') await support.getByRole('button', {name:'Withdraw 5 HNY', exact:true}).waitFor();
+    if (id === '15') {
+      const outcome = 'Dispute resolved: the proposal was rejected.';
+      await card.getByText(outcome, {exact:true}).waitFor();
+      assert.equal(await page.getByText(outcome, {exact:true}).count(), 1);
+      assert.equal(await support.count(), 0);
+    }
     assert.equal(await control.count(), 0, id);
   }
   disconnected = true;
   await page.evaluate(() => sessionStorage.setItem('fixture-disconnected', '1'));
-  await open('proposal/7');
+  await open('proposal/14');
   await page.reload();
+  await status('Funding · Cancelled');
+  assert.equal(await support.count(), 0);
+  await open('proposal/7');
   await opened('7');
   await page.waitForFunction(() => window.walletCalls.some(call => call.method === 'eth_accounts'));
   assert.equal(await control.count(), 0);
