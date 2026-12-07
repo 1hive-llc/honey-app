@@ -65,7 +65,7 @@ export function renderForumForm(main, api, actor, offline) {
     main.querySelector('form').onsubmit = async ev => {ev.preventDefault(); const form=ev.currentTarget; try {const url=form.elements.url.value.trim();const post=await api('write/post',{...(offline ? {topic:form.elements.topic.value} : {}),title:form.elements.title.value,body:form.elements.body.value,...(url?{url}:{})}); location.hash=`#/forum/post/${post.id}`;} catch(err){form.querySelector('[role=status]').textContent=displayError(err);}};
 }
 
-export function forumPostPage({data, post, type, actor, e, now, side = '', before = '', body = ''}) {
+export function forumPostPage({data, post, type, actor, e, now, side = '', before = '', body = '', status, cancelProposal = false}) {
   const replyPage = data?.replyPage || 1;
   const replies = post.replies || [];
   const own = item => actor && item.author?.toLowerCase() === actor.toLowerCase() && !item.agent && !item.deleted && !item.protocol;
@@ -80,18 +80,21 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
     ${time(item)}
   </div>`;
 
-  const actions = (item, replyId = '') => `<div class="post-actions">
-    ${replyId ? '' : forumVote(item, actor, e, data?.voteWeights)}
-    <button class="shell-control" type="button" ${replyId ? `data-reply-to="${e(replyId)}"` : 'id="forum-reply-focus" data-reply-focus'} aria-label="Reply" title="Reply">${icon('reply')}<span>Reply</span></button>
+  const menu = (item, replyId = '') => `
     <details><summary class="shell-control" aria-label="More actions" title="More actions">${icon('ellipsis')}</summary>
       <div class="shell-menu post-menu">
         <button type="button" ${replyId ? '' : 'id="forum-copy"'} data-copy-post="${e(replyId)}">Copy link</button>
         <button type="button" disabled title="Reporting is not available yet">Report</button>
-        ${own(item) ? `<button type="button" data-edit="${e(replyId)}">Edit</button><button type="button" data-delete="${e(replyId)}">Delete</button>` : ''}
+        ${!replyId && cancelProposal ? '<button type="button" data-review-cancel>Cancel proposal</button>' : ''}
+        ${data && own(item) ? `<button type="button" data-edit="${e(replyId)}">Edit</button><button type="button" data-delete="${e(replyId)}">Delete</button>` : ''}
         ${actor && data?.moderator && !item.hidden && !item.moderation?.hidden ? `<button type="button" data-hide="${e(replyId)}">Hide</button>` : ''}
         ${!replyId && actor && data?.moderator && (item.pinned || !item.deleted && !item.moderation?.hidden) ? `<button type="button" data-pin-post>${item.pinned ? 'Unpin' : 'Pin'}</button>` : ''}
       </div>
-    </details>
+    </details>`;
+  const actions = (item, replyId = '') => `<div class="post-actions">
+    ${replyId ? '' : forumVote(item, actor, e, data?.voteWeights)}
+    <button class="shell-control" type="button" ${replyId ? `data-reply-to="${e(replyId)}"` : 'id="forum-reply-focus" data-reply-focus'} aria-label="Reply" title="Reply">${icon('reply')}<span>Reply</span></button>
+    ${menu(item, replyId)}
   </div>`;
   const url = externalPostUrl(post.url);
   const external = url && url.origin !== location.origin;
@@ -102,10 +105,10 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
     : '<div class="community-composer"><button type="button" class="text-action" data-connect-wallet>Sign in to reply</button></div>';
   return `${before}<div class="forum-item">
     <article class="community-post forum-opener">
-      <p class="forum-type">${postTypes[type][1]}${post.pinned ? ' · <span>Pinned</span>' : ''}</p><h1>${e(post.title)}</h1>
+      <p class="forum-type">${postTypes[type][1]}${status ? ` · <span class="proposal-page-status${status.tone ? ' ' + e(status.tone) : ''}">${e(status.label)}</span>` : ''}${post.pinned ? ' · <span>Pinned</span>' : ''}</p><h1>${e(post.title)}</h1>
       ${attribution(post)}
       <div class="community-prose">${url ? `<p><a href="${e(url.href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${e(url.hostname)}${external ? ' ↗' : ''}</a></p>` : ''}${text(post)}${body}</div>
-      ${data ? actions(post) : `<div class="post-actions">${forumVote(post, actor, e)}</div>`}${own(post) && type === 'discussions' ? `<a class="textlink forum-convert" href="#/proposal/new?post=${e(post.id)}">Turn into a proposal</a>` : ''}
+      ${data ? actions(post) : `<div class="post-actions">${forumVote(post, actor, e)}${cancelProposal ? menu(post) : ''}</div>`}${own(post) && type === 'discussions' ? `<a class="textlink forum-convert" href="#/proposal/new?post=${e(post.id)}">Turn into a proposal</a>` : ''}
       <span id="forum-copy-status" role="status"></span><div id="forum-result" role="status"></div>
     </article>
     ${side ? `<aside class="forum-item-side">${side}</aside>` : ''}
@@ -159,6 +162,15 @@ export function wireForumVotes(root, api) {
 }
 
 export function wireForumPost(main, data, api, e, refresh) {
+  void showAuthorIdentities(main, api);
+  main.querySelectorAll('[data-copy-post]').forEach(button => button.onclick = async () => {
+    const link = new URL(location.href);
+    if (button.dataset.copyPost) link.searchParams.set('reply', button.dataset.copyPost);
+    try { await navigator.clipboard.writeText(link.href); main.querySelector('#forum-copy-status').textContent = 'Link copied.'; }
+    catch { main.querySelector('#forum-copy-status').textContent = 'Copy unavailable.'; }
+    button.closest('details').open = false;
+  });
+  if (!data) return;
   const post = data?.rows?.[0];
   const composer = main.querySelector('#forum-reply');
   let parent = null;
@@ -174,18 +186,10 @@ export function wireForumPost(main, data, api, e, refresh) {
   });
   const reply = new URL(location.href).searchParams.get('reply');
   if (reply) document.getElementById('reply-' + reply)?.scrollIntoView({block:'center'});
-  void showAuthorIdentities(main, api);
   wireForumVotes(main, api);
   main.querySelectorAll('[data-reply-focus]').forEach(button => button.onclick = () => {
     const target = main.querySelector('#forum-reply textarea, .community-composer button');
     target?.focus();
-  });
-  main.querySelectorAll('[data-copy-post]').forEach(button => button.onclick = async () => {
-    const link = new URL(location.href);
-    if (button.dataset.copyPost) link.searchParams.set('reply', button.dataset.copyPost);
-    try { await navigator.clipboard.writeText(link.href); main.querySelector('#forum-copy-status').textContent = 'Link copied.'; }
-    catch { main.querySelector('#forum-copy-status').textContent = 'Copy unavailable.'; }
-    button.closest('details').open = false;
   });
   main.querySelector('#forum-reply')?.addEventListener('submit',async ev=>{ev.preventDefault();const form=ev.currentTarget;try{await api('write/reply',{id:post.id,text:ev.currentTarget.elements.text.value,parent}); await refresh();}catch(err){form.querySelector('[role=status]').textContent=displayError(err);}});
   main.querySelectorAll('[data-hide]').forEach(button => button.onclick=async()=>{try {await api('write/hide-post',{id:post.id,replyId:button.dataset.hide || null}); await refresh();} catch(err) {main.querySelector('#forum-result').textContent=displayError(err);}});

@@ -130,6 +130,41 @@ body > .ambient { display: none; }
 .forum-status-card .feed-status strong { font-size: 22px; color: var(--ink); }
 .forum-status-card .support-rows { border-top: 1px solid var(--line); padding-top: 8px; margin: 0; }
 .forum-status-card .support-rows b { color: var(--ink); }
+.proposal-page-status[class*="t-"] { color: color-mix(in srgb, var(--hue) 68%, var(--ink)); }
+.forum-item:has(.proposal-page-status) .forum-status-card > p { margin: 0; }
+.forum-item:has(.proposal-page-status) .forum-status-card > .support-rows:first-child { padding-top: 0; border-top: 0; }
+.cancel-panel .signing-panel {
+  position: static;
+  width: auto;
+  height: auto;
+  max-height: none;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cancel-panel #cancel-preview:empty { display: none; }
+.cancel-panel .signing-panel :is(.signing-panel-heading, .signing-caption, .proposal-sequence, .confirmation-count, .signing-help, .tx-b > div, .signing-cancel:not([hidden])) { display: none !important; }
+.cancel-simulation { display: none; }
+.cancel-panel .signing-panel:has([data-confirm-action]:enabled:not([hidden])):not(:has(.tx-status[role=alert])) .cancel-simulation { display: block; order: 6; margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+.cancel-panel .signing-panel h2.signing-title { order: 0; margin: 0 0 8px; font-size: 16px; letter-spacing: 0; }
+.cancel-panel .signing-panel .request-notice { order: 1; }
+.cancel-panel .journey-signing-body { overflow: visible; }
+.cancel-panel .signing-panel .tx-status { order: 7; }
+.cancel-panel .signing-panel .note { margin-top: 0; }
+.cancel-panel .journey-signing-footer { padding: 12px 0 0; background: transparent; }
+.cancel-panel [data-keep-proposal] {
+  display: block;
+  margin: 4px auto 0;
+  padding: 8px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.cancel-panel [data-keep-proposal]:hover { text-decoration: underline; }
+.cancel-panel:has([data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])) [data-keep-proposal] { display: none; }
 .post-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); }
 .post-actions details { position: relative; }
 .post-actions button { font-family: var(--sans); cursor: pointer; }
@@ -141,6 +176,7 @@ body > .ambient { display: none; }
 .post-votes button[aria-pressed="true"], .post-votes button:hover:not(:disabled) { background: var(--shell-button); color: var(--ink); }
 .post-menu { position: absolute; top: calc(100% + 4px); left: 0; min-width: 125px; z-index: 2; }
 .post-menu button { width: 100%; text-align: start; }
+.post-menu:has([data-review-cancel]) { width: max-content; }
 .post-menu button:disabled { color: var(--muted); cursor: default; }
 .forum-convert { display: inline-block; margin: 12px 12px 0 0; }
 .forum-replies { grid-area: 2 / 1; margin-top: 24px; border-top: 1px solid var(--line); padding-top: 22px; min-width: 0; }
