@@ -81,6 +81,9 @@ export function parseRequestLink(payload) {
     case 'conviction.withdraw':
       if (!hasKeys(params, ['proposalId', 'amount']) || !validId(params.proposalId) || !validAmount(params.amount, true)) invalid();
       break;
+    case 'conviction.cancel':
+      if (!hasKeys(params, ['proposalId']) || !validId(params.proposalId)) invalid();
+      break;
     case 'decision.vote':
       if (!hasKeys(params, ['voteId', 'supports']) || !validId(params.voteId) || typeof params.supports !== 'boolean') invalid();
       break;
