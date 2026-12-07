@@ -88,7 +88,7 @@ try {
   await page.reload();
   await page.goto(`http://127.0.0.1:${server.address().port}/#/proposal/22`);
   await page.reload(); // Start the detail capture without the synthetic pending sign-in.
-  await page.locator('.forum-type').getByText('Signaling',{exact:true}).waitFor();
+  await page.locator('.forum-type').getByText('Signaling · Open',{exact:true}).waitFor();
   if(output){await page.evaluate(t=>document.documentElement.dataset.theme=t,theme);await page.screenshot({path:join(output,`signaling-detail-${width}-${theme}.png`)});}
   await page.close();
  }

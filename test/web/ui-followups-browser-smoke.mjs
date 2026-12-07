@@ -24,7 +24,7 @@ for(const width of [390,1440]) for(const pageName of ['decision','decision-no-da
   assert.equal(await page.locator('.decision-represent').count(),0);
   if (pageName === 'decision-paused') assert.equal(await page.getByRole('link',{name:'View dispute'}).getAttribute('href'),'#/decision-case/0');
  } else {
-  assert.equal(await page.locator('.forum-type').innerText(),'Signaling');
+  assert.equal(await page.locator('.forum-type').innerText(),pageName === 'disputed' ? 'Signaling · Challenged' : 'Signaling · Open');
   assert.doesNotMatch(await page.locator('.forum-status-card').innerText(), /passes at|%/);
   assert.equal(await page.locator('#execute-form').count(), 0);
   const expected = {proposal:'Dispute resolved: the proposal was rejected.', rejected:'Dispute resolved: the proposal stands.', voided:'Dispute voided: the proposal stands.', unavailable:'Waiting for the proposer to respond.', disputed:'View dispute', unchallenged:'Challenge'}[pageName];
