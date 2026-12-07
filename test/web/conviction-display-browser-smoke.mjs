@@ -14,8 +14,9 @@ const states = {
 };
 async function checkMeter(page, state) {
  const card = page.locator('.forum-status-card');
+ await page.locator('.forum-opener .forum-type').getByText(`Funding · ${state.label}`,{exact:true}).waitFor();
  if (state.outcome !== 'mayPass') {
-  await card.getByText(state.label,{exact:true}).waitFor();
+  await card.locator('.support-rows > div').filter({hasText:'Support'}).getByText('1 HNY',{exact:true}).waitFor();
   assert.equal(await card.locator('.feed-meter').count(),0);
   return;
  }

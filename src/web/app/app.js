@@ -566,7 +566,8 @@ transactionPanel.hidden = true;
 const transactionLedger = document.createElement('ol');
 transactionLedger.className = 'proposal-sequence';
 transactionPanel.append(transactionLedger);
-document.querySelector('#transaction-progress').append(transactionPanel);
+const transactionProgress = document.querySelector('#transaction-progress');
+transactionProgress.append(transactionPanel);
 function adoptTransactionReview(source) {
   if (activeSigningPanel && activeSigningPanel !== transactionPanel && (activeSigningPanel.hasAttribute('data-pending-signature') || activeSigningPanel.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])'))) throw Error('Finish the pending confirmation before starting another action.');
   if (activeSigningPanel === transactionPanel && transactionPanel.querySelector('.tx[data-submitted]:not([data-complete]), .tx:not([data-complete]) [data-confirm-action]:disabled:not([hidden])')) throw Error('Finish the pending confirmation before starting another action.');
@@ -588,6 +589,8 @@ function adoptTransactionReview(source) {
     if (child === incoming) child.remove();
     else transactionPanel.append(child);
   }
+  if (source.id === 'cancel-preview') source.after(transactionPanel);
+  else if (transactionPanel.parentElement !== transactionProgress) transactionProgress.append(transactionPanel);
   transactionPanel.dataset.sourceId = source.id;
   transactionPanel.hidden = false;
   return transactionPanel;
@@ -788,7 +791,9 @@ async function refreshTransactionCards(partial = false) {
     if (main.querySelector('.forum-item') && !staged.querySelector('.forum-item-side')) {
       await render();
     } else if (main.querySelector('.forum-item')) {
-      if (partial) replace('.forum-status-card');
+      replace('.forum-opener .forum-type');
+      if (partial || main.querySelector('#cancel-result:not([hidden])')) replace('.forum-status-card');
+      else if (Boolean(main.querySelector('[data-review-cancel]')) !== Boolean(staged.querySelector('[data-review-cancel]'))) await render();
       else { replace('.forum-item-side'); wireGovernance(match[1]); }
     } else {
       replace('.d-head'); replace('.d-grid .col > .card:first-child');
@@ -1881,12 +1886,6 @@ const cancelTitle = 'Cancel proposal';
 const cancelCopy = "Your proposal closes and can't get more support. Your collateral is released. Supporters can withdraw their support afterwards.";
 const cancelUnavailable = 'Only the wallet that submitted an open proposal can cancel it.';
 
-function cancelControl(id, proposal, request) {
-  if (!signingAllowed || !walletConnected || BigInt(id) === 1n || proposal.status !== 'Active' ||
-      proposal.submitter?.toLowerCase() !== account.toLowerCase()) return '';
-  return `<section class="panel"><button type="button" class="btn btn-quiet" data-review-cancel>${request ? 'Review in Honey' : cancelTitle}</button><div id="cancel-result"></div></section>`;
-}
-
 async function detail(id, supplied, request) {
   let d; try { d = await api("proposals/" + encodeURIComponent(id) + (walletConnected ? `?account=${encodeURIComponent(account)}` : "")); } catch { const known = list.find(row => row.id === id)?.title; return `${journeyCrumbs}<div class="d-head journey-head"><div class="d-title"><div class="line1"><span class="meta">Proposal #${e(id)}</span></div><h1>${known ? e(known) : `Proposal #${e(id)}: details unavailable`}</h1>${known ? '' : "<p>This proposal can't be read on this DAO.</p>"}</div></div><div class="d-grid journey-grid"><div class="col">${card('Support', `<div class="cv-display unread"><div class="status-top"><span class="pct">–</span><span class="of">Support figures unavailable</span></div><div class="cv-track"></div><div class="cv-scale"><span>0%</span><span>6%</span></div></div>${journeyStats(null,'not available')}${supportWikiLink()}`)}</div><aside class="rail"><section class="panel support-panel"><h2>Your support</h2><button type="button" class="btn btn-primary" data-retry-proposal>Try again</button></section></aside></div>`; }
   const p = d.data;
@@ -1899,29 +1898,30 @@ async function detail(id, supplied, request) {
   const discussion = await linkedDiscussion('proposal', id, supplied, postId);
   const success = creationReceipt?.proposalId === id ? `<section role="status" class="proposal-success"><strong>Proposal created</strong><span>Confirmed by your wallet network</span><a download="${e(creationReceipt.hash)}.json" href="data:application/json,${encodeURIComponent(JSON.stringify(creationReceipt))}">Transaction receipt</a></section>` : '';
   const isSignal = signaling(p);
-  if (isSignal && !signalingRanks.has(String(id))) {
-    await loadSignalingRanks();
-  }
   const requested = formatAmount(p.requestedAmount, d.tokens?.requested).text;
-  const supported = formatAmount(p.stakedTokens, d.tokens?.support).text;
-  const eta = passEstimate(d.display?.blocksToPass);
-  const status = isSignal ? signalStatus({...d,id}) : fundingStatus(d,true);
-  const facts = isSignal ? '' : `${eta && d.display?.outcome === 'mayPass' ? `<p class="note">May pass in ${e(eta)}</p>` : ''}${journeyRows([['Requested',requested],['Support',supported]])}`;
-  const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
-  const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
-  const cancel = (!request || request.action === 'conviction.cancel') && location.hash === `#/proposal/${id}`
-    ? cancelControl(id, p, request) : '';
-  const control = request ? requestActionControl(request, d.tokens?.support?.symbol)
-    : signingAllowed && !d.creationOnly ? supportControl({...d,id}, canCarry) : '';
-  const dispute = {
+  const [label, state] = proposalStatus(p, d, p.status);
+  const status = {label:label || 'Unavailable', tone:{Cancelled:'t-rose', Executed:'t-green', Challenged:'t-amber', Paused:'t-amber'}[state]};
+  const closed = ['Cancelled','Executed'].includes(p.status);
+  const disputeOutcome = {
     Accepted:'Dispute resolved: the proposal was rejected.',
     Rejected:'Dispute resolved: the proposal stands.',
     Voided:'Dispute voided: the proposal stands.',
-    Waiting:'Waiting for the proposer to respond.',
   }[d.court?.challengeState];
+  const summary = proposalStatusCard(d, isSignal, state, requested, closed ? disputeOutcome : undefined);
+  const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
+  const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
+  const cancelRequest = request?.action === 'conviction.cancel';
+  const canCancel = (!request || cancelRequest) && location.hash === `#/proposal/${id}` &&
+    signingAllowed && walletConnected && BigInt(id) !== 1n && p.status === 'Active' &&
+    p.submitter?.toLowerCase() === account.toLowerCase();
+  const canWithdraw = walletConnected && wholeAmount(d.accountStakeRaw) && BigInt(d.accountStakeRaw) > 0n;
+  const control = request ? requestActionControl(request, d.tokens?.support?.symbol)
+    : signingAllowed && !d.creationOnly && (!closed || canWithdraw) ? supportControl({...d,id}, canCarry) : '';
+  const cancel = canCancel || cancelRequest ? `<section class="panel cancel-panel" id="cancel-result" hidden><div id="cancel-preview"></div><button type="button" class="text-action" data-keep-proposal>Keep proposal</button></section>` : '';
+  const dispute = d.court?.challengeState === 'Waiting' ? 'Waiting for the proposer to respond.' : !closed && disputeOutcome;
   const action = d.court?.challengeState === 'Disputed' ? `<a class="textlink" href="#/case/${e(id)}">View dispute</a>`
     : (signingAllowed || network === 'offline') && p.status === 'Active' && d.court?.challengeState === 'Unchallenged' ? `<a class="textlink" href="#/challenge/${e(id)}">Challenge</a>` : dispute ? e(dispute) : '';
-  const side = statusCard(status,facts) + carry + control + cancel + '<section class="journey-where" data-journey-where></section>' + (action ? `<p>${action}</p>` : '');
+  const side = summary + carry + control + cancel + '<section class="journey-where" data-journey-where></section>' + (action ? `<p>${action}</p>` : '');
   if (!d.metadata?.title && !list.length) list = (await api('proposals').catch(() => null))?.rows || [];
   const title = d.metadata?.title || titleFor(id);
   const fallback = {title, author:d.creator || p.submitter, createdAt:postDate(d.metadata?.createdAt), body:`Proposal #${id}`};
@@ -1935,7 +1935,7 @@ async function detail(id, supplied, request) {
     }
   }
   lastRead.set(`${network}:${id}`, {d});
-  return itemView(isSignal ? 'signaling' : 'funding', fallback, discussion, {side, before:success, body});
+  return itemView(isSignal ? 'signaling' : 'funding', fallback, discussion, {side, before:success, body, status, cancelProposal:canCancel});
 }
 
 function wireGovernance(id) {
@@ -3276,42 +3276,52 @@ const compactMeter = (fill, max, threshold = null) => {
     </svg>`;
 };
 
-function fundingStatus(detail, cardView = false) {
-  const p = detail?.data, m = detail?.display;
-  if (!p) return '<span>Support unavailable</span>';
-  const [label, state] = proposalStatus(p, detail, p.status);
-  if (state !== 'Cancelled' && (detail.creationOnly || m?.outcome === 'overLimit')) return '<span class="feed-phase t-rose">Over pool limit</span>';
-  if (state && state !== 'Active') return `<span class="feed-phase ${statusTone(state)}">${e(label)}</span>`;
+function fundingMeter(m, emphasize = false) {
   if (!Number.isFinite(m?.currentShare)) return '<span>Support unavailable</span>';
   const threshold = Number.isFinite(m.neededShare) ? m.neededShare : null;
   const bar = compactMeter(m.currentShare, Math.max(.001, (threshold ?? 0.06) / .9, m.currentShare), threshold);
-  const figures = `<span>${cardView ? '<strong>' : ''}${shareLabel(m.currentShare)}${cardView ? '</strong>' : ''}${threshold === null ? '' : ' · passes at ' + shareLabel(threshold)}</span>`;
+  const share = shareLabel(m.currentShare);
+  const figures = `<span>${emphasize ? `<strong>${share}</strong>` : share}${threshold === null ? '' : ' · passes at ' + shareLabel(threshold)}</span>`;
   return `<span class="feed-status t-blue">${bar}${figures}</span>`;
 }
+const overPoolLimit = d => d.creationOnly || d.display?.outcome === 'overLimit';
+const poolLimitStatus = '<span class="feed-phase t-rose">Over pool limit</span>';
 
-let signalingRanks = new Map();
-async function loadSignalingRanks() {
-  const observed = [];
-  for (let page = 1; page <= 100; page++) {
-    const result = await api(page === 1 ? 'proposals' : `proposals?page=${page}`).catch(() => null);
-    if (!result?.rows || result.unknown || result.indexingErrors) return;
-    for (let index = 0; index < result.rows.length; index += 2) {
-      const details = await Promise.all(result.rows.slice(index,index + 2).filter(row => String(row.id) !== '1').map(async row => {
-        const detail = await api(`proposals/${encodeURIComponent(row.id)}`).catch(() => null);
-        return detail && {...detail,id:String(row.id)};
-      }));
-      if (details.some(detail => !detail)) return;
-      observed.push(...details);
-    }
-    if (!result.hasNext) { signalingRanks = rankSignals(observed); return; }
-  }
+function fundingStatus(detail) {
+  const p = detail?.data;
+  if (!p) return '<span>Support unavailable</span>';
+  const [label, state] = proposalStatus(p, detail, p.status);
+  if (state !== 'Cancelled' && overPoolLimit(detail)) return poolLimitStatus;
+  if (state && state !== 'Active') return `<span class="feed-phase ${statusTone(state)}">${e(label)}</span>`;
+  return fundingMeter(detail.display);
 }
+
+function proposalStatusCard(d, signal, state, requested, disputeOutcome) {
+  const rows = [['Support', formatAmount(d.data.stakedTokens, d.tokens?.support).text]];
+  let summary = disputeOutcome || {
+    Cancelled: 'Cancelled by the proposer',
+    Executed: 'Carried out',
+    Challenged: 'Support is paused.',
+    Paused: 'Support is paused.',
+  }[state];
+  if (summary) summary = `<p>${e(summary)}</p>`;
+  else if (!signal) {
+    rows.unshift(['Requested', requested]);
+    if (overPoolLimit(d)) summary = poolLimitStatus;
+    else if (state === 'Active') {
+      const eta = d.display?.outcome === 'mayPass' && passEstimate(d.display.blocksToPass);
+      summary = fundingMeter(d.display, true) + (eta ? `<p class="note">May pass in ${e(eta)}</p>` : '');
+    }
+  }
+  return statusCard(summary || '', journeyRows(rows));
+}
+
 function rankSignals(details) {
   const signals = details.filter(d => signaling(d?.data) && !d.data.reservedAbstain && d.data.status === 'Active' && wholeAmount(d.data.stakedTokens))
     .sort((a,b) => BigInt(a.data.stakedTokens) > BigInt(b.data.stakedTokens) ? -1 : BigInt(a.data.stakedTokens) < BigInt(b.data.stakedTokens) ? 1 : 0);
   return new Map(signals.map((d, index) => [String(d.id), `#${index + 1} of ${signals.length}`]));
 }
-function signalStatus(d, ranks = signalingRanks) {
+function signalStatus(d, ranks) {
   const [label, state] = proposalStatus(d.data, d, d.data?.status);
   if (state && state !== 'Active') return `<span class="feed-phase ${statusTone(state)}">${e(label)}</span>`;
   const rank = ranks.get(String(d.id));
@@ -3463,7 +3473,6 @@ async function loadForumFeed(page, sort) {
     });
   }
   const ranks = rankSignals(proposalDetails);
-  if (page === 1) signalingRanks = proposalsPage?.hasNext ? new Map() : ranks;
   for (const item of observations.values()) {
     if (item.type === 'funding') item.status = fundingStatus(item.detail);
     if (item.type === 'signaling') item.status = signalStatus(item.detail, proposalsPage?.hasNext || page > 1 ? new Map() : ranks);
@@ -3629,7 +3638,7 @@ function requestContext(route, payload, request, { requestExpired, requestRefusa
     openSigningPanel(output);
     showNotice(output);
     output.querySelector('[data-connect-wallet]')?.addEventListener('click', () => {
-      output.querySelector('.signing-panel-heading button').click();
+      if (!output.closest('#cancel-result')) output.querySelector('.signing-panel-heading button').click();
     });
     output.querySelector('[data-request-switch]')?.addEventListener('click', () => switchButton.click());
     output.querySelector('[data-request-retry]')?.addEventListener('click', retry);
@@ -3724,27 +3733,65 @@ function requestActionControl({action, params}, symbol) {
 }
 
 function wireCancelProposal(id, request) {
-  const output = main.querySelector('#cancel-result');
+  const panel = main.querySelector('#cancel-result');
   const review = main.querySelector('[data-review-cancel]');
-  if (!output) {
+  if (!panel) {
     if (request) showUnavailableRequest(request, cancelUnavailable);
     return;
   }
+  const output = panel.querySelector('#cancel-preview');
+  const keep = panel.querySelector('[data-keep-proposal]');
+  let actionPanels = [];
+  const menu = review?.closest('details');
+  let preparing = false, revision = 0;
+  const closeReview = () => {
+    if (panel.contains(transactionPanel)) {
+      dismissSigningPanel(transactionPanel);
+      transactionPanel.hidden = true;
+      transactionProgress.append(transactionPanel);
+    } else if (activeSigningPanel === output) dismissSigningPanel(output);
+  };
+  const restore = () => {
+    if (signingPending()) return;
+    closeReview();
+    panel.hidden = true;
+    revision++;
+    preparing = false;
+    output.replaceChildren();
+    for (const action of actionPanels) action.hidden = false;
+    if (request) history.replaceState(null, '', location.hash);
+    if (request || !walletConnected) void render();
+    else menu?.querySelector('summary').focus();
+  };
+  keep.onclick = restore;
   const show = (message, retry) => {
     if (request) {
       request.show(output, message, retry);
       return;
     }
-    output.innerHTML = `<h2 class="signing-title">${cancelTitle}</h2><p role="status">${e(message)}</p>`;
+    output.innerHTML = `<h2 class="signing-title">${cancelTitle}</h2><p class="note">${cancelCopy}</p><p role="status">${e(message)}</p>`;
     openSigningPanel(output);
   };
   const prepare = async () => {
-    if (!output.isConnected || review.disabled || signingPending()) return;
+    if (!output.isConnected || preparing || signingPending()) return;
     const route = location.hash, actor = account, version = walletGeneration;
-    const current = () => output.isConnected && route === location.hash;
-    review.disabled = true;
-    show('Checking details…');
+    const turn = ++revision;
+    const current = () => output.isConnected && !panel.hidden && route === location.hash && turn === revision;
+    const focus = panel.hidden;
+    if (focus) actionPanels = [...main.querySelectorAll('.forum-item-side > :is(.support-panel, .carry-panel):not([hidden])')];
+    if (menu) menu.open = false;
+    closeReview();
+    for (const action of actionPanels) action.hidden = true;
+    panel.hidden = false;
+    preparing = true;
     try {
+      show(review ? 'Checking details…' : cancelUnavailable);
+      if (focus) {
+        const title = output.querySelector('.signing-title');
+        title.tabIndex = -1;
+        title.focus();
+      }
+      if (!review) return;
       const body = {id, account:actor};
       const path = 'preview/conviction-cancel';
       const {tx} = request ? await request.preview(path, body) : await performApi(path, body, false);
@@ -3756,6 +3803,7 @@ function wireCancelProposal(id, request) {
       if (!request) tx._signingContext.guard = () => {
         if (!current() || history.state?.requestPayload) throw Error(STALE_REFUSAL);
       };
+      const moveFocus = output.contains(document.activeElement);
       output.innerHTML = `<p class="note">${cancelCopy}</p>`;
       attachSigning(output, tx, cancelTitle, prepare, undefined, receipt => {
         if (request) request.complete(receipt);
@@ -3763,11 +3811,12 @@ function wireCancelProposal(id, request) {
           showActionConfirmation(route, 'Proposal cancelled', receipt.hash, tx.chainId);
         }
       });
+      if (moveFocus) transactionPanel.querySelector('[data-confirm-action]').focus();
     } catch (error) {
       if (current() && walletGeneration === version) show(displayError(error), prepare);
-    } finally { review.disabled = false; }
+    } finally { if (turn === revision) preparing = false; }
   };
-  review.onclick = prepare;
+  if (review) review.onclick = prepare;
   if (request) void prepare();
 }
 
@@ -3844,6 +3893,8 @@ async function render({editedProposal} = {}) {
   renderedRoute = route;
   renderedRequest = history.state?.requestPayload;
   const turn = ++generation;
+  // Keep any in-flight cancellation available when its proposal page is replaced.
+  if (transactionPanel.closest('#cancel-result')) transactionProgress.append(transactionPanel);
   if (activeSigningPanel?.hasAttribute('data-request-review') && !signingPending()) {
     const panel = activeSigningPanel;
     dismissSigningPanel(panel);
@@ -4021,7 +4072,7 @@ async function render({editedProposal} = {}) {
     if (turn !== generation) return;
     main.dataset.itemRoute = itemRoute;
     main.innerHTML = typeof view === 'string' ? view : view.html;
-    if (view.data) wireForumPost(main, view.data, api, e, render);
+    if (view.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, view.data, api, e, render);
     else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api);
     if (request) wireRequestAction(request);
     else if (decision) wireDecision(id);
