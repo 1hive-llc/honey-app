@@ -1,3 +1,4 @@
+import { countedFetch, RpcMetrics } from './rpc-metrics.js';
 import { createPublicClient, http, type PublicClient } from 'viem';
 import { z } from 'zod';
 import { deploymentReader, validateDeployment, verifyDeployment, type Deployment } from '@1hive/honey-sdk/deployments';
@@ -35,7 +36,7 @@ const configSchema = z.strictObject({
   indexUrl: z.string().optional(),
 });
 
-export async function bindApprovedDeployment(input: unknown, rpcUrl: string, injectedClient?: PublicClient): Promise<AppDeployment> {
+export function prepareApprovedDeployment(input: unknown, rpcUrl: string, injectedClient?: PublicClient) {
   const config = configSchema.parse(input);
   const { deployment: raw, disputes } = config;
   const contracts = Object.fromEntries(Object.entries(raw.contracts).map(([name, pin]) => [
@@ -71,26 +72,39 @@ export async function bindApprovedDeployment(input: unknown, rpcUrl: string, inj
       HONEY_WEB_STAKE_COURT_ID: disputes?.keeperGroupId,
       HONEY_WEB_STAKE_CORE: disputes?.keeperGroupId ? KeeperCore?.address : undefined,
       HONEY_WEB_APPEAL_KIT: disputes ? DisputeKit?.address : undefined,
-      HONEY_SUBGRAPH_URL: config.indexUrl,
+      HONEY_SUBGRAPH_URL: config.indexUrl ?? process.env.HONEY_SUBGRAPH_URL,
+      GNOSIS_LOGS_RPC_URL: process.env.GNOSIS_LOGS_RPC_URL,
+      GNOSIS_LOGS_PAGE_BLOCKS: process.env.GNOSIS_LOGS_PAGE_BLOCKS,
     }),
     source: 'chain' as const,
   };
-  if (config.indexUrl) validateRpcUrl(config.indexUrl);
+  if (profile.subgraph) validateRpcUrl(profile.subgraph);
+  validateRpcUrl(profile.logsRpcUrl);
+  const metrics = new RpcMetrics();
   const client = injectedClient ?? createPublicClient({ transport: http(rpcUrl, {
-    retryCount: 0, timeout: 6000, fetchOptions: { redirect: 'error' },
+    fetchFn: countedFetch(metrics.count), retryCount: 0, timeout: 6000, fetchOptions: { redirect: 'error' },
   }) });
-  const reader = deploymentReader(client);
-  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
-  const addresses = new Set([
-    ...Object.values(deployment.contracts).map(pin => pin.address), ...deployment.agreementArbitrators,
-    ...Object.values(raw.tokens ?? {}), ...raw.agreementStakingFactory ? [raw.agreementStakingFactory] : [],
-  ]);
-  for (const address of addresses) {
-    const code = await client.getCode({ address, blockNumber });
-    if (!code || code === '0x') throw Error('Missing deployment contract');
-  }
-  for (const pin of Object.values(deployment.contracts)) {
-    await verifyDeployment(deployment, pin.address, blockNumber, reader);
-  }
-  return { profile, run: workerRunner(profile), verifiedBinding: { client, deployment } };
+  const verify = async () => {
+    const reader = deploymentReader(client);
+    const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
+    const addresses = new Set([
+      ...Object.values(deployment.contracts).map(pin => pin.address), ...deployment.agreementArbitrators,
+      ...Object.values(raw.tokens ?? {}), ...raw.agreementStakingFactory ? [raw.agreementStakingFactory] : [],
+    ]);
+    for (const address of addresses) {
+      const code = await client.getCode({ address, blockNumber });
+      if (!code || code === '0x') throw Error('Missing deployment contract');
+    }
+    for (const pin of Object.values(deployment.contracts)) {
+      await verifyDeployment(deployment, pin.address, blockNumber, reader);
+    }
+    return { client, deployment };
+  };
+  return { profile, run: workerRunner(profile, metrics), verify, metrics };
+}
+
+// Explicit verified bindings remain available to callers that need them before serving.
+export async function bindApprovedDeployment(input: unknown, rpcUrl: string, injectedClient?: PublicClient): Promise<AppDeployment> {
+  const { verify, ...candidate } = prepareApprovedDeployment(input, rpcUrl, injectedClient);
+  return { ...candidate, verifiedBinding: await verify() };
 }

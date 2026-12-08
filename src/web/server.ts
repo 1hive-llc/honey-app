@@ -1,3 +1,5 @@
+import { createLogHistory, maxRequestLogCalls, type HistoryFilter } from './log-history.js';
+import type { RpcMetrics } from './rpc-metrics.js';
 import { observeForumThreads } from './forum-threads.js';
 import { proxyClient, PublicRequests } from './public-requests.js';
 import { VotePolicy } from '@1hive/honey-sdk/web/vote-policy';
@@ -69,6 +71,7 @@ const errors = {
   'large': [413, 'Request exceeds the allowed size.'],
   'wallet-actions-disabled': [403, 'On-chain wallet actions are unavailable for this deployment.'],
   'writes-disabled': [403, 'Writes require an explicitly configured and verified deployment.'],
+  'verification-paused': [503, 'Requests are paused until the configured deployment verifies.'],
   'binding-unavailable': [503, 'DAO verification is unavailable. Try again shortly.'],
   'rate-limited': [429, 'Too many requests. Try again shortly.'],
   'store-capacity': [507, 'Community storage is full. Contact the operator.'],
@@ -104,20 +107,33 @@ function send(res: ServerResponse, status: number, data: unknown, headers?: Outg
 }
 
 export type Runner = (q: Query, signal: AbortSignal) => Promise<unknown>;
-export function workerRunner(p: Profile): Runner {
+export function workerRunner(p: Profile, metrics?: RpcMetrics): Runner {
+  const history = createLogHistory(p, metrics?.count);
   return (q, signal) => new Promise((resolve, reject) => {
     signal.throwIfAborted();
+    const historyLifetime = new AbortController();
+    const scan = history({ remaining: maxRequestLogCalls, signal: historyLifetime.signal });
     const worker = new Worker(new URL('./worker.mjs', import.meta.url), {
       workerData: { profile: p, query: q }, env: p.env, execArgv: [], stdout: true, stderr: true,
       resourceLimits: { maxOldGenerationSizeMb: 128 }
     });
     let reply: { ok: boolean; data?: unknown; code?: ErrorCode } | undefined;
-    function stop() { void worker.terminate(); }
+    function stop() { historyLifetime.abort(); void worker.terminate(); }
     signal.addEventListener('abort', stop, { once: true });
-    worker.once('message', result => { reply = result; stop(); });
+    worker.on('message', result => {
+      if (result.scan) {
+        const { id, filter } = result.scan as { id: number; filter: HistoryFilter };
+        void scan(filter).then(
+          data => { if (worker.threadId !== -1) worker.postMessage({ id, data }); },
+          error => { if (worker.threadId !== -1) worker.postMessage({ id, code: error instanceof QueryFailure ? error.code : 'unavailable' }); },
+        );
+      } else if (result.rpcMethod) metrics?.count(result.rpcMethod);
+      else { reply = result; stop(); }
+    });
     worker.once('error', () => { reply = undefined; });
     // Hold the concurrency slot until the worker and its outstanding reads have stopped.
     worker.once('exit', () => {
+      historyLifetime.abort();
       signal.removeEventListener('abort', stop);
       if (signal.aborted) reject(new HttpError('timeout'));
       else if (reply?.ok) resolve(reply.data);
@@ -342,6 +358,8 @@ export type AppDeployment = {
   profile: Profile;
   run: Runner;
   verifiedBinding?: DeploymentBinding;
+  verify?: () => Promise<DeploymentBinding>;
+  metrics?: RpcMetrics;
   available?: () => boolean;
   routes?: ReadonlyMap<string, AppRoute>;
 };
@@ -357,11 +375,8 @@ type AppOptions = {
 // Production writes depend on a verified deployment supplied by the server entry point.
 export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' = 'fixture',
   deadline = 20000, isolated?: AppDeployment, options?: AppOptions) {
-  const binding = isolated?.verifiedBinding;
-  const checkpoint = binding?.deployment.checkpoint;
-  if (binding && binding.deployment.chainId !== isolated?.profile.chainId) throw Error('Deployment profile chain mismatch.');
-  const verified = Boolean(binding && checkpoint);
-  const canSign = verified && (binding?.deployment.label === 'test-dao' || binding?.deployment.label === 'local-fork');
+  let activeBinding = isolated?.verifiedBinding;
+  if (activeBinding && activeBinding.deployment.chainId !== isolated?.profile.chainId) throw Error('Deployment profile chain mismatch.');
   const walletConnectProjectId = process.env.HONEY_WALLETCONNECT_PROJECT_ID?.trim();
   const walletConnect = walletConnectProjectId ? walletConnectAssets() : undefined;
   const appCsp = walletConnect
@@ -394,8 +409,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   const standing = options?.standing ?? new FixtureStandingSource();
   const fixtureLinks = fixtureStore ? new AgentLinks(fixtureStore, standing) : undefined;
   const fixtureWrites = fixtureStore && fixtureLinks ? new ContentWrites(fixtureStore, fixtureLinks, standing, accountNames) : undefined;
-  const registry = binding?.deployment.contracts.IdentityRegistry?.address;
-  const chainStanding = isolated && registry ? (options?.standing ?? new ChainStandingSource(isolated.profile.rpcUrl, getAddress(registry), isolated.profile.chainId)) : undefined;
+  const registry = activeBinding?.deployment.contracts.IdentityRegistry?.address ?? (isolated?.verify ? isolated.profile.identityRegistry : undefined);
+  const chainStanding = isolated && registry ? (options?.standing ?? new ChainStandingSource(isolated.profile.rpcUrl, getAddress(registry), isolated.profile.chainId, isolated.metrics?.count)) : undefined;
   const chainStore = isolated && registry ? new ContentStore(join(options?.dataDir ?? dataDirectory(), `chain-${isolated.profile.chainId}-${registry.toLowerCase()}`), 'empty', publicOrigin ? 16 * 1024 * 1024 : undefined) : undefined;
   const votePolicy = new VotePolicy(chainStanding ?? standing);
   const chainLinks = chainStore && chainStanding ? new AgentLinks(chainStore, chainStanding) : undefined;
@@ -474,6 +489,12 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         clients.set(client, (clients.get(client) ?? 0) + 1);
       }
       if (isolated?.available && !isolated.available()) throw new HttpError('binding-unavailable');
+      const binding = activeBinding;
+      const checkpoint = binding?.deployment.checkpoint;
+      const verified = Boolean(binding && checkpoint);
+      const canSign = verified && (binding?.deployment.label === 'test-dao' || binding?.deployment.label === 'local-fork');
+      const verificationPaused = Boolean(isolated?.verify && !verified);
+      if (verificationPaused && req.method === 'POST') throw new HttpError('verification-paused');
       const fixtureWritesEnabled = !isolated && options?.fixtureWrites === true;
       if (req.method === 'POST' && /^\/api\/(?:auth\/|write\/|links(?:\/|$))/.test(path) &&
           !verified && !fixtureWritesEnabled) throw new HttpError('writes-disabled');
@@ -490,7 +511,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (path === '/api/networks' && req.method === 'GET' && !url.search) {
         const selected = isolated ? 'deployment' : 'offline';
         send(res, 200, {
-          selected, communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
+          selected, ...(verificationPaused && { verificationPaused }), communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
           networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }],
           ...(publicOrigin && { publicOrigin }),
           ...(walletConnectProjectId && { walletConnectProjectId }),
@@ -501,7 +522,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       // The browser cannot choose the data source; it is fixed for this server's lifetime.
       const network = isolated ? 'deployment' : 'offline';
       if (path === '/api/index-status' && req.method === 'GET' && !url.search) {
-        const url = isolated?.profile.subgraph, client = isolated?.verifiedBinding?.client;
+        const url = isolated?.profile.subgraph, client = binding?.client;
         let status = null;
         if (url && client) try { status = await indexStatus(url,await client.getBlockNumber({cacheTime:0}),fetch,Date.now(),async(number,hash)=>{const block=await client.getBlock({blockNumber:BigInt(number)});return block.hash?.toLowerCase()===hash.toLowerCase();}); } catch { /* RPC fallback remains available. */ }
         send(res,200,{status}); return;
@@ -799,7 +820,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         send(res,200,{mode:'profile',chainId:selectedProfile.chainId,...await proposalConfig(binding)}); return;
       }
       if ((path === '/api/signing-binding' || path === '/api/wallet-binding') && req.method === 'GET' && !url.search) {
-        if (!binding || !checkpoint) throw new HttpError('writes-disabled');
+        if (!binding || !checkpoint) throw new HttpError(verificationPaused ? 'verification-paused' : 'writes-disabled');
         if (path === '/api/signing-binding' && !canSign) throw new HttpError('wallet-actions-disabled');
         send(res, 200, { allowed: true, chainId: selectedProfile.chainId, checkpoint: { blockNumber: Number(checkpoint.blockNumber), blockHash: checkpoint.blockHash } });
         return;
@@ -920,7 +941,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
             data = await checkWebPreview(binding, sender, intent, data as Parameters<typeof checkWebPreview>[3], fundingIntent);
           } catch { throw new QueryFailure('simulation'); }
         }
-        if (chainStore) {
+        if (verified && chainStore) {
           try { observeForumThreads(chainStore, q, data); }
           catch (error) { if (!(error instanceof StoreCapacity)) throw error; }
         }
@@ -946,6 +967,31 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       }
     }
   });
+  const verify = isolated?.verify;
+  if (verify && !activeBinding) {
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    let delay = 60_000;
+    let stopped = false;
+    let paused = false;
+    const attempt = async () => {
+      try {
+        const binding = await verify();
+        if (stopped) return;
+        if (binding.deployment.chainId !== isolated.profile.chainId) throw Error();
+        activeBinding = binding;
+        console.log('Honey deployment verified.');
+      } catch {
+        if (stopped) return;
+        if (!paused) console.log('Honey deployment verification paused.');
+        paused = true;
+        retry = setTimeout(() => void attempt(), delay).unref();
+        delay = Math.min(delay * 2, 300_000);
+      }
+    };
+    server.once('listening', () => { void attempt(); });
+    server.once('close', () => { stopped = true; clearTimeout(retry); });
+  }
+  isolated?.metrics?.reportWith(server);
   server.maxConnections = 16;
   server.maxRequestsPerSocket = 50;
   server.setTimeout(25000, socket => socket.destroy());
