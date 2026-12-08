@@ -6,7 +6,7 @@ export type CountRpc = (method: string) => void;
 const methods = new Set([
   'eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockByHash',
   'eth_call', 'eth_getCode', 'eth_estimateGas', 'eth_getLogs', 'eth_getTransactionReceipt',
-  'eth_getStorageAt',
+  'eth_getStorageAt', 'eth_getTransactionByHash', 'eth_simulateV1', 'debug_traceTransaction',
 ]);
 
 export function countedFetch(count: CountRpc, request: typeof fetch = (...args) => fetch(...args)): typeof fetch {

@@ -3,8 +3,9 @@ import { workerData, parentPort } from 'node:worker_threads';
 import { tsImport } from 'tsx/esm/api';
 const { query, liveDependencies, QueryFailure } = await tsImport('./queries.ts', import.meta.url);
 const profile = workerData;
-const deps = liveDependencies(profile, {cacheDisplayMetadata:true});
-const freshDeps = liveDependencies(profile);
+const countRpc = rpcMethod => parentPort.postMessage({ rpcMethod });
+const deps = liveDependencies(profile, { cacheDisplayMetadata: true, countRpc });
+const freshDeps = liveDependencies(profile, { countRpc });
 const displayOps = new Set(['list','decisions','detail','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox']);
 let observation, pending, observedAt = 0;
 function refreshBlock() {
@@ -44,6 +45,4 @@ parentPort.on('message', async ({ request, port }) => {
   catch (error) { port.postMessage({error:error instanceof QueryFailure ? error.code : 'unavailable'}); }
   finally { active--; port.close(); }
 });
-await currentBlock();
-setInterval(() => { void refreshBlock().catch(() => {}); }, 1500).unref();
 parentPort.postMessage('ready');

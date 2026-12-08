@@ -25,7 +25,10 @@ try {
     let binding;
     try { binding = await openDemo(local ?? pilot, Boolean(pilot)); }
     catch { throw Error('DAO verification failed. Check the manifest and RPC configuration.'); }
-    try { console.log('Honey · bound DAO · ' + await startDemo(binding, Number(port))); }
+    try {
+      const address = new URL(await startDemo(binding, Number(port)));
+      console.log('Honey · configured DAO · loopback port ' + address.port);
+    }
     catch { throw Error('Could not start the bound DAO app. Check the RPC, data directory and port.'); }
   } else if (command === 'seed-content' || command === 'reset') {
     const dirOption = { 'data-dir': { type: 'string' } };

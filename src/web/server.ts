@@ -359,6 +359,7 @@ export type AppDeployment = {
   run: Runner;
   verifiedBinding?: DeploymentBinding;
   verify?: () => Promise<DeploymentBinding>;
+  reverify?: boolean;
   metrics?: RpcMetrics;
   available?: () => boolean;
   routes?: ReadonlyMap<string, AppRoute>;
@@ -968,9 +969,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
     }
   });
   const verify = isolated?.verify;
-  if (verify && !activeBinding) {
+  if (verify && (!activeBinding || isolated.reverify)) {
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let delay = 60_000;
+    const initialDelay = 60_000;
+    let delay = initialDelay;
     let stopped = false;
     let paused = false;
     const attempt = async () => {
@@ -978,10 +980,14 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const binding = await verify();
         if (stopped) return;
         if (binding.deployment.chainId !== isolated.profile.chainId) throw Error();
+        if (!activeBinding) console.log('Honey deployment verified.');
         activeBinding = binding;
-        console.log('Honey deployment verified.');
+        paused = false;
+        delay = initialDelay;
+        if (isolated.reverify) retry = setTimeout(() => void attempt(), delay).unref();
       } catch {
         if (stopped) return;
+        activeBinding = undefined;
         if (!paused) console.log('Honey deployment verification paused.');
         paused = true;
         retry = setTimeout(() => void attempt(), delay).unref();
