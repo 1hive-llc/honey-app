@@ -4,7 +4,9 @@ import { scratchRoot } from './scratch.js';
 import { spawnSync } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
 import type { PublicClient } from 'viem';
-import { bindApprovedDeployment } from '../../src/web/deployment-config.js';
+import { bindApprovedDeployment, prepareApprovedDeployment } from '../../src/web/deployment-config.js';
+import { inProcessRequest, fixtureOrigin } from './in-process-http.js';
+import { countedFetch } from '../../src/web/rpc-metrics.js';
 import { listen, webServer } from '../../src/web/server.js';
 import { checkpoint, syntheticAddresses, syntheticDeployment } from './approved-fixture.js';
 
@@ -85,4 +87,67 @@ it('fails startup with a clear message for incomplete or invalid deployment conf
   expect(invalid.status).toBe(1);
   expect(invalid.stderr).toContain('Deployment verification failed. Writes are disabled.');
   expect(invalid.stderr).not.toContain(rpc);
+});
+
+it('serves reads and pauses writes through upstream failures, then recovers without leaking endpoints', async () => {
+  const dataDir = mkdtempSync(join(scratchRoot(), 'retry-deployment-'));
+  const endpoint = rpc + '/fixture-rpc-key';
+  let failing = true;
+  const upstream = vi.fn(async () => {
+    if (failing) throw Error('RPC quota exceeded at ' + endpoint);
+    return 45n;
+  });
+  const candidate = prepareApprovedDeployment(manifest, endpoint, rpcClient({ getBlockNumber: upstream }));
+  const run = async () => ({ rows: [] });
+  const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.useFakeTimers();
+  const server = webServer(candidate.profile, run, 'profile', 20000, { ...candidate, run }, { dataDir });
+  const request = (path: string, method = 'GET', body?: object) => inProcessRequest(server, path, method, {
+    'x-honey-read': '1', origin: fixtureOrigin, 'content-type': 'application/json',
+  }, body && Buffer.from(JSON.stringify(body)));
+  try {
+    server.emit('listening');
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await request('/')).status).toBe(200);
+    expect((await request('/api/proposals/21')).status).toBe(200);
+    expect(JSON.parse((await request('/api/networks')).body.toString())).toMatchObject({
+      selected: 'deployment', communityWrites: false, verificationPaused: true,
+    });
+    const auth = () => request('/api/auth/challenge', 'POST', { address: syntheticAddresses.registry });
+    const paused = await auth();
+    expect(paused.status).toBe(503);
+    expect(paused.body.toString()).toContain('Requests are paused until the configured deployment verifies.');
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60_001);
+    expect(upstream).toHaveBeenCalledTimes(2);
+    expect(stdout.mock.calls).toEqual([['Honey deployment verification paused.']]);
+    failing = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(upstream).toHaveBeenCalledTimes(3);
+    expect(JSON.parse((await request('/api/networks')).body.toString())).toMatchObject({ communityWrites: true });
+    expect((await auth()).status).toBe(200);
+
+    const requestRpc = countedFetch(candidate.metrics.count, async () => { throw Error(endpoint); });
+    await expect(requestRpc(endpoint, { body: JSON.stringify([
+      { method: 'eth_call' }, { method: 'eth_getLogs' }, { method: 'eth_call' }, { method: endpoint },
+    ]) })).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(419_999);
+    expect(stdout.mock.calls).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(stdout.mock.calls).toEqual([
+      ['Honey deployment verification paused.'],
+      ['Honey deployment verified.'],
+      ['Honey RPC calls (process totals) {"eth_call":2,"eth_getLogs":1}'],
+    ]);
+    expect(stderr).not.toHaveBeenCalled();
+    expect(upstream).toHaveBeenCalledTimes(3);
+  } finally {
+    server.emit('close');
+    vi.useRealTimers();
+    stdout.mockRestore();
+    stderr.mockRestore();
+    rmSync(dataDir, { recursive: true, force: true });
+  }
 });
