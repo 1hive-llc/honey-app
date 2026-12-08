@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { boundedFetch, createLogHistory, maxRequestLogCalls, maxScanCalls, type HistoryScan } from './log-history.js';
+import { countedFetch, type CountRpc } from './rpc-metrics.js';
 import { indexedProposal, indexedProposalPage, indexedDecision, indexedSupportHistory, indexedCaseCandidates, indexedAccountProposals, indexedChallengeEvents } from '@1hive/honey-sdk/web/subgraph';
 import { buildIntent } from '@1hive/honey-sdk/intents';
 import { agreementAddress, buildSettleActionPreview } from '@1hive/honey-sdk/onehive/tools/celeste';
@@ -48,30 +51,46 @@ type Candidate = { kind: Kind; id: string; title: string; state: string; link?: 
 type DecisionStart = { creator: HexAddress; context: `0x${string}`; executionScript: `0x${string}` };
 type KeeperCase = Awaited<ReturnType<typeof readKeeperCase>>;
 type KeeperHistory = { dates: Record<string, string>; reasons: string[]; amounts: { lostRaw: string; feeRaw?: string; stakeShareRaw?: string; walletShareRaw?: string } | null };
-type Deps = { keeperHistory?: (view: Awaited<ReturnType<typeof observeJury>>, summary: KeeperCase, account: Address, block: bigint) => Promise<KeeperHistory>; proposalMetadata?: (id: bigint, block: bigint, floor?: bigint) => Promise<{title:string;link:string;submitter:Address;amount:bigint;stable:boolean;beneficiary:Address;actionId:bigint;createdAt?:string} | null>; accountChallenges?: (agreement: HexAddress, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint; logIndex: number }[]>; decisionExecuted?: (id: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<bigint | null>; decisionStart?: (id: bigint, block: bigint, observedBlock: bigint, floor?: bigint) => Promise<DecisionStart | null>; stakeHistoryEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly StakeHistoryLog[]>; stakeCountEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint) => Promise<readonly StakeHistoryLog[]>; challengeEvents?: (agreement: HexAddress, actionId: bigint, challengeId: bigint, from: bigint, to: bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint }[]>; client: ChainClient; canonical?: (block:number,hash:string)=>Promise<boolean>; index: typeof listGardenProposals; jury?: JuryDeps; juryClock?: (block: bigint) => Promise<bigint | undefined>; stake?: StakeDeps };
+type Deps = { keeperHistory?: (view: Awaited<ReturnType<typeof observeJury>>, summary: KeeperCase, account: Address, block: bigint) => Promise<KeeperHistory>; proposalMetadata?: (id: bigint, block: bigint, floor?: bigint) => Promise<{title:string;link:string;submitter:Address;amount:bigint;stable:boolean;beneficiary:Address;actionId:bigint;createdAt?:string} | null>; accountChallenges?: (agreement: HexAddress, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint; logIndex: number }[]>; decisionExecuted?: (id: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<bigint | null>; decisionStart?: (id: bigint, block: bigint, observedBlock: bigint, floor?: bigint) => Promise<DecisionStart | null>; stakeHistoryEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly StakeHistoryLog[]>; stakeCountEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint) => Promise<readonly StakeHistoryLog[]>; challengeEvents?: (agreement: HexAddress, actionId: bigint, challengeId: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint }[]>; client: ChainClient; canonical?: (block:number,hash:string)=>Promise<boolean>; index: typeof listGardenProposals; jury?: JuryDeps; juryClock?: (block: bigint) => Promise<bigint | undefined>; stake?: StakeDeps };
 type CourtAction = NonNullable<NonNullable<Awaited<ReturnType<typeof readAgreementCourtStatus>>['data']>['action']>;
 
-// Limit decoded upstream bytes too (Content-Length can be missing or compressed).
-async function boundedFetch(input: RequestInfo | URL, init?: RequestInit) {
-  const res = await fetch(input, { ...init, redirect: 'error' });
-  if (!res.ok || !res.body) {
-    await res.body?.cancel();
-    throw new QueryFailure('unavailable');
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > 1024 * 1024) { await reader.cancel(); throw new QueryFailure('unavailable'); }
-    chunks.push(value);
-  }
-  return new Response(Buffer.concat(chunks), { headers: { 'content-type': 'application/json' } });
+const logBudget = new AsyncLocalStorage<{ remaining: number }>();
+
+// The SDK validates index identity, fork and freshness. Its range helpers
+// accept a short lag, so RPC fills only the blocks beyond a usable index.
+async function indexedRange<T extends { blockNumber: bigint }>(from: bigint, to: bigint,
+  indexed: (request: typeof fetch) => Promise<T[] | null>,
+  readTail: (from: bigint, to: bigint) => Promise<readonly T[]>) {
+  let indexedBlock: number | undefined;
+  const rows = await indexed(async (input, init) => {
+    const response = await boundedFetch(input, init);
+    try {
+      indexedBlock = (await response.clone().json()).data?._meta?.block?.number;
+    } catch { /* The SDK rejects malformed results. */ }
+    return response;
+  });
+  if (!rows || indexedBlock === undefined || !Number.isSafeInteger(indexedBlock) || BigInt(indexedBlock) < from) return null;
+  const covered = BigInt(indexedBlock);
+  if (rows.some(row => row.blockNumber > covered)) return null;
+  return covered >= to ? rows : [...rows, ...await readTail(covered + 1n, to)];
 }
 
-export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: boolean} = {}): Deps {
+function indexAddresses(p: Profile) {
+  return {
+    convictionVoting: convictionVotingAddress(p.contracts.conviction),
+    decisionVoting: decisionVotingAddress(p.contracts.decision),
+    agreement: agreementAddress(p.contracts.agreement),
+    honey: p.honey,
+  };
+}
+
+export function liveDependencies(p: Profile, options: {
+  cacheDisplayMetadata?: boolean; scan?: HistoryScan; countRpc?: CountRpc;
+} = {}): Deps {
+  const rpcFetch = options.countRpc ? countedFetch(options.countRpc, boundedFetch) : boundedFetch;
+  const history = options.scan ? undefined : createLogHistory(p, options.countRpc);
+  const scan: HistoryScan = options.scan ?? (filter => history!(logBudget.getStore())(filter));
+  const indexDeployment = indexAddresses(p);
   const cache = new Map<string,{result:unknown;expires:number}>();
   const displayFetch: typeof fetch = async (input,init) => {
     let key: string | undefined, requestId: unknown, batch=false;
@@ -83,15 +102,14 @@ export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: bo
     } catch { /* An unrecognised request is never cached. */ }
     const hit=key && cache.get(key);
     if(hit && hit.expires>Date.now()) return new Response(JSON.stringify(batch ? [{jsonrpc:'2.0',id:requestId,result:hit.result}] : {jsonrpc:'2.0',id:requestId,result:hit.result}),{headers:{'content-type':'application/json'}});
-    const response=await boundedFetch(input,init);
+    const response=await rpcFetch(input,init);
     if(key) {const body=await response.text(); try {const decoded=JSON.parse(body); const parsed=Array.isArray(decoded)&&decoded.length===1 ? decoded[0] : decoded; if(parsed.result && !parsed.error) {if(cache.size>=64)cache.delete(cache.keys().next().value!);cache.set(key,{result:parsed.result,expires:Date.now()+60000});}} catch {} return new Response(body,{headers:{'content-type':'application/json'}});}
     return response;
   };
-  const transport = http(p.rpcUrl, { fetchFn: options.cacheDisplayMetadata ? displayFetch : boundedFetch, batch: options.cacheDisplayMetadata ? {batchSize: 32, wait: 10} : false, timeout: 6000, retryCount: 0,
-    methods: { include: ['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockByHash', 'eth_call', 'eth_getCode', 'eth_estimateGas', 'eth_getLogs', 'eth_getTransactionReceipt'] } });
+  const transport = http(p.rpcUrl, { fetchFn: options.cacheDisplayMetadata ? displayFetch : rpcFetch, batch: options.cacheDisplayMetadata ? {batchSize: 32, wait: 10} : false, timeout: 6000, retryCount: 0,
+    methods: { include: ['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockByHash', 'eth_call', 'eth_getCode', 'eth_estimateGas', 'eth_getTransactionReceipt'] } });
   const client = createViemChainClient({ chainId: p.chainId, rpcUrl: p.rpcUrl, transport });
   const rpc = createPublicClient({ transport });
-  const logs = createPublicClient({ transport: http(p.logsRpcUrl, { fetchFn: boundedFetch, timeout: 6000, retryCount: 0, methods: { include: ['eth_chainId','eth_getLogs'] } }) });
   const canonicalBlocks=new Map<number,{hash:string;expires:number}>();
   const canonicalPending=new Map<number,Promise<string | null>>();
   const canonical=async (number:number,hash:string)=>{
@@ -104,17 +122,8 @@ export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: bo
     }
     return actual.toLowerCase()===hash.toLowerCase();
   };
-  const logPageSize = p.logsRpcUrl === p.rpcUrl && !['127.0.0.1','localhost','[::1]'].includes(new URL(p.logsRpcUrl).hostname) ? 10n : 2000n;
-  let logChainCheckedAt = 0;
-  async function logPages<T>(from: bigint, to: bigint, read: (a: bigint, b: bigint) => Promise<readonly T[]>): Promise<T[]> {
-    if (p.logsRpcUrl !== p.rpcUrl && Date.now()-logChainCheckedAt>30000) { if (await logs.getChainId() !== p.chainId) throw new QueryFailure('wrong-chain'); logChainCheckedAt=Date.now(); }
-    const result: T[]=[];
-    for (let a=from; a<=to; a+=logPageSize) {
-      const b=a+logPageSize-1n<to ? a+logPageSize-1n : to;
-      result.push(...await read(a,b));
-    }
-    return result;
-  }
+  const logPageSize = BigInt(p.logsPageBlocks);
+
   const keeperHistory: NonNullable<Deps['keeperHistory']> = async (view, summary, account, toBlock) => {
     const result: KeeperHistory = { dates: {}, reasons: [], amounts: null };
     if (p.evidenceFromBlock === undefined || view.jury.roundId !== '0') return result;
@@ -150,12 +159,12 @@ export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: bo
         const finish = await rpc.getBlock({ blockNumber: end });
         result.dates.settled = finish.timestamp.toString();
       }
-      return logPages(start, end, (fromBlock, toBlock) => logs.getLogs({ address: core, event: keeperRewardEvent, strict: true,
-        args: { _disputeID: coreId, _roundID: 0n }, fromBlock, toBlock }));
+      return scan({ address: core, event: keeperRewardEvent, strict: true,
+        args: { _disputeID: coreId, _roundID: 0n }, fromBlock: start, toBlock: end });
     };
     const [periods, votes, rewards] = await Promise.all([
-      canReadHistory ? logPages(first, toBlock, (fromBlock, toBlock) => logs.getLogs({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock, toBlock })).catch(() => []) : [],
-      canReadHistory && jury.seats.some(seat => seat.voted) ? logPages(first, toBlock, (fromBlock, toBlock) => logs.getLogs({ address: kit, event: keeperVoteEvent, strict: true, args: { _coreDisputeID: coreId, _juror: account }, fromBlock, toBlock })).catch(() => []) : [],
+      canReadHistory ? scan({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock: first, toBlock }).catch(() => []) : [],
+      canReadHistory && jury.seats.some(seat => seat.voted) ? scan({ address: kit, event: keeperVoteEvent, strict: true, args: { _coreDisputeID: coreId, _juror: account }, fromBlock: first, toBlock }).catch(() => []) : [],
       summary.settled ? rewardLogPages().catch(() => null) : null
     ]);
     const timestamp = async (log: { blockNumber: bigint | null; blockHash: Hex | null }) => {
@@ -208,7 +217,7 @@ export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: bo
   };
   const jury: JuryDeps = {
     evidence: (address, disputeId, fromBlock, toBlock) =>
-      logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({ address, event: evidenceEvent, strict: true, args: { disputeId }, fromBlock, toBlock })),
+      scan({ address, event: evidenceEvent, strict: true, args: { disputeId }, fromBlock, toBlock }),
     async simulateBallot(to, account, args, blockNumber) {
       await rpc.call({ to, account, data: encodeFunctionData({ abi: classicAbi, functionName: 'castVote', args }), blockNumber });
     }
@@ -222,54 +231,60 @@ export function liveDependencies(p: Profile, options: {cacheDisplayMetadata?: bo
   const addedEvent = parseAbiItem('event StakeAdded(address indexed entity, uint256 indexed id, uint256 amount, uint256 tokensStaked, uint256 totalTokensStaked, uint256 conviction)');
   const withdrawnEvent = parseAbiItem('event StakeWithdrawn(address entity, uint256 indexed id, uint256 amount, uint256 tokensStaked, uint256 totalTokensStaked, uint256 conviction)');
   const challengeEvent = parseAbiItem('event ActionChallenged(uint256 indexed actionId, uint256 indexed challengeId)');
+  const supportLogs = async (address: HexAddress, id: bigint, fromBlock: bigint, toBlock: bigint) => {
+    const [added, withdrawn] = await Promise.all([
+      scan({ address, event: addedEvent, args: { id }, fromBlock, toBlock, strict: true }),
+      scan({ address, event: withdrawnEvent, args: { id }, fromBlock, toBlock, strict: true }),
+    ]);
+    return [...added.map(log => ({ account: log.args.entity, proposalId: log.args.id, amount: log.args.amount, added: true, blockNumber: log.blockNumber, logIndex: log.logIndex })),
+      ...withdrawn.map(log => ({ account: log.args.entity, proposalId: log.args.id, amount: log.args.amount, added: false, blockNumber: log.blockNumber, logIndex: log.logIndex }))];
+  };
+  const stakeHistoryEvents: NonNullable<Deps['stakeHistoryEvents']> = async (address, id, from, to, head = to, floor = 0n) => {
+    const fallback = (start: bigint, end: bigint) => supportLogs(address, id, start, end);
+    const indexed = p.subgraph ? await indexedRange(from, to,
+      request => indexedSupportHistory(p.subgraph!, id, from, to, head, indexDeployment, request, floor, canonical),
+      fallback) : null;
+    return indexed ?? fallback(from, to);
+  };
+  const challengeHistory = async (agreement: HexAddress, from: bigint, to: bigint, head: bigint, floor: bigint,
+      args?: { actionId: bigint; challengeId: bigint }) => {
+    const fallback = async (fromBlock: bigint, toBlock: bigint) => {
+      const found = await scan({ address: agreement, event: challengeEvent, ...(args && { args }), fromBlock, toBlock, strict: true });
+      return found.map(log => ({ ...log.args, blockNumber: log.blockNumber, logIndex: log.logIndex }));
+    };
+    const indexed = p.subgraph ? await indexedRange(from, to, async request => {
+      const rows = await indexedChallengeEvents(p.subgraph!, from, to, head, indexDeployment, request, floor, canonical);
+      return rows && args ? rows.filter(row => row.actionId === args.actionId && row.challengeId === args.challengeId) : rows;
+    }, fallback) : null;
+    return indexed ?? fallback(from, to);
+  };
   return { keeperHistory, client, canonical, jury, stake, proposalMetadata: async (id,block,floor=0n) => {
-    if (p.subgraph) { const indexed = await indexedProposal(p.subgraph,id,block,boundedFetch,floor,{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},canonical); if (indexed) return indexed; }
+    if (p.subgraph) { const indexed = await indexedProposal(p.subgraph,id,block,boundedFetch,floor,indexDeployment,canonical); if (indexed) return indexed; }
     const event = parseAbiItem('event ProposalAdded(address indexed entity,uint256 indexed id,uint256 indexed actionId,string title,bytes link,uint256 amount,bool stable,address beneficiary)');
-    const matchingLogs = [];
     const minimum = p.proposalFromBlock !== undefined && BigInt(p.proposalFromBlock) <= block ? BigInt(p.proposalFromBlock) : block > 9999n ? block - 9999n : 0n;
-    for (let to = block; to >= minimum;) {
-      const from = to - minimum >= 1999n ? to - 1999n : minimum;
-      matchingLogs.push(...await logPages(from,to,(fromBlock,toBlock)=>logs.getLogs({address:convictionVotingAddress(p.contracts.conviction),event,args:{id},fromBlock,toBlock,strict:true})));
-      if (matchingLogs.length) break;
-      if (from === minimum) break;
-      to = from - 1n;
-    }
+    const boundedStart = block - logPageSize * BigInt(maxScanCalls) + 1n;
+    const matchingLogs = await scan({
+      address: indexDeployment.convictionVoting, event, args: { id }, strict: true,
+      fromBlock: minimum > boundedStart ? minimum : boundedStart, toBlock: block,
+    });
     if (matchingLogs.length !== 1) return null;
     const a = matchingLogs[0]!.args;
     try { let createdAt: string | undefined; if (matchingLogs[0]!.blockNumber !== null) try { createdAt=String((await rpc.getBlock({blockNumber:matchingLogs[0]!.blockNumber})).timestamp); } catch { /* Metadata remains useful if the timestamp is unavailable. */ } return {title:a.title.slice(0,160),link:hexToString(a.link),submitter:a.entity,amount:a.amount,stable:a.stable,beneficiary:a.beneficiary,actionId:a.actionId,...(createdAt ? {createdAt} : {})}; } catch { return null; }
-  }, accountChallenges: async (agreement, fromBlock, toBlock, head=toBlock, floor=0n) => {
-    if(p.subgraph){const events=await indexedChallengeEvents(p.subgraph,fromBlock,toBlock,head,{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,floor,canonical);if(events)return events;}
-    const found = await logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({address:agreement,event:challengeEvent,fromBlock,toBlock,strict:true}));
-    return found.map(log => ({actionId:log.args.actionId,challengeId:log.args.challengeId,blockNumber:log.blockNumber!,logIndex:log.logIndex!}));
-  }, decisionExecuted: async (id, from, to, floor=0n) => {
-    if(p.subgraph){const result=await indexedDecision(p.subgraph,id,to,{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,floor,canonical);if(result?.executedAt!==null && result?.executedAt!==undefined)return result.executedAt;}
-    const found = await logPages(from,to,(fromBlock,toBlock)=>logs.getLogs({address:decisionVotingAddress(p.contracts.decision),event:disputableVotingAbi[2],args:{voteId:id},fromBlock,toBlock,strict:true}));
+  }, accountChallenges: (agreement, from, to, head = to, floor = 0n) =>
+    challengeHistory(agreement, from, to, head, floor), decisionExecuted: async (id, from, to, floor=0n) => {
+    if(p.subgraph){const result=await indexedDecision(p.subgraph,id,to,indexDeployment,boundedFetch,floor,canonical);if(result?.executedAt!==null && result?.executedAt!==undefined)return result.executedAt;}
+    const found = await scan({address:decisionVotingAddress(p.contracts.decision),event:disputableVotingAbi[2],args:{voteId:id},fromBlock: from, toBlock: to,strict:true});
     if (found.length !== 1 || found[0]?.blockNumber == null) return null;
     return (await rpc.getBlock({blockNumber:found[0].blockNumber})).timestamp;
   }, decisionStart: async (id, block, observedBlock, floor=0n) => {
-    if(p.subgraph){const result=await indexedDecision(p.subgraph,id,observedBlock,{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,floor,canonical);if(result)return {creator:result.creator,context:result.context,executionScript:result.executionScript};}
-    const found = await logPages(block,block,(fromBlock,toBlock)=>logs.getLogs({ address: decisionVotingAddress(p.contracts.decision), event: disputableVotingAbi[0], args: { voteId: id }, fromBlock, toBlock, strict: true }));
+    if(p.subgraph){const result=await indexedDecision(p.subgraph,id,observedBlock,indexDeployment,boundedFetch,floor,canonical);if(result)return {creator:result.creator,context:result.context,executionScript:result.executionScript};}
+    const found = await scan({ address: decisionVotingAddress(p.contracts.decision), event: disputableVotingAbi[0], args: { voteId: id }, fromBlock: block, toBlock: block, strict: true });
     if (found.length !== 1) return null;
     const { creator, context, executionScript } = found[0]!.args;
     return creator && context && executionScript ? { creator, context, executionScript } : null;
-  }, stakeHistoryEvents: async (address, id, fromBlock, toBlock, head=toBlock, floor=0n) => {
-    if(p.subgraph){const result=await indexedSupportHistory(p.subgraph,id,fromBlock,toBlock,head,{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,floor,canonical);if(result)return result;}
-    const [added, withdrawn] = await Promise.all([
-      logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({ address, event: addedEvent, args: { id }, fromBlock, toBlock, strict: true })),
-      logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({ address, event: withdrawnEvent, args: { id }, fromBlock, toBlock, strict: true }))
-    ]);
-    return [...added.map(log => ({ account: log.args.entity, proposalId: log.args.id, amount: log.args.amount, added: true, blockNumber: log.blockNumber!, logIndex: log.logIndex! })),
-      ...withdrawn.map(log => ({ account: log.args.entity, proposalId: log.args.id, amount: log.args.amount, added: false, blockNumber: log.blockNumber!, logIndex: log.logIndex! }))];
-  }, stakeCountEvents: async (address, id, fromBlock, toBlock) => {
-    const [added,withdrawn] = await Promise.all([
-      logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({address,event:addedEvent,args:{id},fromBlock,toBlock,strict:true})),
-      logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({address,event:withdrawnEvent,args:{id},fromBlock,toBlock,strict:true}))
-    ]);
-    return [...added.map(log => ({account:log.args.entity,proposalId:log.args.id,amount:log.args.amount,added:true,blockNumber:log.blockNumber!,logIndex:log.logIndex!})),...withdrawn.map(log => ({account:log.args.entity,proposalId:log.args.id,amount:log.args.amount,added:false,blockNumber:log.blockNumber!,logIndex:log.logIndex!}))];
-  }, challengeEvents: async (agreement, actionId, challengeId, fromBlock, toBlock) => {
-    const found = await logPages(fromBlock,toBlock,(fromBlock,toBlock)=>logs.getLogs({ address: agreement, event: challengeEvent, args: { actionId, challengeId }, fromBlock, toBlock, strict: true }));
-    return found.map(log => ({ actionId: log.args.actionId, challengeId: log.args.challengeId, blockNumber: log.blockNumber! }));
-  }, juryClock: async blockNumber => {
+  }, stakeHistoryEvents, stakeCountEvents: supportLogs,
+  challengeEvents: (agreement, actionId, challengeId, from, to, floor = 0n) =>
+    challengeHistory(agreement, from, to, to, floor, { actionId, challengeId }), juryClock: async blockNumber => {
     const block = await rpc.getBlock({ blockNumber });
     return block.number === blockNumber && block.hash ? block.timestamp : undefined;
   }, index: params => listGardenProposals(params, {
@@ -557,7 +572,11 @@ async function decisionView(p: Profile, id: string, account: HexAddress | undefi
   return { id, status, title, enactedAt, data: vote, closeAfter: vote.status === 'Paused' ? null : decisionEnd(vote, timestamp), context, creator: event?.creator ?? null, executionScript: event?.executionScript ?? null, power, token, court, block: snap.block };
 }
 
-export async function query(p: Profile, q: Query, deps: Deps) {
+export function query(p: Profile, q: Query, deps: Deps) {
+  return logBudget.run({ remaining: maxRequestLogCalls }, () => readQuery(p, q, deps));
+}
+
+async function readQuery(p: Profile, q: Query, deps: Deps) {
   const { client } = deps;
   if (q.op === 'decisions' || q.op === 'decision') {
     const snap = await snapshot(p, client);
@@ -757,20 +776,16 @@ export async function query(p: Profile, q: Query, deps: Deps) {
     const snap = await snapshot(p, client);
     if (!deps.accountChallenges) throw new QueryFailure('unavailable');
     const agreement = agreementAddress(p.contracts.agreement);
-    let result: Awaited<ReturnType<typeof readOwnChallenges>> | undefined;
-    if(p.subgraph) try {result=await readOwnChallenges(snap.client,agreement,q.account,BigInt(snap.block),async(from,to)=>{
-      const events=await indexedChallengeEvents(p.subgraph!,from,to,BigInt(snap.block),{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,BigInt(q.indexFloor || 0),deps.canonical);
-      if(!events)throw Error('Indexed challenge history unavailable');return events;
-    },{maxSpan:BigInt(snap.block)+1n,pageSize:BigInt(snap.block)+1n});} catch { /* Use bounded RPC fallback. */ }
-    if (!result) {
-      const read = () => readOwnChallenges(snap.client, agreement, q.account, BigInt(snap.block), (from, to) => deps.accountChallenges!(agreement, from, to,BigInt(snap.block),BigInt(q.indexFloor || 0)));
-      try { result = await read(); }
-      catch {
-        // A brief upstream failure must not turn a complete account burst into
-        // a permanent empty result. Retry once at the same pinned block.
-        await new Promise(resolve => setTimeout(resolve, 150));
-        result = await read();
-      }
+    const head = BigInt(snap.block);
+    const read = () => readOwnChallenges(snap.client, agreement, q.account, head,
+      (from, to) => deps.accountChallenges!(agreement, from, to, head, BigInt(q.indexFloor || 0)),
+      p.subgraph ? { maxSpan: head + 1n, pageSize: head + 1n } : { pageSize: 10000n });
+    let result: Awaited<ReturnType<typeof readOwnChallenges>>;
+    try { result = await read(); }
+    catch {
+      // Retry a transient failure at the same pinned block.
+      await new Promise(resolve => setTimeout(resolve, 150));
+      result = await read();
     }
     return {...result, rows:result.rows.map(row => ({...row, kind:row.app.toLowerCase() === convictionVotingAddress(p.contracts.conviction).toLowerCase() ? 'proposals' : row.app.toLowerCase() === decisionVotingAddress(p.contracts.decision).toLowerCase() ? 'votes' : null}))};
   }
@@ -834,14 +849,12 @@ export async function query(p: Profile, q: Query, deps: Deps) {
     const stakePromise=isProposal && q.account ? readProposalVoterStake(snap.client,convictionVotingAddress(p.contracts.conviction),q.id,q.account,BigInt(snap.block)).then(String).catch(()=>null) : Promise.resolve(null);
     const historyPromise = (async()=>{
       if(!isProposal || !q.account) return null;
-      if(p.subgraph) try {
-        const history=await readStakeHistory(snap.client,convictionVotingAddress(p.contracts.conviction),q.id,q.account,BigInt(snap.block),async(from,to)=>{
-          const indexed=await indexedSupportHistory(p.subgraph!,BigInt(q.id),from,to,BigInt(snap.block),{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,BigInt(q.indexFloor || 0),deps.canonical);
-          if(!indexed)throw Error('Indexed history unavailable');return indexed;
-        },{maxSpan:BigInt(snap.block)+1n,pageSize:BigInt(snap.block)+1n});
-        if(history) return history;
-      } catch { /* Use bounded RPC fallback. */ }
-      if(deps.stakeHistoryEvents) try { return await readStakeHistory(snap.client,convictionVotingAddress(p.contracts.conviction),q.id,q.account,BigInt(snap.block),(from,to)=>deps.stakeHistoryEvents!(convictionVotingAddress(p.contracts.conviction),BigInt(q.id),from,to,BigInt(snap.block),BigInt(q.indexFloor || 0))); } catch { /* Omit incomplete history. */ }
+      if (deps.stakeHistoryEvents) try {
+        const head = BigInt(snap.block);
+        return await readStakeHistory(snap.client, convictionVotingAddress(p.contracts.conviction), q.id, q.account,
+          head, (from, to) => deps.stakeHistoryEvents!(convictionVotingAddress(p.contracts.conviction), BigInt(q.id),
+            from, to, head, BigInt(q.indexFloor || 0)), { maxSpan: head + 1n, pageSize: head + 1n });
+      } catch { /* Omit incomplete history. */ }
       return null;
     })();
     const supporterCountPromise = (async () => {
@@ -850,13 +863,20 @@ export async function query(p: Profile, q: Query, deps: Deps) {
       if (deps.stakeCountEvents) try {
         const start = await snap.client.readContract<bigint>({address:convictionVotingAddress(p.contracts.conviction),abi:convictionVotingAbi,functionName:'getInitializationBlock',args:[],blockNumber:BigInt(snap.block)});
         if (p.subgraph && start <= BigInt(snap.block)) {
-          const events = await indexedSupportHistory(p.subgraph,BigInt(q.id),start,BigInt(snap.block),BigInt(snap.block),{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},boundedFetch,BigInt(q.indexFloor || 0),deps.canonical);
+          const head = BigInt(snap.block);
+          const id = BigInt(q.id);
+          const addresses = indexAddresses(p);
+          const events = await indexedRange(start, head,
+            request => indexedSupportHistory(p.subgraph!, id, start, head, head, addresses, request, BigInt(q.indexFloor || 0), deps.canonical),
+            (from, to) => deps.stakeCountEvents!(addresses.convictionVoting, id, from, to));
+
           if (events) {
             const candidates = [...new Map(events.map(event => [event.account.toLowerCase(),event.account])).values()];
             if (candidates.length <= 64) {
               const allocations = await Promise.all(candidates.map(address => readProposalVoterStake(snap.client,convictionVotingAddress(p.contracts.conviction),q.id,address,BigInt(snap.block))));
               supporterCount = reconciledCandidateCount(allocations,BigInt(proposalData.stakedTokens));
             }
+            return supporterCount;
           }
         }
         if (supporterCount === null && start <= BigInt(snap.block) && BigInt(snap.block)-start < 200n) {
@@ -872,17 +892,22 @@ export async function query(p: Profile, q: Query, deps: Deps) {
     if ('agreement' in court && court.agreement && court.actionId && court.challenge && p.evidenceFromBlock !== undefined && deps.challengeEvents && deps.juryClock) {
       try {
         const actionId = BigInt(court.actionId), challengeId = BigInt(court.challenge), agreement = court.agreement;
-        challengeOpenedAt = await readChallengeOpened((from, to) => deps.challengeEvents!(agreement, actionId, challengeId, from, to), async block => {
-          // ActionChallenged identifies the record, not the sender. Read the challenger
-          // from that Agreement record at the event block, including for relayed calls.
-          const [timestamp, record] = await Promise.all([
-            deps.juryClock!(block),
-            deps.client.readContract<readonly [bigint, Address]>({ address: agreement, abi: agreementAbi, functionName: 'getChallenge', args: [challengeId], blockNumber: block }).catch(() => null),
-          ]);
-          if (record && record[0] === actionId && record[1].toLowerCase() === challenger?.toLowerCase()) challenger = record[1];
-          if (timestamp === undefined) throw new Error('Missing block timestamp.');
-          return timestamp;
-        }, actionId, challengeId, BigInt(p.evidenceFromBlock), BigInt(snap.block));
+        const first = BigInt(p.evidenceFromBlock), head = BigInt(snap.block);
+        const events = await deps.challengeEvents(agreement, actionId, challengeId, first, head, BigInt(q.indexFloor || 0));
+        const opened = events.length === 1 ? events[0]!.blockNumber : null;
+        if (opened !== null && opened >= first && opened <= head) {
+          challengeOpenedAt = await readChallengeOpened(async () => events, async block => {
+            // ActionChallenged identifies the record, not the sender. Read the challenger
+            // from that Agreement record at the event block, including for relayed calls.
+            const [timestamp, record] = await Promise.all([
+              deps.juryClock!(block),
+              deps.client.readContract<readonly [bigint, Address]>({ address: agreement, abi: agreementAbi, functionName: 'getChallenge', args: [challengeId], blockNumber: block }).catch(() => null),
+            ]);
+            if (record && record[0] === actionId && record[1].toLowerCase() === challenger?.toLowerCase()) challenger = record[1];
+            if (timestamp === undefined) throw new Error('Missing block timestamp.');
+            return timestamp;
+          }, actionId, challengeId, opened, opened);
+        }
       } catch { /* An optional bounded event lookup may be unavailable. */ }
     }
     if (q.kind === 'proposals' && 'beneficiary' in data) {

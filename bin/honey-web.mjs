@@ -25,7 +25,8 @@ try {
     const { webServer, listen } = await tsImport('../src/web/server.ts', import.meta.url);
     if (binding) {
       const server = webServer(binding.profile, binding.run, 'profile', 20000, binding);
-      console.log('Honey · verified deployment · ' + await listen(server, Number(port)));
+      await listen(server, Number(port));
+      console.log('Honey · configured deployment · loopback port ' + server.address().port);
     } else {
       const { syntheticApp } = await tsImport('../src/web/synthetic-app.ts', import.meta.url);
       const { profile, run, fixtureTime } = syntheticApp();
@@ -50,8 +51,8 @@ async function loadDeployment(path, rpcUrl) {
     } finally {
       await file.close();
     }
-    const { bindApprovedDeployment } = await tsImport('../src/web/deployment-config.ts', import.meta.url);
-    return await bindApprovedDeployment(manifest, rpcUrl);
+    const { prepareApprovedDeployment } = await tsImport('../src/web/deployment-config.ts', import.meta.url);
+    return prepareApprovedDeployment(manifest, rpcUrl);
   } catch {
     throw Error('Deployment verification failed. Writes are disabled. Review the manifest and RPC configuration.');
   }

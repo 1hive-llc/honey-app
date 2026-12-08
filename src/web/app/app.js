@@ -4104,6 +4104,7 @@ async function startApp() {
     walletConnectProjectId = data.walletConnectProjectId;
     fixtureTime = network === 'offline' && Number.isFinite(data.fixtureTime) ? data.fixtureTime : undefined;
     communityWrites = data.communityWrites === true;
+    document.querySelector('#deployment-verification').hidden = data.verificationPaused !== true;
     account = disconnectedAccount();
     if (network === 'deployment') {
       try {

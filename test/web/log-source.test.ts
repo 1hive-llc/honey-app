@@ -1,15 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { liveDependencies } from '../../src/web/queries.js';
 import { parseProfile } from '../../src/web/profile.js';
+const anchor = (number: string) => ({ number, hash: '0x' + 'ab'.repeat(32) });
 const address='0x1111111111111111111111111111111111111111' as const;
 afterEach(()=>vi.unstubAllGlobals());
 describe('event log RPC',()=>{
  it('uses the separate endpoint and checks its chain',async()=>{
    const calls:{url:string;method:string}[]=[];
-   vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{const q=JSON.parse(String(init.body));calls.push({url,method:q.method});return Response.json({jsonrpc:'2.0',id:q.id,result:q.method==='eth_chainId'?'0x64':[]});});
+   vi.stubGlobal('fetch',async (url:string,init:RequestInit)=>{const q=JSON.parse(String(init.body));calls.push({url,method:q.method});return Response.json({jsonrpc:'2.0',id:q.id,result:q.method==='eth_chainId'?'0x64':q.method==='eth_getBlockByNumber'?anchor(q.params[0]):[]});});
    const p=parseProfile({GNOSIS_RPC_URL:'https://state.example',GNOSIS_LOGS_RPC_URL:'https://logs.example'});
    expect(await liveDependencies(p).decisionStart!(1n,10n,10n)).toBeNull();
-   expect(calls.map(x=>x.method)).toEqual(['eth_chainId','eth_getLogs']);expect(calls.every(x=>x.url.startsWith('https://logs.example'))).toBe(true);
+   expect(calls.filter(x=>x.url.startsWith('https://logs.example')).map(x=>x.method)).toEqual(['eth_chainId','eth_getLogs']);
  });
  it('rejects a separate log source on the wrong chain',async()=>{
    vi.stubGlobal('fetch',async (_url:string,init:RequestInit)=>{const q=JSON.parse(String(init.body));return Response.json({jsonrpc:'2.0',id:q.id,result:'0x1'});});
@@ -18,7 +19,7 @@ describe('event log RPC',()=>{
  });
  it('uses windows of at most ten blocks when the state source also serves logs',async()=>{
    const ranges:[bigint,bigint][]=[];
-   vi.stubGlobal('fetch',async (_url:string,init:RequestInit)=>{const q=JSON.parse(String(init.body));const f=q.params[0];ranges.push([BigInt(f.fromBlock),BigInt(f.toBlock)]);return Response.json({jsonrpc:'2.0',id:q.id,result:[]});});
+   vi.stubGlobal('fetch',async (_url:string,init:RequestInit)=>{const q=JSON.parse(String(init.body));if(q.method==='eth_getBlockByNumber')return Response.json({jsonrpc:'2.0',id:q.id,result:anchor(q.params[0])});const f=q.params[0];ranges.push([BigInt(f.fromBlock),BigInt(f.toBlock)]);return Response.json({jsonrpc:'2.0',id:q.id,result:[]});});
    const p=parseProfile({GNOSIS_RPC_URL:'https://state.example'});
    expect(await liveDependencies(p).accountChallenges!(address,1n,21n)).toEqual([]);
    expect(ranges).toEqual([[1n,10n],[11n,20n],[21n,21n]]);

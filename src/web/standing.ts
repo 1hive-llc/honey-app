@@ -1,3 +1,4 @@
+import { countedFetch, type CountRpc } from './rpc-metrics.js';
 import { createPublicClient, getAddress, http, type Address } from 'viem';
 import { verifiedHuman } from '@1hive/honey-sdk/verified-human';
 import { participants, type Standing, type TopicId } from './wiki-fixture.js';
@@ -40,8 +41,8 @@ export class ChainStandingSource implements StandingSource {
   private readonly client;
   private readonly cache = new Map<string, { value: boolean; until: number }>();
   private readonly pending = new Map<string, Promise<boolean>>();
-  constructor(rpcUrl: string, private readonly registry: Address, private readonly chainId: number) {
-    this.client = createPublicClient({ transport: http(rpcUrl, { timeout: 6000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
+  constructor(rpcUrl: string, private readonly registry: Address, private readonly chainId: number, count?: CountRpc) {
+    this.client = createPublicClient({ transport: http(rpcUrl, { ...(count && { fetchFn: countedFetch(count) }), timeout: 6000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
   }
   async attested(human: string): Promise<boolean> {
     try {
