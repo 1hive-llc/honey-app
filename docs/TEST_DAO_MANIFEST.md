@@ -27,8 +27,14 @@ The structure consumed by the SDK is:
 npm run demo -- serve --test-dao-manifest "$HONEY_TEST_DAO_MANIFEST" --port "$HONEY_WEB_PORT"
 ```
 
-Startup verifies the chain, source block hash, deployed bytecode presence,
-proxy pins and Agreement arbitrator and staking bindings through the SDK.
-The app rechecks the binding periodically and resumes requests after a
-successful recheck. The SDK checks the relevant binding again during wallet
-action preparation.
+The server listens while the SDK verifies the chain, source block hash,
+bytecode, proxy pins, and Agreement arbitrator and staking bindings.
+Writes stay paused until verification succeeds. The app rechecks every
+minute. After a failure it retries after one minute, then doubles the
+delay up to five minutes. Invalid arguments or manifest configuration
+still stop startup. The SDK checks the relevant binding again during
+wallet action preparation.
+
+Preview uses the shared [RPC history settings](LOCAL_WEB.md#approved-deployment).
+The list worker reads the chain tip on demand. Verification state changes
+and ten-minute RPC totals by method are logged without endpoint details.

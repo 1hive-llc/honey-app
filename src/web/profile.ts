@@ -32,6 +32,12 @@ export function parseProfile(input: Record<string, string | undefined>) {
   const adapter = input.HONEY_WEB_ADAPTER || undefined;
   if (!validAddress(dao) || (adapter && (!validAddress(adapter) || (chainId === 100 && adapter.toLowerCase() === CELESTE.COURT.toLowerCase())))) throw new Error();
   const logsRpcUrl = chainId === 100 && input.GNOSIS_LOGS_RPC_URL ? endpoint(input.GNOSIS_LOGS_RPC_URL) : endpoint(rpcUrl);
+  const pageBlocks = input.GNOSIS_LOGS_PAGE_BLOCKS;
+  if (pageBlocks !== undefined && (!/^[1-9]\d*$/.test(pageBlocks) || !Number.isSafeInteger(Number(pageBlocks)))) {
+    throw Error('Invalid GNOSIS_LOGS_PAGE_BLOCKS');
+  }
+  const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(logsRpcUrl).hostname);
+  const logsPageBlocks = pageBlocks === undefined ? (logsRpcUrl === rpcUrl && !loopback ? 10 : 2000) : Number(pageBlocks);
   const subgraph = input.HONEY_SUBGRAPH_URL ? endpoint(input.HONEY_SUBGRAPH_URL) : undefined;
   const graphPrefix = chainId === 100 ? 'GARDENS_GNOSIS' : chainId === 10200 ? 'GARDENS_CHIADO' : undefined;
   const graph = (graphPrefix && input[graphPrefix + '_SUBGRAPH_URL']) || input.GARDENS_SUBGRAPH_URL;
@@ -66,6 +72,6 @@ export function parseProfile(input: Record<string, string | undefined>) {
   const contracts = { ...(env.ONEHIVE_AGREEMENT ? {agreement: getAddress(env.ONEHIVE_AGREEMENT)} : {}),
     ...(env.ONEHIVE_CONVICTION_VOTING ? {conviction: getAddress(env.ONEHIVE_CONVICTION_VOTING)} : {}),
     ...(env.ONEHIVE_DISPUTABLE_VOTING ? {decision: getAddress(env.ONEHIVE_DISPUTABLE_VOTING)} : {}) };
-  return { contracts, verifiedTestDao: false as boolean, proposalFromBlock: undefined as string | undefined, subgraph, logsRpcUrl, honey, checkpoint, identityRegistry: identityRegistry as HexAddress | undefined, stake, appealKit: appealKit ? getAddress(appealKit) : undefined, evidenceFromBlock, jurySimulation, chainId, dao, adapter: adapter as HexAddress | undefined, rpcUrl: endpoint(rpcUrl), env, known, source: source as typeof source | 'chain' } as const;
+  return { contracts, verifiedTestDao: false as boolean, proposalFromBlock: undefined as string | undefined, subgraph, logsRpcUrl, logsPageBlocks, honey, checkpoint, identityRegistry: identityRegistry as HexAddress | undefined, stake, appealKit: appealKit ? getAddress(appealKit) : undefined, evidenceFromBlock, jurySimulation, chainId, dao, adapter: adapter as HexAddress | undefined, rpcUrl: endpoint(rpcUrl), env, known, source: source as typeof source | 'chain' } as const;
 }
 export type Profile = ReturnType<typeof parseProfile>;

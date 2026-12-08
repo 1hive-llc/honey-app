@@ -1,12 +1,16 @@
-import { expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import type { PublicClient } from 'viem';
-import { bindPilot } from '../../src/web/demo-binding.js';
-import { monitorBinding } from '../../src/web/demo-server.js';
-import { listen, webServer } from '../../src/web/server.js';
+import { encodeAbiParameters, encodeFunctionResult, getAddress, parseAbi, toFunctionSelector, type PublicClient } from 'viem';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { preparePilot } from '../../src/web/demo-binding.js';
+import { createDemoServer, openDemo } from '../../src/web/demo-server.js';
+import { inProcessRequest, fixtureOrigin } from './in-process-http.js';
+import { scratchRoot } from './scratch.js';
 import { checkpoint, fixtureAddress, syntheticAddresses, syntheticDeployment } from './approved-fixture.js';
 
 const addresses = syntheticAddresses;
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 const implementation = fixtureAddress(110);
 const original = syntheticDeployment().verifiedBinding.deployment;
 const manifest = {
@@ -43,10 +47,12 @@ function mockClient() {
 
 it('maps the verified test DAO and checks current pins on the same client', async () => {
   const client = mockClient();
-  const binding = await bindPilot(manifest, 'https://rpc.example.test', {}, client as unknown as PublicClient);
-  expect(binding.profile).toMatchObject({ adapter: addresses.adapter, identityRegistry: addresses.registry, proposalFromBlock: '42' });
-  expect(binding.verifiedBinding.deployment.agreementStakingFactory).toBe(addresses.factory);
-  expect(binding.verifiedBinding.client).toBe(client);
+  const binding = preparePilot(manifest, 'https://rpc.example.test', { GNOSIS_LOGS_PAGE_BLOCKS: '123' }, client as unknown as PublicClient);
+  expect(client.getBlockNumber).not.toHaveBeenCalled();
+  const verified = await binding.verify();
+  expect(binding.profile).toMatchObject({ adapter: addresses.adapter, identityRegistry: addresses.registry, proposalFromBlock: '42', logsPageBlocks: 123 });
+  expect(verified.deployment.agreementStakingFactory).toBe(addresses.factory);
+  expect(verified.client).toBe(client);
   expect(client.getCode).toHaveBeenCalledWith({ address: addresses.honey, blockNumber: 45n });
   client.getBlock.mockResolvedValue({ hash: `0x${'ff'.repeat(32)}` });
   await expect(binding.verify()).rejects.toThrow(/source block hash mismatch/);
@@ -54,39 +60,126 @@ it('maps the verified test DAO and checks current pins on the same client', asyn
 
 it('refuses invalid manifest inputs before querying the provider', async () => {
   const client = mockClient();
-  await expect(bindPilot({ ...manifest, rpcUrl: 'https://rpc.example.test' },
-    'https://rpc.example.test', {}, client as unknown as PublicClient)).rejects.toThrow(/must not contain rpcUrl/);
+  expect(() => preparePilot({ ...manifest, rpcUrl: 'https://rpc.example.test' },
+    'https://rpc.example.test', {}, client as unknown as PublicClient)).toThrow(/must not contain rpcUrl/);
   expect(client.getBlockNumber).not.toHaveBeenCalled();
   const missing = spawnSync(process.execPath, ['bin/honey-demo.mjs', 'serve', '--test-dao-manifest', 'missing.json'], { encoding: 'utf8' });
   expect(missing.status).toBe(1);
   expect(missing.stderr).toContain('DAO verification failed');
 });
 
-it('pauses API dispatch on changed pins and resumes on recovery', async () => {
-  const close = vi.fn(async () => 0);
-  const start = vi.fn(async () => ({ run: async () => ({}), close }));
-  const verify = vi.fn(async () => {});
-  const monitor = monitorBinding(verify, start, true);
-  await monitor.start();
-  const binding = syntheticDeployment();
-  const server = webServer(binding.profile, monitor.run, 'profile', 20000, { ...binding, available: monitor.available },
-    { dataDir: '.test-state/demo-monitor' });
-  const base = await listen(server, 0);
-  const status = async () => (await fetch(base + '/api/networks', { headers: { 'x-honey-read': '1' } })).status;
+it('serves through failed startup verification, resumes writes and pauses again on verification loss', async () => {
+  const dataDir = mkdtempSync(join(scratchRoot(), 'demo-serve-'));
+  const path = join(dataDir, 'test-manifest.json');
+  writeFileSync(path, JSON.stringify(manifest));
+  const endpoint = 'https://rpc.example.test/fixture-key';
+  vi.stubEnv('GNOSIS_RPC_URL', endpoint);
+  vi.stubEnv('HONEY_APP_DATA_DIR', dataDir);
+  vi.stubEnv('GNOSIS_LOGS_RPC_URL', undefined);
+  vi.stubEnv('GNOSIS_LOGS_PAGE_BLOCKS', undefined);
+  vi.stubEnv('HONEY_SUBGRAPH_URL', undefined);
+
+  const pin = original.contracts.Agreement!.proxy!;
+  const abi = parseAbi([
+    'function kernel() view returns (address)',
+    'function appId() view returns (bytes32)',
+    'function getApp(bytes32 namespace, bytes32 appId) view returns (address)',
+    'function getCurrentSettingId() view returns (uint256)',
+    'function getSetting(uint256 id) view returns (address,address,string,bytes)',
+    'function stakingFactory() view returns (address)',
+    'function getInstance(address token) view returns (address)',
+  ]);
+  const values = {
+    kernel: pin.kernel, appId: pin.appId, getApp: pin.implementation, getCurrentSettingId: 0n,
+    getSetting: [getAddress(addresses.adapter), getAddress(addresses.adapter), '', '0x'],
+    stakingFactory: addresses.factory, getInstance: addresses.pool,
+  };
+  let failure: 'quota' | 'network' | undefined = 'quota';
+  let changedBlock = false;
+  const methods: string[] = [];
+  vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    expect(url).toBe(endpoint);
+    const { method, id, params } = JSON.parse(String(init.body));
+    methods.push(method);
+    if (failure === 'quota') return new Response('Quota exceeded', { status: 429 });
+    if (failure === 'network') throw Error('Could not reach ' + endpoint);
+    let result;
+    switch (method) {
+      case 'eth_blockNumber': result = '0x2d'; break;
+      case 'eth_chainId': result = '0x64'; break;
+      case 'eth_getCode': result = '0x1234'; break;
+      case 'eth_getBlockByNumber':
+        result = { number: params[0], hash: changedBlock ? '0x' + 'ff'.repeat(32) : checkpoint.blockHash };
+        break;
+      case 'eth_getStorageAt': result = encodeAbiParameters([{ type: 'address' }], [implementation]); break;
+      case 'eth_call': {
+        const fn = abi.find(item => toFunctionSelector(item) === params[0].data.slice(0, 10));
+        if (!fn) throw Error('Unexpected fixture call');
+        result = encodeFunctionResult({ abi, functionName: fn.name, result: values[fn.name] as never });
+        break;
+      }
+      default: throw Error('Unexpected fixture RPC method');
+    }
+    return Response.json({ jsonrpc: '2.0', id, result });
+  });
+  const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
+  const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let server: Awaited<ReturnType<typeof createDemoServer>> | undefined;
   try {
-    expect(await status()).toBe(200);
-    verify.mockRejectedValueOnce(Object.assign(Error('throttled'), { status: 429 }));
-    await monitor.recheck();
-    expect(await status()).toBe(200);
-    verify.mockRejectedValueOnce(Error('changed proxy'));
-    await monitor.recheck();
-    expect(await status()).toBe(503);
-    expect(close).toHaveBeenCalledTimes(1);
-    await monitor.recheck();
-    expect(await status()).toBe(200);
-    expect(start).toHaveBeenCalledTimes(2);
+    const candidate = await openDemo(path, true);
+    vi.useFakeTimers();
+    server = await createDemoServer(candidate);
+    const request = (route: string, method = 'GET', body?: object) => inProcessRequest(server!, route, method, {
+      'x-honey-read': '1', origin: fixtureOrigin, 'content-type': 'application/json',
+    }, body && Buffer.from(JSON.stringify(body)));
+    const auth = () => request('/api/auth/challenge', 'POST', { address: addresses.registry });
+    const networks = async () => JSON.parse((await request('/api/networks')).body.toString());
+    expect(methods).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    server.emit('listening');
+    await vi.advanceTimersByTimeAsync(0);
+    expect((await request('/')).status).toBe(200);
+    expect(await networks()).toMatchObject({ communityWrites: false, verificationPaused: true });
+    expect((await auth()).body.toString()).toContain('Requests are paused until the configured deployment verifies.');
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(methods).toEqual(['eth_blockNumber']);
+    failure = 'network';
+    await vi.advanceTimersByTimeAsync(1);
+    expect(methods).toEqual(['eth_blockNumber', 'eth_blockNumber']);
+    expect(stdout.mock.calls).toEqual([['Honey deployment verification paused.']]);
+    await vi.advanceTimersByTimeAsync(119_999);
+    expect(methods).toHaveLength(2);
+    failure = undefined;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await networks()).toMatchObject({ communityWrites: true });
+    expect((await auth()).status).toBe(200);
+    expect((await request('/api/signing-binding')).status).toBe(200);
+
+    changedBlock = true;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await networks()).toMatchObject({ communityWrites: false, verificationPaused: true });
+    expect((await auth()).status).toBe(503);
+    changedBlock = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect((await auth()).status).toBe(200);
+    await vi.advanceTimersByTimeAsync(299_999);
+    expect(stdout.mock.calls.slice(0, -1)).toEqual([
+      ['Honey deployment verification paused.'], ['Honey deployment verified.'],
+      ['Honey deployment verification paused.'], ['Honey deployment verified.'],
+    ]);
+    const line = stdout.mock.calls.at(-1)?.[0] as string;
+    const count = (method: string) => methods.filter(value => value === method).length;
+    expect(line).toBe('Honey RPC calls (process totals) ' + JSON.stringify({
+      eth_blockNumber: count('eth_blockNumber'), eth_call: count('eth_call'), eth_chainId: count('eth_chainId'),
+      eth_getBlockByNumber: count('eth_getBlockByNumber'), eth_getCode: count('eth_getCode'),
+      eth_getStorageAt: count('eth_getStorageAt'),
+    }));
+    expect(stderr).not.toHaveBeenCalled();
   } finally {
-    await monitor.close();
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    server?.emit('close');
+    vi.useRealTimers();
+    stdout.mockRestore();
+    stderr.mockRestore();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });
