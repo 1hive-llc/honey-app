@@ -19,7 +19,7 @@
     "prepare": "node scripts/install-hooks.mjs"
   },
   "dependencies": {
-    "@1hive/honey-sdk": "git+https://github.com/1hive-llc/honey-sdk.git#v0.1.0",
+    "@1hive/honey-sdk": "git+https://github.com/1hive-llc/honey-sdk.git#v0.2.0",
     "@noble/hashes": "1.8.0",
     "@walletconnect/ethereum-provider": "2.26.1",
     "esbuild": "0.28.2",

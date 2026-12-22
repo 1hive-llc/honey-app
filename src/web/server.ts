@@ -169,7 +169,7 @@ const rawAmount = z.string().regex(/^(0|[1-9]\d{0,77})$/).refine(s => BigInt(s) 
 const identityAction = z.union([
   z.strictObject({...allowanceSnapshot, action:z.literal('apply'), evidenceHash:identityHash}),
   z.strictObject({...allowanceSnapshot, action:z.literal('approve'), amount:z.union([z.literal('0'),rawAmount]), fundingAmount:rawAmount.optional()}),
-  ...(['deposit', 'fund-fee'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), amount:rawAmount})),
+  ...(['deposit', 'fund-fee', 'approve-manager'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), amount:rawAmount})),
   ...(['finalize', 'resolve-application', 'resolve-member', 'default-application', 'default-member'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), id})),
   ...(['challenge-application', 'defend-application', 'defend-member'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), id, evidenceHash:identityHash})),
   z.strictObject({...allowanceSnapshot, action:z.literal('challenge-member'), member:address, evidenceHash:identityHash})
