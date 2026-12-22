@@ -3,7 +3,7 @@ import { transitionStep, reconcileBatch } from './signing-ledger.js';
 import { requiredBalance, confirmationChange } from './confirmation.js';
 import { safeMarkdown } from './safe-markdown.js';
 import { emptyState } from './empty-state.js';
-import { displayError } from './display-error.js';
+import { displayError, planError } from './display-error.js';
 import { renderCommunityWiki } from './community-wiki.js';
 import { linkControls } from './session-controls.js';
 import { forumPostPage, forumVote, wireForumVotes, wireForumPost, renderForumForm, linkedPostId, findLinkedProposals } from './community-forum.js';
@@ -14,7 +14,7 @@ import { formatGovernanceAmount, neededSupportRaw, supportBuildTime, supportChan
 const formatAmount = (value, token) => formatGovernanceAmount(value, token, formatExactAmount);
 import { renderWiki } from "./wiki.js";
 import { renderSocial } from "./social.js";
-import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityPresentation } from "./identity.js";
+import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityLockAmount, identityLockLabel, identityLockNote, identityPresentation } from "./identity.js";
 import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL } from "./wallet.js";
 import { pairWalletConnect, walletConnectAdapter } from './walletconnect.js';
 const { FORUM_TEXT_LIMIT } = limits;
@@ -687,7 +687,7 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
   let batch = false;
   if (tx.deployment === 'test-dao' && (tx.intent?.kind === 'token.approve' || application) && next.length) {
     const input = {from:tx.from,intent:tx.intent,fundingIntent:tx.fundingIntent,application};
-    const [plan,mode] = await Promise.all([api('signing-plan',input),!accepted && provider !== unsupportedBatchProvider && walletBatchMode(provider,tx.from,tx.chainId)]);
+    const [plan,mode] = await Promise.all([api('signing-plan',input).catch(error => { throw owner.id === 'identity-flow' ? planError(error) : error; }),!accepted && provider !== unsupportedBatchProvider && walletBatchMode(provider,tx.from,tx.chainId)]);
     if (!target.isConnected || context.generation !== walletGeneration) return;
     calls = plan.calls;
     const token = context.response.walletBalance?.token ?? context.observation?.value?.token ?? context.response.support?.token ?? context.response.token;
@@ -696,6 +696,7 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
       const amount = intent.amount ?? intent.target ?? intent.offer;
       const value = amount !== undefined && token ? formatExactAmount(amount,token).text : '';
       const name = !i ? label : value ? (labels[intent.kind] || next[i-1]) + ' ' + value : next[i-1] || labels[intent.kind];
+      if (i && intent.kind === 'identity.approveManager' && value) return {kind:intent.kind,label:identityLockLabel(value),amount};
       if (intent.kind === 'agreement.challenge' && token && terms.challengerCollateralRaw !== undefined && terms.arbitratorFeeRaw !== undefined) {
         const collateral = formatExactAmount(terms.challengerCollateralRaw,token).text;
         const fee = formatExactAmount(terms.arbitratorFeeRaw,token).text;
@@ -3044,11 +3045,14 @@ async function wireIdentityFlow(address) {
         if (!identityActions(q).some(item => item.action === chosen.action && item.id === chosen.id)) throw Error('The identity state changed. Refresh the profile before preparing this action.');
         const bond = chosen.action === 'apply' ? BigInt(q.applicationBond) : chosen.action.startsWith('challenge-') ? BigInt(q.challengeBond) : chosen.action.startsWith('defend-') ? BigInt(q.responseBond) : 0n;
         const need = bond > BigInt(q.available) ? bond - BigInt(q.available) : 0n;
+        const lock = identityLockAmount(chosen.action, q), lockLabel = lock && identityLockLabel(fmt(lock));
         const input = {account:actor, action:chosen.action};
         let label = chosen.label;
         if (need > 0n) {
           if (BigInt(q.allowance) < need) { input.action = 'approve'; input.amount = BigInt(q.allowance) ? '0' : String(need); input.fundingAmount = String(need); label = input.amount === '0' ? 'Clear the existing identity deposit allowance' : `Approve ${fmt(String(need))}`; }
           else { input.action = 'deposit'; input.amount = String(need); label = `Deposit ${fmt(String(need))}`; }
+        } else if (lock) {
+          input.action = 'approve-manager'; input.amount = lock; label = lockLabel;
         } else if (['challenge-application','defend-member'].includes(chosen.action) && BigInt(q.feeBalance) < BigInt(q.feeCost)) {
           input.action = 'fund-fee'; input.amount = String(BigInt(q.feeCost) - BigInt(q.feeBalance));
           label = `Fund ${fmt(input.amount)} for the shared Disputes fee pool`;
@@ -3062,13 +3066,16 @@ async function wireIdentityFlow(address) {
         const select = record => ({
           eligible: identityActions(record).some(item => item.action === chosen.action && item.id === chosen.id),
           token:record.token, available:record.available, balance:record.balance, allowance:record.allowance,
-          ...(chosen.action === 'apply' ? {applicationBond:record.applicationBond} : {}),
+          ...(chosen.action === 'apply' ? {applicationBond:record.applicationBond, lock:identityLockAmount('apply', record)} : {}),
           ...(chosen.action.startsWith('challenge-') ? {challengeBond:record.challengeBond} : {}),
           ...(chosen.action.startsWith('defend-') ? {responseBond:record.responseBond} : {}),
           ...(feeAction ? {feeCost:record.feeCost,feeBalance:record.feeBalance} : {})
         });
         result.tx._signingContext.observation = {path:quotePath,value:select(q),select};
-        output.replaceChildren(); await signStep(mount, output, result.tx, label, async () => {
+        // A checked plan names the permission step from its own calls. Elsewhere it is listed as an upcoming step.
+        output.replaceChildren();
+        if (lock) { const note = document.createElement('p'); note.className = 'note'; note.textContent = identityLockNote; output.append(note); }
+        await signStep(mount, output, result.tx, label, async () => {
           const current = await wireIdentityFlow(address);
           if (!current) return;
           if (!identityActions(current).some(item => item.action === chosen.action && item.id === chosen.id)) {
@@ -3078,8 +3085,14 @@ async function wireIdentityFlow(address) {
           }
           const next = mount.querySelector(`[data-action="${chosen.action}"]`);
           if (next) { next.dataset.expectedId = String(chosen.id ?? ''); next.form.requestSubmit(next); }
-        }, input.action === chosen.action ? [] : [...(input.action === 'approve' ? [...(input.amount === '0' ? ['Approve deposit'] : []), 'Deposit tokens'] : []), chosen.label], chosen.action === 'apply' && input.action !== 'apply' ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
-      } catch (err) { if (mount.isConnected && revision === version) output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare this identity action. Try again.' : displayError(err); }
+        }, input.action === chosen.action ? [] : [...(input.action === 'approve' ? [...(input.amount === '0' ? ['Approve deposit'] : []), 'Deposit tokens'] : []), ...(lock && input.action !== 'approve-manager' && result.tx.deployment !== 'test-dao' ? [lockLabel] : []), chosen.label], chosen.action === 'apply' && input.action !== 'apply' ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
+      } catch (err) {
+        if (!mount.isConnected || revision !== version) return;
+        output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare this identity action. Try again.' : displayError(err);
+        if (err?.code === 'plan-unavailable' && ev.submitter?.isConnected) {
+          const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = () => form.requestSubmit(ev.submitter); output.append(' ', retry);
+        }
+      }
     };
     return quote;
   } catch (err) {
