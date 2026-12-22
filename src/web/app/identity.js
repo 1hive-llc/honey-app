@@ -106,6 +106,14 @@ export function identityActions(quote) {
   return actions;
 }
 
+// A deposit pays tokens in. Locking it for an application is a separate permission that the
+// account gives the identity registry. It covers exactly the application deposit.
+export function identityLockAmount(action, quote) {
+  return action === 'apply' && quote?.managerPermissionNeeded === true && /^\d+$/.test(String(quote.applicationBond ?? '')) ? String(quote.applicationBond) : null;
+}
+export const identityLockLabel = bond => `Allow Honey to lock ${bond} for verification`;
+export const identityLockNote = 'This uses your existing deposit. Network fees may apply.';
+
 export async function evidenceDigest(statement, link) {
   const bytes = new TextEncoder().encode(JSON.stringify({statement, link}));
   const digest = await crypto.subtle.digest('SHA-256', bytes);

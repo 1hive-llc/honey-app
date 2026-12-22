@@ -1,4 +1,4 @@
-import { decodeFunctionData, encodeFunctionResult, parseAbi, type Address, type Hex } from 'viem';
+import { decodeFunctionData, encodeFunctionResult, keccak256, parseAbi, toHex, type Address, type Hex } from 'viem';
 import { expect, it, vi } from 'vitest';
 import { identityFlow, type IdentityAction } from '@1hive/honey-sdk/web/identity-flow';
 import { parseProfile } from '../../src/web/profile.js';
@@ -8,9 +8,14 @@ const [account, registry, ledger, token] = [1, 2, 3, 4].map(n => `0x${String(n).
 const hash = `0x${'ab'.repeat(32)}` as Hex;
 const evidence = `0x${'cd'.repeat(32)}` as Hex;
 const p = parseProfile({HONEY_WEB_CHAIN_ID:'31337', FORK_RPC_URL:'http://127.0.0.1:8545', HONEY_WEB_IDENTITY_REGISTRY:registry, ONEHIVE_HONEY_TOKEN:token});
-const abi = parseAbi(['function symbol() view returns (string)', 'function decimals() view returns (uint8)', 'function stakeRegistry() view returns (address)', 'function latestApplicationOf(address) view returns (uint256)', 'function isVerified(address) view returns (bool)', 'function applications(uint256) view returns (address,address,bytes32,uint64,uint64,uint8,address,address,uint64,bytes32,bytes32,uint256)', 'function getRuling(uint256) view returns (bool,uint256)', 'function disputes(uint256) view returns (uint256,bool,uint256,uint64)', 'function arbitrator() view returns (address)', 'function activeMemberChallengeOf(address) view returns (uint256)', 'function memberChallenges(uint256) view returns (address,address,address,bytes32,bytes32,uint64,uint64,uint8,uint256)', 'function feeToken() view returns (address)', 'function arbitrationCost() view returns (uint256)', 'function applicationBond() view returns (uint256)', 'function challengeBond() view returns (uint256)', 'function responseBond() view returns (uint256)', 'function challengeDuration() view returns (uint64)', 'function responseDuration() view returns (uint64)', 'function stakeToken() view returns (address)', 'function withdrawableBalanceOf(address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function allowance(address,address) view returns (uint256)', 'function applyForVerification(bytes32)', 'function finalizeApplication(uint256)', 'function challengeApplication(uint256,bytes32)', 'function defendApplication(uint256,bytes32)', 'function challengeMember(address,bytes32)', 'function defendMember(uint256,bytes32)', 'function claimApplicationDefault(uint256)', 'function claimMemberChallengeDefault(uint256)', 'function resolveApplication(uint256)', 'function resolveMemberChallenge(uint256)', 'function deposit(uint256)', 'function approve(address,uint256) returns (bool)', 'function transfer(address,uint256) returns (bool)']);
+const bondContext = keccak256(toHex('honey-v2.stake-context.identity-bond'));
+const abi = parseAbi([
+  'function contextManager(bytes32) view returns (address)',
+  'function managerAllowance(address,bytes32,address) view returns (uint256)',
+  'function approveManager(bytes32,address,uint256)',
+  'function symbol() view returns (string)', 'function decimals() view returns (uint8)', 'function stakeRegistry() view returns (address)', 'function latestApplicationOf(address) view returns (uint256)', 'function isVerified(address) view returns (bool)', 'function applications(uint256) view returns (address,address,bytes32,uint64,uint64,uint8,address,address,uint64,bytes32,bytes32,uint256)', 'function getRuling(uint256) view returns (bool,uint256)', 'function disputes(uint256) view returns (uint256,bool,uint256,uint64)', 'function arbitrator() view returns (address)', 'function activeMemberChallengeOf(address) view returns (uint256)', 'function memberChallenges(uint256) view returns (address,address,address,bytes32,bytes32,uint64,uint64,uint8,uint256)', 'function feeToken() view returns (address)', 'function arbitrationCost() view returns (uint256)', 'function applicationBond() view returns (uint256)', 'function challengeBond() view returns (uint256)', 'function responseBond() view returns (uint256)', 'function challengeDuration() view returns (uint64)', 'function responseDuration() view returns (uint64)', 'function stakeToken() view returns (address)', 'function withdrawableBalanceOf(address) view returns (uint256)', 'function balanceOf(address) view returns (uint256)', 'function allowance(address,address) view returns (uint256)', 'function applyForVerification(bytes32)', 'function finalizeApplication(uint256)', 'function challengeApplication(uint256,bytes32)', 'function defendApplication(uint256,bytes32)', 'function challengeMember(address,bytes32)', 'function defendMember(uint256,bytes32)', 'function claimApplicationDefault(uint256)', 'function claimMemberChallengeDefault(uint256)', 'function resolveApplication(uint256)', 'function resolveMemberChallenge(uint256)', 'function deposit(uint256)', 'function approve(address,uint256) returns (bool)', 'function transfer(address,uint256) returns (bool)']);
 function mock(feeBalance = 100n, overrides: Record<string, unknown> = {}) {
-  const values: Record<string, unknown> = { symbol:'DEMOHNY', decimals:18, stakeRegistry:ledger, arbitrator:registry, activeMemberChallengeOf:0n, latestApplicationOf:0n, isVerified:false, feeToken:p.honey, arbitrationCost:8n, stakeToken:p.honey, applicationBond:10n, challengeBond:20n, responseBond:30n, challengeDuration:40, responseDuration:50, withdrawableBalanceOf:2n, balanceOf:100n, allowance:3n, ...overrides };
+  const values: Record<string, unknown> = { symbol:'DEMOHNY', decimals:18, stakeRegistry:ledger, contextManager:registry, managerAllowance:10n, arbitrator:registry, activeMemberChallengeOf:0n, latestApplicationOf:0n, isVerified:false, feeToken:p.honey, arbitrationCost:8n, stakeToken:p.honey, applicationBond:10n, challengeBond:20n, responseBond:30n, challengeDuration:40, responseDuration:50, withdrawableBalanceOf:2n, balanceOf:100n, allowance:3n, ...overrides };
   const call = vi.fn<StakeDeps['call']>(async ({from,data}, block) => {
     expect(block).toBe(hash);
     if (from) return '0x';
@@ -30,6 +35,31 @@ it('quotes chain parameters and simulates exactly the returned call for each act
     if ('tx' in result) expect(rpc.call.mock.calls.at(-1)?.[0]).toEqual({from:account,to:result.tx.to,data:result.tx.data});
   }
 });
+it('requires permission for the whole verification deposit before applying', async () => {
+  const rpc = mock(100n, {withdrawableBalanceOf:10n, managerAllowance:3n});
+  const input = {account, blockHash:hash};
+  await expect(identityFlow(p, {account}, rpc)).resolves.toMatchObject({managerAllowance:'3', managerPermissionNeeded:true});
+  await expect(identityFlow(p, {...input, action:'apply', evidenceHash:evidence}, rpc)).rejects.toMatchObject({code:'identity-not-ready'});
+  await expect(identityFlow(p, {...input, action:'approve-manager', amount:'7'}, rpc)).rejects.toMatchObject({code:'identity-not-ready'});
+  expect(rpc.call.mock.calls.some(([call]) => call.from)).toBe(false);
+  const result = await identityFlow(p, {...input, action:'approve-manager', amount:'10'}, rpc);
+  if (!('tx' in result)) throw Error('missing permission preview');
+  const {tx} = result;
+  expect(tx).toMatchObject({from:account, to:ledger, value:'0'});
+  expect(decodeFunctionData({abi,data:tx.data})).toMatchObject({functionName:'approveManager', args:[bondContext,registry,10n]});
+  expect(rpc.call.mock.calls.at(-1)?.[0]).toEqual({from:account,to:ledger,data:tx.data});
+});
+
+it('refuses redundant permission and an unrecognised verification manager', async () => {
+  const grant = {account, action:'approve-manager' as const, blockHash:hash, amount:'10'};
+  await expect(identityFlow(p, grant, mock())).rejects.toMatchObject({code:'identity-not-ready'});
+  const rpc = mock(100n, {contextManager:token, managerAllowance:0n});
+  await expect(identityFlow(p, {account}, rpc)).resolves.toMatchObject({managerPermissionNeeded:null});
+  await expect(identityFlow(p, grant, rpc)).rejects.toMatchObject({code:'identity-not-ready'});
+  await expect(identityFlow(p, {account, action:'apply', evidenceHash:evidence, blockHash:hash}, rpc)).rejects.toMatchObject({code:'identity-not-ready'});
+  expect(rpc.call.mock.calls.some(([call]) => call.from)).toBe(false);
+});
+
 it('accepts an earlier review block and refuses a reverted identity action', async () => {
   const rpc = mock();
   await expect(identityFlow(p,{account,action:'apply',evidenceHash:evidence,blockHash:`0x${'ef'.repeat(32)}`},rpc)).resolves.toHaveProperty('tx');

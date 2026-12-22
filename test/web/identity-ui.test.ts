@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error Browser module is plain JavaScript.
-import { identityCopy, identityPresentation, formatDuration } from '../../src/web/app/identity.js';
+import { identityCopy, identityPresentation, formatDuration, identityLockAmount, identityLockLabel, identityLockNote } from '../../src/web/app/identity.js';
 
 describe('identity status copy', () => {
   it.each([
@@ -76,4 +76,22 @@ it.each([
     expect(badge).toContain('aria-label="Verified"');
     expect(badge).toContain('#lucide-badge-check');
   }
+});
+
+describe('permission to lock the application deposit', () => {
+  it('asks for exactly the application deposit when the quote says the permission is needed', () => {
+    expect(identityLockAmount('apply', { applicationBond: '10', managerPermissionNeeded: true })).toBe('10');
+  });
+  it('adds no step when the permission is in place, unknown or unread', () => {
+    for (const managerPermissionNeeded of [false, null, undefined, 'true', 1]) expect(identityLockAmount('apply', { applicationBond: '10', managerPermissionNeeded })).toBeNull();
+    for (const applicationBond of [undefined, null, '', '-1', '0x0']) expect(identityLockAmount('apply', { applicationBond, managerPermissionNeeded: true })).toBeNull();
+    expect(identityLockAmount('apply', null)).toBeNull();
+  });
+  it('adds no step for other actions', () => {
+    for (const action of ['finalize', 'challenge-application', 'defend-application', 'challenge-member', 'defend-member']) expect(identityLockAmount(action, { applicationBond: '10', managerPermissionNeeded: true })).toBeNull();
+  });
+  it('explains the permission separately from the deposit', () => {
+    expect(identityLockLabel('10 DEMOHNY')).toBe('Allow Honey to lock 10 DEMOHNY for verification');
+    expect(identityLockNote).toBe('This uses your existing deposit. Network fees may apply.');
+  });
 });
