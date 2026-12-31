@@ -411,7 +411,7 @@ export function forumPostPage({data, post, type, actor, e, now, side = '', befor
       <p class="forum-type">${postTypes[type][1]}${status ? ` · <span class="proposal-page-status${status.tone ? ' ' + e(status.tone) : ''}">${e(status.label)}</span>` : ''}${post.pinned ? ' · <span>Pinned</span>' : ''}</p><h1>${e(post.title)}</h1>
       ${attribution(post)}
       <div class="community-prose">${url ? `<p><a href="${e(url.href)}"${external ? ' target="_blank" rel="noopener noreferrer"' : ''}>${e(url.hostname)}${external ? ' ↗' : ''}</a></p>` : ''}${text(post)}${body}</div>
-      ${data ? actions(post) : `<div class="post-actions">${forumVote(post, actor, e)}${cancelProposal ? menu(post) : ''}</div>`}${own(post) && type === 'discussions' ? `<a class="textlink forum-convert" href="#/proposal/new?post=${e(post.id)}">Turn into a proposal</a>` : ''}
+      ${data ? actions(post) : `<div class="post-actions">${forumVote(post, actor, e)}${cancelProposal ? menu(post) : ''}</div>`}${(own(post) || (actor && post.agent && typeof post.sponsor === 'string' && post.sponsor.toLowerCase() === actor.toLowerCase() && !post.deleted)) && type === 'discussions' ? `<a class="textlink forum-convert" href="#/proposal/new?post=${e(post.id)}">Turn into a proposal</a>` : ''}
       <span id="forum-copy-status" role="status"></span><div id="forum-result" role="status"></div>
     </article>
     ${side ? `<aside class="forum-item-side">${side}</aside>` : ''}
