@@ -41,8 +41,8 @@ export class ChainStandingSource implements StandingSource {
   private readonly client;
   private readonly cache = new Map<string, { value: boolean; until: number }>();
   private readonly pending = new Map<string, Promise<boolean>>();
-  constructor(rpcUrl: string, private readonly registry: Address, private readonly chainId: number, count?: CountRpc) {
-    this.client = createPublicClient({ transport: http(rpcUrl, { ...(count && { fetchFn: countedFetch(count) }), timeout: 6000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
+  constructor(rpcUrl: string, private readonly registry: Address, private readonly chainId: number, count?: CountRpc, private readonly ttlMs = 5000) {
+    this.client = createPublicClient({ transport: http(rpcUrl, { ...(count && { fetchFn: countedFetch(count) }), batch: { batchSize: 32, wait: 10 }, timeout: 6000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
   }
   async attested(human: string): Promise<boolean> {
     try {
@@ -54,7 +54,7 @@ export class ChainStandingSource implements StandingSource {
       const check = verifiedHuman(this.client, this.registry, account, this.chainId).then(value => {
         this.cache.delete(account);
         if (this.cache.size >= 4096) this.cache.delete(this.cache.keys().next().value!);
-        this.cache.set(account, { value, until: Date.now() + 5000 });
+        this.cache.set(account, { value, until: Date.now() + this.ttlMs });
         return value;
       });
       this.pending.set(account, check);

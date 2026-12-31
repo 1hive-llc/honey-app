@@ -347,9 +347,36 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); padding: 4px 6px; borde
 .decision-steps .done,.decision-steps .current { color:var(--ink); }
 .decision-figure strong.decision-no-votes { color:var(--muted); }
 
-.skeleton { padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
-.skeleton i { display: block; height: 12px; width: 65%; margin: 12px 0; background: currentColor; opacity: .1; border-radius: 4px; }
-.skeleton i:nth-child(2) { width: 42%; }
+@keyframes honey-spin { to { transform: rotate(360deg); } }
+@keyframes honey-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.skeleton { padding: 0; border: 0; border-radius: 0; }
+.loading-indicator { display: inline-flex; align-items: center; gap: 9px; color: var(--muted); font-size: 13px; font-weight: 500; line-height: 1.4; }
+.loading-spinner { width: 15px; height: 15px; flex: none; border-radius: 50%; border: 2px solid var(--line-strong); border-top-color: var(--ink); animation: honey-spin .75s linear infinite; }
+.skel-bar {
+  display: block;
+  height: 12px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--raised-2) 25%, color-mix(in srgb, var(--ink) 8%, var(--raised-2)) 50%, var(--raised-2) 75%);
+  background-size: 200% 100%;
+  animation: honey-shimmer 1.6s ease-in-out infinite;
+}
+.skel-avatar {
+  display: block;
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border-radius: 25%;
+  background: linear-gradient(90deg, var(--raised-2) 25%, color-mix(in srgb, var(--ink) 8%, var(--raised-2)) 50%, var(--raised-2) 75%);
+  background-size: 200% 100%;
+  animation: honey-shimmer 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .loading-spinner { animation: none; border-top-color: var(--muted); }
+  .skel-bar, .skel-avatar { animation: none; background: var(--raised-2); }
+}
 .load-failed { display: grid; justify-items: start; gap: 14px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
 .load-failed p { margin: 0; color: var(--ink); }
 .load-failed button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
