@@ -142,8 +142,16 @@
             <summary class="shell-control" id="wallet-account" aria-label="Account" title="Account"></summary>
             <div class="shell-account-scrim" aria-hidden="true"></div>
             <div class="wallet-menu-items shell-menu">
-              <div class="shell-account-head" data-account-only><a id="wallet-profile" aria-label="Profile"><span id="wallet-menu-user"></span></a><button class="shell-close" type="button" aria-label="Close account" title="Close account"><svg class="icon" aria-hidden="true"><use href="#lucide-x"></use></svg></button>
-                <div class="wallet-address"><span id="wallet-identity"></span><button id="wallet-copy" type="button" aria-label="Copy address" title="Copy address"><svg class="icon" aria-hidden="true"><use href="#lucide-copy"></use></svg></button></div>
+              <div class="shell-account-head" data-account-only>
+                <a id="wallet-profile" aria-label="View profile" aria-describedby="wallet-menu-user">
+                  <span id="wallet-menu-user"></span>
+                  <span class="profile-action">View profile<svg class="icon" aria-hidden="true"><use href="#lucide-chevron-right"></use></svg></span>
+                </a>
+                <button class="shell-close" type="button" aria-label="Close account" title="Close account"><svg class="icon" aria-hidden="true"><use href="#lucide-x"></use></svg></button>
+              </div>
+              <div class="wallet-address" data-account-only>
+                <span>Address</span>
+                <button id="wallet-copy" type="button" aria-label="Copy address" aria-describedby="wallet-identity" title="Copy address"><span id="wallet-identity"></span><svg class="icon" aria-hidden="true"><use href="#lucide-copy"></use></svg></button>
               </div>
               <div class="wallet-fact" id="wallet-balance-detail" hidden><span>Balance</span><b id="wallet-balance-value"></b></div>
               <div id="wallet-network-row"><span class="wallet-fact"><span>Network</span><span id="wallet-network"></span></span><button class="btn btn-quiet" id="wallet-switch" type="button" hidden>Switch your wallet to the local fork</button></div>

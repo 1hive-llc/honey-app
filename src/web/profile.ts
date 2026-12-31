@@ -74,4 +74,8 @@ export function parseProfile(input: Record<string, string | undefined>) {
     ...(env.ONEHIVE_DISPUTABLE_VOTING ? {decision: getAddress(env.ONEHIVE_DISPUTABLE_VOTING)} : {}) };
   return { contracts, verifiedTestDao: false as boolean, proposalFromBlock: undefined as string | undefined, subgraph, logsRpcUrl, logsPageBlocks, honey, checkpoint, identityRegistry: identityRegistry as HexAddress | undefined, stake, appealKit: appealKit ? getAddress(appealKit) : undefined, evidenceFromBlock, jurySimulation, chainId, dao, adapter: adapter as HexAddress | undefined, rpcUrl: endpoint(rpcUrl), env, known, source: source as typeof source | 'chain' } as const;
 }
-export type Profile = ReturnType<typeof parseProfile>;
+// Trusted jury-draw pin: never parsed from env/config here. Set only from verified privateMode.drawRng (31337 fork)
+// or verifiedTestDaoDrawRng in preparePilot.verify() (chain-100 test-dao). Plain strings so workerData clones cleanly.
+export type Profile = ReturnType<typeof parseProfile> & { readonly drawRng?: HexAddress; readonly drawRngCodeHash?: `0x${string}`;
+  // First block after the verified operator fork pin. Set only by demo-server.ts privateModeProfile, never from env/config or a request.
+  readonly localProposalFromBlock?: string };

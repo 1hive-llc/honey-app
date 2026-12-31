@@ -24,7 +24,7 @@ describe('identity status copy', () => {
 it('uses the specified tones and next steps', () => {
   const cases = [
     ['none', 'neutral', "This account has not applied for verification. Apply for membership verification."],
-    ['pending', 'amber', 'Anyone can challenge until Jan 1, 2030, 12:00 AM UTC. After that you can complete verification.'],
+    ['pending', 'amber', 'Anyone can challenge until 2030-01-01 00:00:00 UTC. After that you can complete verification.'],
     ['ready-to-finalize', 'blue', 'The challenge window has closed. It becomes verified when verification is complete.'],
     ['challenged', 'rose', 'Keepers are deciding this in Disputes.'],
     ['verified', 'green', 'This account can post, vote, serve as a Keeper and link agents.'],
