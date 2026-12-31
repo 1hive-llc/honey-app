@@ -140,6 +140,49 @@ describe('public chain-100 test-dao court progression routes', () => {
       expect(r.status).toBe(403);
     }
   });
+
+  it('surfaces explicit HTTP 422 messages for stake cap and pause errors', async () => {
+    const { QueryFailure } = await import('../../src/web/profile.js');
+    const cases = [
+      ['stake-juror-cap', /maximum allowed per Keeper/],
+      ['stake-total-cap', /remaining total stake capacity/],
+      ['stake-paused', /currently paused/],
+      ['stake-court-limit', /maximum number of courts/],
+    ] as const;
+    for (const [code, pattern] of cases) {
+      const baseProfile = {
+        ...parseProfile({
+          HONEY_WEB_CHAIN_ID: '100',
+          GNOSIS_RPC_URL: 'https://rpc.example.test',
+          ONEHIVE_DAO_KERNEL: '0x7716e0dc6a5a2a8f9a4fcd261aa4f7eff13e072c',
+          ONEHIVE_CONVICTION_VOTING: '0x7cd513d32d7bd7d9c52fbf96733d0e08e46b831a',
+          ONEHIVE_DISPUTABLE_VOTING: '0xf47c3d5402bd1cc9c11d02ecc95b10c14683b9b4',
+          ONEHIVE_AGREEMENT: '0x86917e6ee6ceee2992fccca0c1ba1c68bd287ded',
+          HONEY_WEB_ADAPTER: '0x8def5098de8d160cb8fd1e7ef6576133ac5fca01',
+          HONEY_WEB_ADAPTER_FROM_BLOCK: '49814595',
+          HONEY_WEB_STAKE_COURT_ID: '1',
+          HONEY_WEB_STAKE_CORE: CORE,
+          HONEY_WEB_HONEY_TOKEN: TEST_HNY,
+        }),
+        verifiedTestDao: true,
+        jurySimulation: true,
+        source: 'chain' as const,
+      };
+      const failRun = async () => { throw new QueryFailure(code); };
+      const srv = webServer(baseProfile, failRun, 'profile', 20000, {
+        profile: baseProfile,
+        run: failRun,
+        verifiedBinding: {
+          client: {} as PublicClient,
+          deployment: { label: 'test-dao', chainId: 100, checkpoint: CHECKPOINT, contracts: { KeeperCore: { address: CORE } } } as never,
+        },
+      });
+      const r = await reqJson(srv, '/api/preview/stake', { account: ACCT, target: '300' });
+      expect(r.status).toBe(422);
+      expect(r.json().error.code).toBe(code);
+      expect(r.json().error.message).toMatch(pattern);
+    }
+  });
 });
 
 describe('public chain-100 test-dao court progression queries', () => {
