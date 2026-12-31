@@ -3312,8 +3312,8 @@ async function yourKeeperCases(page) {
     const subject = row.kind === 'votes' ? 'decision' : 'proposal';
     return `<li class="keeper-step t-${resultTone}" data-state="${row.status === 'ruling-needed' ? 'current' : 'ahead'}"><span class="keeper-step-number" aria-hidden="true">${e(row.keeper.coreId)}</span><div><h2>${e(keeperCaseName(row))} · Should ${e(row.title ? `“${row.title}”` : `${subject} #${row.id}`)} stand?</h2>${notes[row.status] ? `<p>${e(notes[row.status])}</p>` : ''}<small>${e(detail)}</small>${link}</div></li>`;
   });
-  return `<div class="keeper-journey">${crumbs}<div class="keeper-status">${keeperPill(...(needed.length ? offHere ? keeperOffHereStatus : keeperCaseStatuses['ruling-needed'] : ['Your cases', 'neutral']))}</div><header><h1>Your cases</h1></header>
-  <div class="keeper-columns"><section class="keeper-roster"><ol class="keeper-steps keeper-inbox">${list.join('')}</ol>${list.length ? '' : '<p>No cases were found on this page.</p>'}${data.coverage === 'partial' ? '<p class="note">Some cases could not be checked. Try again to refresh this page.</p>' : ''}
+  return `<div class="keeper-journey">${crumbs}${needed.length ? `<div class="keeper-status">${keeperPill(...(offHere ? keeperOffHereStatus : keeperCaseStatuses['ruling-needed']))}</div>` : ''}<header><h1>Your cases</h1></header>
+  <div class="keeper-columns"><section class="keeper-roster"><ol class="keeper-steps keeper-inbox">${list.join('')}</ol>${list.length ? '' : emptyState('No cases on this page', 'When you are drawn for a case, it will appear here.')}${data.coverage === 'partial' ? '<p class="note">Some cases could not be checked. Try again to refresh this page.</p>' : ''}
   ${page > 1 || data.hasNext ? `<nav class="keeper-pages" aria-label="Your cases pages">${page > 1 ? `<a href="#/disputes/your-cases/${page - 1}">Previous</a>` : ''}<span>Page ${page}</span>${data.hasNext ? `<a href="#/disputes/your-cases/${page + 1}">Next</a>` : ''}</nav>` : ''}</section>
   <aside class="keeper-rail"><section><h2>Your Keeper standing</h2>${keeperFacts([['Verified member', standing.eligible ? 'Yes' : 'Not yet'], ['Keeper stake', fmt(standing.stakeRaw)], ['Held on cases', fmt(standing.heldRaw)], ['Cases to rule on this page', needed.length ? String(needed.length) : null]])}</section>${keeperWikiLink('section')}</aside></div></div>`;
 }
@@ -3955,7 +3955,7 @@ async function wireIdentityFlow(address, initialStatus) {
     } catch (err) {
       if (mount.isConnected) {
         mount.replaceChildren(); const result = document.createElement('div'); result.id = 'identity-result'; result.textContent = `Could not check verification status. ${displayError(err)} `;
-        const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = () => wireIdentityFlow(address); result.append(retry); mount.append(result);
+        const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-quiet btn-sm identity-retry-inline'; retry.textContent = 'Retry'; retry.onclick = () => wireIdentityFlow(address); result.append(retry); mount.append(result);
       }
       return;
     }
@@ -4185,7 +4185,7 @@ async function wireIdentityFlow(address, initialStatus) {
         if (!mount.isConnected || revision !== version) return;
         output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare this identity action. Try again.' : displayError(err);
         if (err?.code === 'plan-unavailable' && ev.submitter?.isConnected) {
-          const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = () => form.requestSubmit(ev.submitter); output.append(' ', retry);
+          const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-quiet btn-sm identity-retry-inline'; retry.textContent = 'Retry'; retry.onclick = () => form.requestSubmit(ev.submitter); output.append(' ', retry);
         }
       }
     };
@@ -4193,7 +4193,7 @@ async function wireIdentityFlow(address, initialStatus) {
   } catch (err) {
     if (mount.isConnected) {
       mount.replaceChildren(); const result = document.createElement('div'); result.id = 'identity-result'; result.textContent = `Could not load identity actions. ${displayError(err)} `;
-      const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = () => wireIdentityFlow(address); result.append(retry); mount.append(result);
+      const retry = document.createElement('button'); retry.type = 'button'; retry.className = 'btn btn-quiet btn-sm identity-retry-inline'; retry.textContent = 'Retry'; retry.onclick = () => wireIdentityFlow(address); result.append(retry); mount.append(result);
     }
   }
 }
@@ -5445,15 +5445,15 @@ async function render({editedProposal, quiet = false} = {}) {
           ...(state === 'challenged' && identityDate(identity?.responseDeadline) ? [['Defense deadline', e(`${identityDate(identity.responseDeadline)} (applies only if no defense is recorded)`), 'defense']] : []),
         ];
         const meaning = `<p class="note identity-meaning">${e(identityMeaning(state))}</p>`;
-        const summary = state === 'unavailable' ? `<p>Could not load the verification status. <button class="text-action" type="button" id="identity-retry">Retry</button></p>${meaning}` : `${identityNextHtml(identity, address)}<div class="rec identity-record">${rows.map(([label,value,key]) => `<div${key ? ` data-record="${key}"` : ''}><span>${label}</span><b>${value}</b></div>`).join('')}</div>${meaning}`;
+        const summary = state === 'unavailable' ? `<p>Could not load the verification status. <button class="btn btn-quiet btn-sm identity-retry-inline" type="button" id="identity-retry">Retry</button></p>${meaning}` : `${identityNextHtml(identity, address)}<div class="rec identity-record">${rows.map(([label,value,key]) => `<div${key ? ` data-record="${key}"` : ''}><span>${label}</span><b>${value}</b></div>`).join('')}</div>${meaning}`;
         const networkLabel = isPrivateHoneyDev() ? 'Honey Dev (private 31337)' : '1Hive on Gnosis';
         const flowCard = fullSigning()
-          ? card(walletConnected && account?.toLowerCase() === address.toLowerCase() ? 'Verify your identity' : 'Verification actions', '<p>A Keeper helps resolve Disputes. Apply with a deposit and a statement or link. Only a digest of your statement or link is recorded, so share them yourself if reviewers need them. Once verified, you can stake tokens to become a Keeper.</p><div id="identity-flow">Checking available actions…</div>')
+          ? card(walletConnected && account?.toLowerCase() === address.toLowerCase() && state !== 'verified' ? 'Verify your identity' : 'Identity actions', '<p>A Keeper helps resolve Disputes. Apply with a deposit and a statement or link. Only a digest of your statement or link is recorded, so share them yourself if reviewers need them. Once verified, you can stake tokens to become a Keeper.</p><div id="identity-flow">Checking available actions…</div>')
           : narrowFinalizeHere
             ? card('Complete your verification', '<p>Complete your ready verification on private Honey Dev (31337). No other on-chain actions are available on this deployment.</p><div id="identity-flow">Checking available actions…</div>')
             : '';
         const personal = privateMemberProfile(address);
-        const header = `<h1>${username({author:address,authorName:title},forumActor(),e)}</h1><p class="social-muted identity-account-line" title="${e(address)}"><span>Account</span> ${fullAccount(address)} <span>${e(networkLabel)}</span></p><div class="identity-roles"></div>`;
+        const header = `<h1>${username({author:address,authorName:title},forumActor(),e)}</h1><p class="social-muted identity-account-line" title="${e(address)}"><span>Account</span> ${fullAccount(address)} <span aria-hidden="true">·</span> <span>${e(networkLabel)}</span></p><div class="identity-roles"></div>`;
         const profile = personal
           ? `<div class="social-profile identity-profile member-profile"><div class="identity-heading">${header}</div></div>${membershipJourney(address, identity)}`
           : `<div class="social-profile identity-profile"><div class="identity-heading">${state === 'unavailable' ? '' : `<span class="t-${tone}"><span class="pill identity-pill">${e(chip)}</span></span>`}${header}</div><div class="actions"><a class="btn btn-quiet" href="#/u/${e(address)}${match[2] ? '' : '/attest'}">${match[2] ? 'View profile' : 'View identity'}</a></div></div>`;
@@ -5468,7 +5468,7 @@ async function render({editedProposal, quiet = false} = {}) {
         const contributions = posts => `<section class="card identity-contributions"><div class="card-h"><h2>Contributions</h2><span class="src">Public activity by this account</span></div><div class="card-b"><h3>Discussion posts</h3>${posts}<h3>Proposals, support and challenges</h3><p class="note">What this account has proposed, supported or challenged, as recorded for the DAO.</p><p><a class="btn btn-quiet" href="#/activity/${e(address)}">View participation</a></p></div></section>`;
         if (!community || !Array.isArray(community.posts) || !Array.isArray(community.links) || !community.profiles || !community.fixtureAccounts) {
           // Failing to load is not the same as having nothing, and the way to participation does not depend on it.
-          placeContributions(contributions('<p>Posts, display name and linked agents for this account could not be loaded. That is not the same as none. <button class="text-action" type="button" id="community-retry">Retry</button></p>'));
+          placeContributions(contributions('<p>Posts, display name and linked agents for this account could not be loaded. That is not the same as none. <button class="btn btn-quiet btn-sm identity-retry-inline" type="button" id="community-retry">Retry</button></p>'));
           main.querySelector('#community-retry')?.addEventListener('click', render);
         } else {
           const displayName = community.profiles[address.toLowerCase()]?.displayName;
