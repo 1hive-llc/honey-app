@@ -24,7 +24,11 @@ export async function pilotRunner(profile: Profile, fresh: Runner, countRpc: Cou
     const { port1, port2 } = new MessageChannel();
     try {
       const reply = once(port1, 'message', { signal });
-      worker.postMessage({ request, port: port2 }, [port2]);
+      const pinnedProfile = profile as Profile & { drawRng?: string; drawRngCodeHash?: string };
+      const drawPin = pinnedProfile.drawRng && pinnedProfile.drawRngCodeHash
+        ? { drawRng: pinnedProfile.drawRng, drawRngCodeHash: pinnedProfile.drawRngCodeHash }
+        : null;
+      worker.postMessage({ request, port: port2, drawPin }, [port2]);
       const [message] = await reply;
       if (message.error) throw new QueryFailure(message.error === true ? 'unavailable' : message.error);
       return message.data;
