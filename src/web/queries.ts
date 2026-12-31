@@ -628,8 +628,13 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
       if (BigInt(q.id) >= count) throw new QueryFailure('decision-not-found');
       return decisionView(p, q.id, q.account, snap, deps, timestamp,BigInt(q.indexFloor || 0));
     }
-    const offset = BigInt((q.page - 1) * pageSize), rows = [];
-    for (let i = offset; i < count && i < offset + BigInt(pageSize); i++) rows.push(await decisionView(p, String(count - i - 1n), q.account, snap, deps, timestamp,BigInt(q.indexFloor || 0)));
+    const offset = BigInt((q.page - 1) * pageSize);
+    const ids: string[] = [];
+    for (let i = offset; i < count && i < offset + BigInt(pageSize); i++) ids.push(String(count - i - 1n));
+    const rows = [];
+    for (let i = 0; i < ids.length; i += 4) {
+      rows.push(...await Promise.all(ids.slice(i, i + 4).map(id => decisionView(p, id, q.account, snap, deps, timestamp, BigInt(q.indexFloor || 0)))));
+    }
     let currentBalance: string | null = null;
     const token = rows[0]?.token ?? listToken;
     if (q.account && token) { try { currentBalance = String(await snap.client.readContract<bigint>({address:token.address,abi:erc20Abi,functionName:'balanceOf',args:[q.account]})); } catch { /* Missing balance is not zero. */ } }
@@ -1013,8 +1018,8 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
     } catch { return { ...row, state: 'Unknown' }; }
   }
   const observed = [];
-  for (let i = 0; i < items.length; i += 2) {
-    observed.push(...await Promise.all(items.slice(i, i + 2).map(observe)));
+  for (let i = 0; i < items.length; i += 4) {
+    observed.push(...await Promise.all(items.slice(i, i + 4).map(observe)));
   }
   const unknown = malformed + observed.filter(row => row.state.startsWith('Unknown')).length;
   const rows = q.area === 'cases' ? observed.filter(row =>

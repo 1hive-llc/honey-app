@@ -192,9 +192,13 @@ async function api(path, body, statusTarget) {
     }
     const request = authorizeWrite(path,target).then(() => performApi(path,body));
     pendingWrites.set(target,{key,request});
-    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); return result; } finally { pendingWrites.delete(target); }
+    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); return result; } finally { pendingWrites.delete(target); }
   }
-  if (body) return performApi(path, body);
+  if (body) {
+    const result = await performApi(path, body);
+    if (path.startsWith('auth/') || path === 'signing-receipt') { recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); }
+    return result;
+  }
   const key = `${network}:${path}`;
   if (inFlightReads.has(key)) return inFlightReads.get(key);
   const request = performApi(path);
@@ -419,7 +423,7 @@ window.addEventListener('eip6963:announceProvider', event => {
   if (preferred && !connecting && !pairingWallet && !walletConnectProvider && !walletConnected && candidate !== provider) {
     useWalletProvider(candidate);
     walletGeneration++;
-    if (appReady) void restoreSession(network).then(() => { if (walletConnected) render(); });
+    if (appReady) void restoreSession(network).then(() => { if (walletConnected) render({quiet:true}); });
   }
   drawWallets();
 });
@@ -429,7 +433,7 @@ function walletHeader() {
   drawWallets();
   // Unsent Wiki text belongs to one connected, signed-in account on one network: forget all of it when that changes or ends.
   const identity = `${network}|${walletConnected ? account.toLowerCase() : ''}|${sessionAccount?.toLowerCase() || ''}`;
-  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); }
+  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); feedCache.clear(); }
   walletButton.hidden = !(communityWrites || signingAllowed) || walletConnected;
   const signedIn = walletConnected && sessionAccount?.toLowerCase() === account.toLowerCase();
   const subject = {author:account};
@@ -4519,11 +4523,6 @@ async function namedAuthor(author) {
   return {author, authorName};
 }
 
-async function observedAuthor(post, author) {
-  if (!author || post.author?.toLowerCase() === author.toLowerCase()) return post;
-  return {...post, ...await namedAuthor(author), walletAddress:null, agent:false, verified:false};
-}
-
 async function observeDispute(row, related, read = readAvailable) {
   if (!['votes','proposals'].includes(row.kind) || !/^\d+$/.test(String(row.id)) || row.state === 'Unknown') return null;
   const isDecision = row.kind === 'votes';
@@ -4574,6 +4573,36 @@ function registerPosts(posts) {
   for (const post of posts) recentFeed.set(post.href, post);
 }
 
+const feedCache = new Map();
+const FEED_CACHE_TTL_MS = 30_000;
+const feedCacheKey = (page, sort) => `${network}:${page}:${sort}:${sessionAccount || ''}:${walletConnected ? account : ''}`;
+function rememberFeedCache(key, model) {
+  if (model.unavailable) return;
+  feedCache.delete(key);
+  if (feedCache.size >= 10) feedCache.delete(feedCache.keys().next().value);
+  feedCache.set(key, { at: Date.now(), model });
+}
+function feedDigest(html) {
+  let hash = 2166136261;
+  for (let i = 0; i < html.length; i++) hash = Math.imul(hash ^ html.charCodeAt(i), 16777619);
+  return `${html.length}:${(hash >>> 0).toString(36)}`;
+}
+async function runBounded(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index], index);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return results;
+}
+function setLoadingState(busy) {
+  document.body.classList.toggle('is-loading', Boolean(busy));
+}
+
 async function disputesPage() {
   const cases = new Map();
   let partial = false;
@@ -4588,28 +4617,35 @@ async function disputesPage() {
     partial = true;
   }
   const standing = keeperStanding().catch(() => '<aside id="keeper-standing" class="keeper-rail"><section class="panel"><h2>Your Keeper standing</h2><p>Keeper standing is unavailable.</p></section></aside>');
+  const firstDisputeForum = network === 'deployment' ? readAvailable('forum?page=1&type=dispute&include=body') : Promise.resolve(null);
   await readCasePages();
-  const observations = [];
   const rows = [...cases.values()];
-  for (let i = 0; i < rows.length; i += 2) {
-    observations.push(...(await Promise.all(rows.slice(i, i + 2).map(row => observeDispute(row)))).filter(Boolean));
-  }
+  const observations = (await runBounded(rows, 3, row => observeDispute(row))).filter(Boolean);
   const byHref = new Map();
   let weights;
   if (network === 'deployment' && observations.length) {
-    for (let page = 1; page <= 100; page++) {
-      const result = await readAvailable(`forum?page=${page}&type=dispute&include=body`);
-      if (!result?.rows) break;
-      weights = result.voteWeights;
-      for (const post of result.rows) if (post.link?.type === 'dispute') byHref.set(post.link.href, post);
-      if (!result.hasNext) break;
+    const first = await firstDisputeForum;
+    if (first?.rows) {
+      weights = first.voteWeights;
+      for (const post of first.rows) if (post.link?.type === 'dispute') byHref.set(post.link.href, post);
+      if (first.hasNext) {
+        for (let page = 2; page <= 100; page++) {
+          const result = await readAvailable(`forum?page=${page}&type=dispute&include=body`);
+          if (!result?.rows) break;
+          weights = result.voteWeights;
+          for (const post of result.rows) if (post.link?.type === 'dispute') byHref.set(post.link.href, post);
+          if (!result.hasNext) break;
+        }
+      }
     }
   }
-  const posts = await Promise.all(observations.map(async observation => {
+  const names = new Map();
+  const named = author => names.get(author) || names.set(author, namedAuthor(author)).get(author);
+  const posts = await runBounded(observations, 3, async observation => {
     const stored = byHref.get(observation.href);
-    if (!stored) return {...observation, ...await namedAuthor(observation.author)};
-    return {...await observedAuthor(stored, observation.author), ...observation, author:observation.author || stored.author, createdAt:stored.createdAt || observation.createdAt};
-  }));
+    if (!stored) return {...observation, ...await named(observation.author)};
+    return {...await observedAuthor(stored, observation.author, named), ...observation, author:observation.author || stored.author, createdAt:stored.createdAt || observation.createdAt};
+  });
   posts.sort((a,b) => Number(a.resolved) - Number(b.resolved) || (b.createdAt || 0) - (a.createdAt || 0));
   registerPosts(posts);
   return `<section class="disputes-page"><h1>Disputes</h1>
@@ -4619,18 +4655,47 @@ async function disputesPage() {
     </section>${await standing}</div>
   </section>`;
 }
-async function loadForumFeed(page, sort, forSearch) {
+async function observedAuthor(post, author, named = namedAuthor) {
+  if (!author || post.author?.toLowerCase() === author.toLowerCase()) return post;
+  return {...post, ...await named(author), walletAddress:null, agent:false, verified:false};
+}
+async function loadForumFeed(page, sort, forSearch, onForumReady) {
   const read = readAvailable;
   // A detail read that fails leaves a post without its title, opening text, author or date. The feed still shows what it has; search must not call that page complete.
   let missed = false;
+  let settled = false;
   const detail = path => read(path).then(result => { if (!result) missed = true; return result; });
   // One profile read per person in a page, however many of its posts are theirs.
   const names = new Map();
   const named = author => names.get(author) || names.set(author, namedAuthor(author)).get(author);
-  const [proposalsPage, decisionsPage, casesPage] = await Promise.all([
-    read(page === 1 ? 'proposals' : `proposals?page=${page}`),
-    read(page === 1 ? 'decisions' : `decisions?page=${page}`),
-    read(`cases?include=resolved&page=${page}`),
+  const recency = post => (sort === 'new' ? post.createdAt : post.activityAt || post.replies?.at(-1)?.createdAt || post.createdAt) || 0;
+  // Start /api/forum first so it claims the first queue slot and can paint immediately while chain reads resolve.
+  const forumPromise = network === 'deployment'
+    ? read(`forum?page=${page}&include=body${sort === 'new' ? '&sort=new' : ''}`)
+    : read('social').then(data => data && ({rows:page === 1 ? data.posts.map(post => offlinePost(post,data)) : [], hasNext:false}));
+  const proposalsPromise = read(page === 1 ? 'proposals' : `proposals?page=${page}`);
+  const casesPromise = read(`cases?include=resolved&page=${page}`);
+  const decisionsPromise = read(page === 1 ? 'decisions' : `decisions?page=${page}`);
+  if (onForumReady && !forSearch) {
+    void forumPromise.then(forum => {
+      if (settled || !forum?.rows?.length) return;
+      const earlyPosts = forum.rows.map(post => ({
+        ...withoutFiller(post),
+        href: governanceRoute(post) || forumIdHref(post.id),
+        type: ({decision:'decisions', dispute:'disputes', proposal:'proposal'})[post.link?.type] || 'discussions',
+      }));
+      earlyPosts.sort((a,b) => (sort === 'active' ? Number(!!b.pinned) - Number(!!a.pinned) : 0) || recency(b) - recency(a));
+      onForumReady({posts:earlyPosts, weights:forum.voteWeights, hasNext:Boolean(forum.hasNext), unavailable:false});
+    });
+  }
+  // Chain proposal detail reads as soon as the proposals list lands, without waiting for cases or decisions.
+  const proposalDetailsPromise = proposalsPromise.then(async proposalsPage => {
+    const rows = proposalsPage?.rows || [];
+    const details = await runBounded(rows, 3, row => detail(`proposals/${encodeURIComponent(row.id)}`));
+    return { proposalsPage, details };
+  });
+  const [{ proposalsPage, details }, decisionsPage, casesPage, forum] = await Promise.all([
+    proposalDetailsPromise, decisionsPromise, casesPromise, forumPromise,
   ]);
   if (proposalsPage?.rows && !forSearch) list = proposalsPage.rows;
   const observations = new Map();
@@ -4643,55 +4708,49 @@ async function loadForumFeed(page, sort, forSearch) {
   const proposalDetails = [];
   // A proposal that was not read could be a signaling proposal, so no rank is stated for the others.
   let unreadProposal = false;
-  for (let index = 0; index < (proposalsPage?.rows?.length || 0); index += 2) {
-    const pair = proposalsPage.rows.slice(index,index + 2);
-    const details = await Promise.all(pair.map(row => detail(`proposals/${encodeURIComponent(row.id)}`)));
-    pair.forEach((row, offset) => {
-      const d = details[offset];
-      if (d?.data?.reservedAbstain || String(row.id) === '1') return;
-      if (d) proposalDetails.push({...d,id:String(row.id)});
-      if (!d?.data) unreadProposal = true;
-      observations.set(`#/proposal/${row.id}`, {
-        type:!d?.data ? 'proposal' : signaling(d.data) ? 'signaling' : 'funding', title:d?.metadata?.title || row.title || `Proposal #${row.id}${d ? '' : ': details unavailable'}`,
-        author:d?.creator || d?.data?.submitter, createdAt:postDate(d?.metadata?.createdAt), postId:linkedPostId(d?.metadata?.link || row.link), detail:d,
-      });
+  (proposalsPage?.rows || []).forEach((row, offset) => {
+    const d = details[offset];
+    if (d?.data?.reservedAbstain || String(row.id) === '1') return;
+    if (d) proposalDetails.push({...d,id:String(row.id)});
+    if (!d?.data) unreadProposal = true;
+    observations.set(`#/proposal/${row.id}`, {
+      type:!d?.data ? 'proposal' : signaling(d.data) ? 'signaling' : 'funding', title:d?.metadata?.title || row.title || `Proposal #${row.id}${d ? '' : ': details unavailable'}`,
+      author:d?.creator || d?.data?.submitter, createdAt:postDate(d?.metadata?.createdAt), postId:linkedPostId(d?.metadata?.link || row.link), detail:d,
     });
-  }
+  });
   const ranks = rankSignals(proposalDetails);
   for (const item of observations.values()) {
     if (item.type === 'funding' || item.type === 'proposal') item.status = fundingStatus(item.detail);
     if (item.type === 'signaling') item.status = signalStatus(item.detail, proposalsPage?.hasNext || page > 1 || unreadProposal ? new Map() : ranks);
   }
-  for (const row of casesPage?.rows || []) {
+  const disputes = await runBounded(casesPage?.rows || [], 3, row => {
     const related = row.kind === 'votes' ? decisions.get(`#/decisions/${row.id}`) : observations.get(`#/proposal/${row.id}`);
-    const dispute = await observeDispute(row, related, detail);
-    if (dispute) observations.set(dispute.href, dispute);
-  }
-  const forum = network === 'deployment'
-    ? await read(`forum?page=${page}&include=body${sort === 'new' ? '&sort=new' : ''}`)
-    : await read('social').then(data => data && ({rows:page === 1 ? data.posts.map(post => offlinePost(post,data)) : [], hasNext:false}));
+    return observeDispute(row, related, detail);
+  });
+  for (const dispute of disputes) if (dispute) observations.set(dispute.href, dispute);
   const byPostId = new Map([...observations].filter(([,item]) => item.postId).map(([href,item]) => [item.postId,href]));
-  const posts = [];
   const matched = new Set();
-  for (const post of forum?.rows || []) {
+  const forumRows = forum?.rows || [];
+  const matchedPosts = await runBounded(forumRows, 3, async post => {
     const href = governanceRoute(post) || byPostId.get(post.id) || forumIdHref(post.id);
     const observed = observations.get(href);
     const type = observed?.type || ({decision:'decisions', dispute:'disputes', proposal:'proposal'})[post.link?.type] || 'discussions';
     matched.add(href);
-    posts.push({...await observedAuthor(withoutFiller(post), observed?.author), href, type, status:observed?.status, createdAt:post.createdAt || observed?.createdAt,
-      title:post.protocol && observed && !post.deleted && !post.moderation?.hidden ? observed.title : post.title});
-  }
-  for (const [href, observation] of observations) {
-    if (matched.has(href)) continue;
+    return {...await observedAuthor(withoutFiller(post), observed?.author, named), href, type, status:observed?.status, createdAt:post.createdAt || observed?.createdAt,
+      title:post.protocol && observed && !post.deleted && !post.moderation?.hidden ? observed.title : post.title};
+  });
+  const unmatched = [...observations].filter(([href]) => !matched.has(href));
+  const extraPosts = await runBounded(unmatched, 3, async ([href, observation]) => {
     const [, kind, id] = href.split('/');
     const discussion = await linkedDiscussion(kind === 'decisions' ? 'decision' : kind, id, null, observation.postId, () => { missed = true; });
     const stored = discussion?.rows?.[0];
-    posts.push(stored
-      ? {...observation, ...await observedAuthor(withoutFiller(stored), observation.author), href, title:stored.protocol && !stored.deleted && !stored.moderation?.hidden ? observation.title : stored.title}
-      : {...observation, ...await named(observation.author), href, replyCount:0});
-  }
-  const recency = post => (sort === 'new' ? post.createdAt : post.activityAt || post.replies?.at(-1)?.createdAt || post.createdAt) || 0;
+    return stored
+      ? {...observation, ...await observedAuthor(withoutFiller(stored), observation.author, named), href, title:stored.protocol && !stored.deleted && !stored.moderation?.hidden ? observation.title : stored.title}
+      : {...observation, ...await named(observation.author), href, replyCount:0};
+  });
+  const posts = [...matchedPosts, ...extraPosts];
   posts.sort((a,b) => (sort === 'active' ? Number(!!b.pinned) - Number(!!a.pinned) : 0) || recency(b) - recency(a));
+  settled = true;
   registerPosts(posts);
   const model = {posts, weights:forum?.voteWeights, hasNext:[forum, proposalsPage, decisionsPage, casesPage].some(result => result?.hasNext),
     unavailable:!forum || !proposalsPage || network === 'deployment' && (!decisionsPage || !casesPage)};
@@ -4699,12 +4758,24 @@ async function loadForumFeed(page, sort, forSearch) {
   return model;
 }
 
-function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page}) {
+function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page}, {updating = false, updatingLabel = '', preserveScroll = false} = {}) {
   const visible = type === 'all' ? posts : posts.filter(post => post.type === type);
   // Proposals of unread type could belong under Funding or Signaling, so neither filter says it has none.
   const untyped = ['funding','signaling'].includes(type) ? posts.filter(post => post.type === 'proposal').length : 0;
   const empty = `<h1 class="feed-empty">${unavailable ? 'Posts unavailable' : untyped ? 'No confirmed matches' : `No ${(postTypes[type]?.[0] || 'proposals').toLowerCase().replace(/^all$/, 'posts')} yet`}</h1>`;
-  main.innerHTML = `<section class="social-feed forum-feed" aria-label="Feed">${visible.map(post => forumRow(post, weights)).join('') || empty}</section>
+  const rowsHtml = visible.map(post => forumRow(post, weights)).join('') || empty;
+  const digest = feedDigest(`${rowsHtml}|${hasNext}|${unavailable}|${untyped}`);
+  const updatingHtml = updating ? `<div class="feed-updating" role="status"><span class="loading-spinner" aria-hidden="true"></span><span>${e(updatingLabel || 'Refreshing feed…')}</span></div>` : '';
+  const existingFeed = main.querySelector('.forum-feed');
+  if (preserveScroll && existingFeed && existingFeed.dataset.feedDigest === digest) {
+    const pill = existingFeed.querySelector('.feed-updating');
+    if (updating && pill) pill.lastElementChild.textContent = updatingLabel || 'Refreshing feed…';
+    else if (updating) existingFeed.insertAdjacentHTML('afterbegin', updatingHtml);
+    else if (pill) pill.remove();
+    return;
+  }
+  const prevY = preserveScroll ? window.scrollY : 0;
+  main.innerHTML = `<section class="social-feed forum-feed" aria-label="Feed" data-feed-digest="${digest}">${updatingHtml}${rowsHtml}</section>
   ${visible.length && unavailable ? '<p class="note">Some posts could not be loaded.</p>' : ''}
   ${untyped ? `<p class="note">${untyped === 1 ? 'One proposal is hidden because its type is unknown.' : `${untyped} proposals are hidden because their types are unknown.`} <a href="${feedHref('all', sort, page)}">Show all posts</a></p>` : ''}
   ${page > 1 || hasNext ? `<nav class="feed-pages" aria-label="Feed pages">${page > 1 ? `<a href="${feedHref(type,sort,page - 1)}">Previous</a>` : ''}${hasNext ? `<a href="${feedHref(type,sort,page + 1)}">Next</a>` : ''}</nav>` : ''}`;
@@ -4713,6 +4784,10 @@ function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page
   // Back to this feed entry: the post that was at the top returns to where it was, and focus to the link that was followed.
   const feed = main.querySelector('.forum-feed'), entry = feedEntry(), place = feedPlaces.get(entry), hash = location.hash;
   feedReading = {entry, hash, feed};
+  if (preserveScroll && prevY > 0) {
+    window.scrollTo(0, prevY);
+    return;
+  }
   if (place && feedReturning === entry && place.hash === hash && place.y > 0) {
     feedPlaces.delete(entry); feedReturning = null;
     const row = [...feed.children].find(item => feedRowKey(item) === place.row);
@@ -4794,17 +4869,49 @@ async function itemView(type, fallback, discussion, options) {
   return {data:discussion, html:forumPostPage({data:discussion, post:opener, type, actor:forumActor(), e, now:fixtureTime, writes:communityWrites, ...options})};
 }
 
-function loadingView() {
-  const proposal = location.hash.match(/^#\/proposal\/(\d+)$/);
-  if (proposal) {
-    const seen = lastRead.get(`${network}:${proposal[1]}`);
-    main.innerHTML = `${journeyCrumbs}${seen?.head || `<div class="d-head journey-head"><div class="d-title"><div class="line1"><span class="meta">Proposal #${e(proposal[1])}</span></div><h1>${e(titleFor(proposal[1]))}</h1></div></div>`}<div class="d-grid journey-grid"><div class="col">${card('Support', `<div class="cv-display reading"><div class="status-top"><span class="pct" aria-hidden="true">–</span><span class="of" role="status">Reading the latest support for this proposal.</span></div><div class="cv-track"></div><div class="cv-scale"><span>0%</span><span>6%</span></div></div>${journeyStats(seen?.d || null,'reading')}${supportWikiLink()}`)}</div><aside class="rail"><section class="panel support-panel"><h2><span>Your support</span><span class="support-free">${walletConnected ? 'Reading your balance' : ''}</span></h2><button type="button" class="btn btn-primary" disabled>Support</button></section></aside></div>${seen?.post ? `<div class="d-grid journey-grid journey-more"><div class="col">${seen.post}</div></div>` : ''}`;
+function loadingIndicator(label) {
+  return `<div class="loading-indicator"><span class="loading-spinner" aria-hidden="true"></span><span>${e(label)}</span></div>`;
+}
+function loadingRowMarkup() {
+  return '<div class="loading-row" aria-hidden="true"><span class="skel-bar loading-row-title"></span><span class="skel-bar loading-row-line"></span><span class="skel-bar loading-row-line loading-row-short"></span><div class="loading-row-byline"><span class="skel-avatar"></span><span class="skel-bar loading-row-meta"></span></div><span class="skel-bar loading-row-status"></span></div>';
+}
+function loadingFeedMarkup(label) {
+  return `<section class="skeleton loading-shell loading-feed" role="status" aria-label="Loading page">${loadingIndicator(label)}${loadingRowMarkup().repeat(4)}</section>`;
+}
+function loadingItemMarkup(label, knownTitle = '') {
+  const titleHtml = knownTitle ? `<h1>${e(knownTitle)}</h1>` : '<span class="skel-bar loading-heading-bar" aria-hidden="true"></span>';
+  return `<section class="skeleton loading-shell loading-item" role="status" aria-label="Loading page"><div class="loading-main">${loadingIndicator(label)}${titleHtml}<div class="loading-prose" aria-hidden="true"><span class="skel-bar"></span><span class="skel-bar"></span><span class="skel-bar"></span><span class="skel-bar"></span></div><div class="loading-divider" aria-hidden="true"></div><span class="skel-bar loading-row-meta" aria-hidden="true"></span></div><aside class="loading-side" aria-hidden="true"><div class="panel"><span class="skel-bar loading-side-head"></span><div class="loading-side-kv"><span class="skel-bar"></span><span class="skel-bar"></span></div><div class="loading-side-kv"><span class="skel-bar"></span><span class="skel-bar"></span></div><div class="loading-side-kv"><span class="skel-bar"></span><span class="skel-bar"></span></div><span class="skel-bar loading-side-btn"></span></div></aside></section>`;
+}
+function loadingDisputesMarkup() {
+  return `<section class="skeleton loading-shell disputes-page loading-disputes" role="status" aria-label="Loading page"><h1>Disputes</h1><div class="disputes-columns"><div class="loading-disputes-feed">${loadingIndicator('Loading disputes…')}${loadingRowMarkup().repeat(3)}</div><aside class="loading-side" aria-hidden="true"><div class="panel"><span class="skel-bar loading-side-head"></span><div class="loading-side-kv"><span class="skel-bar"></span><span class="skel-bar"></span></div><div class="loading-side-kv"><span class="skel-bar"></span><span class="skel-bar"></span></div><span class="skel-bar loading-side-btn"></span></div></aside></div></section>`;
+}
+function loadingPageMarkup(title, label) {
+  return `<section class="skeleton loading-shell loading-page" role="status" aria-label="Loading page">${title ? `<h1>${e(title)}</h1>` : ''}${loadingIndicator(label)}<div class="loading-page-card" aria-hidden="true"><span class="skel-bar"></span><span class="skel-bar"></span><span class="skel-bar"></span></div><div class="loading-page-card" aria-hidden="true"><span class="skel-bar"></span><span class="skel-bar"></span><span class="skel-bar"></span></div></section>`;
+}
+function loadingView(route = location.hash) {
+  const target = !route || route === '#/' ? '#/forum' : route;
+  if (/^#\/forum(?:\?|$|\/page\/)/.test(target)) {
+    const type = feedOptions(target).type;
+    const label = ({funding:'Loading funding proposals…', signaling:'Loading signaling proposals…', decisions:'Loading decisions…', disputes:'Loading disputes…', discussions:'Loading discussions…'})[type] || 'Loading feed…';
+    main.innerHTML = loadingFeedMarkup(label);
     return;
   }
-  const title = ({'#/disputes':'Disputes','#/wiki':'Wiki','#/activity':'My activity','#/my-support':'My support','#/proposal/new':'New proposal'})[location.hash || '#/'];
-  const aside = ['#/', '#/decisions', '#/proposal/new', '#/activity'].includes(location.hash || '#/') || /^#\/(proposal|case|decisions)\/\d+/.test(location.hash);
-  const block = '<section class="skeleton" role="status" aria-label="Loading page"><i></i><i></i><i></i></section>';
-  main.innerHTML = (title ? '<div class="head"><h1>' + title + '</h1></div>' : '') + (aside ? `<div class="grid loading-grid">${block}<aside class="skeleton" aria-hidden="true"><i></i><i></i></aside></div>` : block);
+  const proposal = target.match(/^#\/proposal\/(\d+)$/);
+  if (proposal) {
+    const known = list.find(x => x.id === proposal[1])?.title || '';
+    main.innerHTML = loadingItemMarkup('Loading proposal…', known);
+    return;
+  }
+  if (/^#\/(?:decisions|vote)\/\d+$/.test(target)) { main.innerHTML = loadingItemMarkup('Loading decision…'); return; }
+  if (/^#\/(?:case|decision-case)\/\d+(?:\/evidence)?$/.test(target)) { main.innerHTML = loadingItemMarkup('Loading dispute…'); return; }
+  if (/^#\/forum\/post\//.test(target)) { main.innerHTML = loadingItemMarkup('Loading post…'); return; }
+  if (/^#\/disputes(?:\/|$|#)/.test(target)) { main.innerHTML = loadingDisputesMarkup(); return; }
+  if (/^#\/wiki(?:\/|$)/.test(target)) { main.innerHTML = loadingPageMarkup('Wiki', 'Loading wiki…'); return; }
+  if (/^#\/(?:u|agent)(?:\/|$)/.test(target)) { main.innerHTML = loadingPageMarkup('', 'Loading profile…'); return; }
+  if (target === '#/account/support') { main.innerHTML = loadingPageMarkup('My support', 'Loading support…'); return; }
+  if (/^#\/activity(?:\/|$)/.test(target)) { main.innerHTML = loadingPageMarkup('My activity', 'Loading activity…'); return; }
+  if (/^#\/proposal\/new(?:\?|$)/.test(target)) { main.innerHTML = loadingPageMarkup('New proposal', 'Loading…'); return; }
+  main.innerHTML = loadingFeedMarkup('Loading…');
 }
 
 let requestConfirmation;
@@ -5124,7 +5231,18 @@ function showUnavailableRequest(request, message) {
   request.show(output, message);
 }
 
-async function render({editedProposal} = {}) {
+function scheduleFreshnessCheck(turn) {
+  const freshness = document.querySelector('#index-freshness');
+  if (!freshness) return;
+  freshness.hidden = true;
+  void api('index-status').then(({status}) => {
+    if (turn !== generation) return;
+    const text = status?.lagSeconds !== null && status?.lagSeconds !== undefined ? `Updated ${status.lagSeconds} s ago` : status?.errors ? 'Some information may be incomplete.' : '';
+    freshness.textContent = text;
+    freshness.hidden = !text;
+  }).catch(() => {});
+}
+async function render({editedProposal, quiet = false} = {}) {
   const redirects = {'':'#/forum', '#/':'#/forum', '#/proposals':'#/forum',
     '#/decisions':'#/forum?type=decisions', '#/votes':'#/forum?type=decisions', '#/cases':'#/disputes',
     '#/my-support':'#/account/support', '#/staking':'#/disputes', '#/keepers':'#/disputes',
@@ -5152,9 +5270,12 @@ async function render({editedProposal} = {}) {
   main.classList.toggle('community-surface', network === 'deployment' && /^#\/wiki(?:\/|$)/.test(route));
   main.classList.toggle('social-surface', /^#\/(u|agent)(?:\/|$)/.test(route));
   updateShell(route);
-  loadingView();
-  const freshness=document.querySelector('#index-freshness');
-  if (freshness) { freshness.hidden=true; void api('index-status').then(({status})=>{if(turn!==generation)return;const text=status?.lagSeconds!==null && status?.lagSeconds!==undefined ? `Updated ${status.lagSeconds} s ago` : status?.errors ? 'Some information may be incomplete.' : '';freshness.textContent=text;freshness.hidden=!text;}).catch(()=>{}); }
+  const isFeedRoute = /^#\/forum(?:\?|$|\/page\/)/.test(route);
+  const initialFeedOptions = isFeedRoute ? feedOptions(route) : null;
+  const cachedFeed = initialFeedOptions ? feedCache.get(feedCacheKey(initialFeedOptions.page, initialFeedOptions.sort)) : null;
+  const hasFreshCache = Boolean(cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS);
+  setLoadingState(true);
+  if (!quiet && !hasFreshCache) loadingView(route);
   if (requestConfirmation?.destination !== route) requestConfirmation = undefined;
   let request;
   try {
@@ -5177,9 +5298,23 @@ async function render({editedProposal} = {}) {
     }
     if (route === '#/new-post') { main.innerHTML = newPostChoices(); return; }
     if (route === '#/forum/new') { renderForumForm(main, api, forumActor(), network === 'offline'); return; }
-    if (/^#\/forum(?:\?|$|\/page\/)/.test(route)) {
-      const options = feedOptions(route), model = await loadForumFeed(options.page, options.sort);
-      if (turn === generation) showForumFeed(model, options);
+    if (isFeedRoute) {
+      const options = initialFeedOptions;
+      const cacheKey = feedCacheKey(options.page, options.sort);
+      let earlyShown = false;
+      if (hasFreshCache) {
+        earlyShown = true;
+        showForumFeed(cachedFeed.model, options, {updating:true, updatingLabel:'Refreshing feed…'});
+      }
+      const model = await loadForumFeed(options.page, options.sort, false, hasFreshCache ? null : early => {
+        if (turn !== generation) return;
+        const visible = options.type === 'all' ? early.posts : early.posts.filter(post => post.type === options.type);
+        if (!visible.length) return;
+        earlyShown = true;
+        showForumFeed(early, options, {updating:true, updatingLabel:'Loading proposals and disputes…'});
+      });
+      rememberFeedCache(cacheKey, model);
+      if (turn === generation) showForumFeed(model, options, {updating:false, preserveScroll:earlyShown});
       return;
     }
     const forumMatch = route.match(/^#\/forum\/post\/([a-z0-9-]+)(?:\/replies\/(\d{1,6}))?$/i);
@@ -5392,16 +5527,21 @@ async function render({editedProposal} = {}) {
       if (request) showUnavailableRequest(request, displayError(err));
     }
   } finally {
-    if (turn === generation && route === location.hash && requestConfirmation?.destination === route) {
-      const { notice } = requestConfirmation;
-      requestConfirmation = undefined;
-      main.prepend(notice);
-      notice.focus();
+    if (turn === generation) {
+      setLoadingState(false);
+      scheduleFreshnessCheck(turn);
+      if (route === location.hash && requestConfirmation?.destination === route) {
+        const { notice } = requestConfirmation;
+        requestConfirmation = undefined;
+        main.prepend(notice);
+        notice.focus();
+      }
     }
   }
 }
 async function startApp() {
   try {
+    const prefetchedSession = api('auth/session').catch(() => null);
     const data = await api('networks');
     if (data.networks?.length !== 1 || data.networks[0].id !== data.selected || !['offline','deployment'].includes(data.selected)) throw Error('Could not verify the configured DAO.');
     network = data.selected;
@@ -5414,9 +5554,11 @@ async function startApp() {
     setAgentLinks(data.agentLinks !== false);
     document.querySelector('#deployment-verification').hidden = data.verificationPaused !== true;
     account = disconnectedAccount();
+    let prefetchedBinding = null;
     if (network === 'deployment') {
       try {
         const binding = await api('signing-binding');
+        prefetchedBinding = binding;
         if (binding.allowed === true && binding.chainId === 31337 && signedInParticipation && publicOrigin === HONEY_DEV_ORIGIN && location.origin === HONEY_DEV_ORIGIN) throw Object.assign(Error('Private signing waits for wallet validation.'), {code:'wallet-actions-disabled'});
         signingAllowed = binding.allowed === true;
         identityFinalizeOnly = false;
@@ -5431,6 +5573,7 @@ async function startApp() {
         signingChecked = error?.code === 'wallet-actions-disabled';
         if (communityWrites || networkFinalizeOnly) {
           const binding = await api('wallet-binding').catch(() => null);
+          if (!prefetchedBinding) prefetchedBinding = binding;
           boundChainId = binding?.chainId ?? null;
           identityFinalizeOnly = Boolean(networkFinalizeOnly && publicOrigin === HONEY_DEV_ORIGIN && isHoneyDevFinalizeBinding(binding));
         } else identityFinalizeOnly = false;
@@ -5438,13 +5581,19 @@ async function startApp() {
     }
     appReady = true;
     walletHeader();
+    let restored = false;
+    const restorePromise = restoreSession(network, prefetchedSession, prefetchedBinding).then(() => { restored = true; });
+    const beforeRestore = `${walletConnected}|${account}|${sessionAccount}`;
+    await Promise.race([restorePromise, new Promise(resolve => setTimeout(resolve, 350))]);
     render();
-    void restoreSession(network).then(() => { if (walletConnected || sessionAccount) render(); });
+    if (!restored) void restorePromise.then(() => {
+      if (`${walletConnected}|${account}|${sessionAccount}` !== beforeRestore) void render({quiet:true});
+    });
   } catch (error) { failure(error); }
 }
-async function restoreSession(selected) {
+async function restoreSession(selected, prefetchedSession, prefetchedBinding) {
   try {
-    const data = await api('auth/session');
+    const data = prefetchedSession ? (await prefetchedSession) || await api('auth/session') : await api('auth/session');
     if (network !== selected || connecting) return;
     sessionAccount = data.account || null; sessionNetwork = data.account ? selected : null;
     let disconnected = false;
@@ -5460,7 +5609,7 @@ async function restoreSession(selected) {
         if (network !== selected || chosen !== provider || generation !== walletGeneration || connecting) return;
         if (!sessionAccount || sessionAccount.toLowerCase() !== accounts[0].toLowerCase()) { if (sessionAccount) await clearSession(); walletHeader(); return; }
         account = accounts[0]; walletConnected = true; walletChain = chain;
-        if (selected === 'deployment') { try { await checkDeployment(chosen, await walletBinding()); deploymentValidated=true; } catch { deploymentValidated=false; } }
+        if (selected === 'deployment') { try { await checkDeployment(chosen, prefetchedBinding || await walletBinding()); deploymentValidated=true; } catch { deploymentValidated=false; } }
       }
     }
   } catch { /* A provider may be unavailable; preserve the server session for a later connection. */ }
