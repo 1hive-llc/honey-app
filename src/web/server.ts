@@ -641,6 +641,8 @@ type AppOptions = {
     /** Trusted runtime pin of the jury-draw randomness source. Absent: jury draw steps stay refused. Never taken from a request. */
     drawRng?: { address: `0x${string}`; codeHash: `0x${string}` } };
   fixtureTime?: number;
+  standingCacheTtlMs?: number;
+  indexStatusCacheTtlMs?: number;
 };
 
 // Production writes depend on a verified deployment supplied by the server entry point.
@@ -684,7 +686,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   const fixtureLinks = fixtureStore ? new AgentLinks(fixtureStore, standing) : undefined;
   const fixtureWrites = fixtureStore && fixtureLinks ? new ContentWrites(fixtureStore, fixtureLinks, standing, accountNames) : undefined;
   const registry = activeBinding?.deployment.contracts.IdentityRegistry?.address ?? (isolated?.verify ? isolated.profile.identityRegistry : undefined);
-  const chainStanding = isolated && registry ? (options?.standing ?? new ChainStandingSource(isolated.profile.rpcUrl, getAddress(registry), isolated.profile.chainId, isolated.metrics?.count)) : undefined;
+  const chainStanding = isolated && registry ? (options?.standing ?? new ChainStandingSource(isolated.profile.rpcUrl, getAddress(registry), isolated.profile.chainId, isolated.metrics?.count, options?.standingCacheTtlMs)) : undefined;
+  const indexStatusTtlMs = options?.indexStatusCacheTtlMs ?? 0;
+  let indexStatusCache: { status: unknown; until: number } | undefined;
+  let indexStatusPending: Promise<unknown> | undefined;
   const chainStore = isolated && registry ? new ContentStore(join(options?.dataDir ?? dataDirectory(), `chain-${isolated.profile.chainId}-${registry.toLowerCase()}`), 'empty', publicOrigin ? 16 * 1024 * 1024 : undefined) : undefined;
   const votePolicy = new VotePolicy(chainStanding ?? standing);
   // A transient standing read leaves verification unknown (null): public content stays readable; writes still fail closed.
@@ -853,9 +858,27 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       // The browser cannot choose the data source; it is fixed for this server's lifetime.
       const network = isolated ? 'deployment' : 'offline';
       if (path === '/api/index-status' && req.method === 'GET' && !url.search) {
-        const url = isolated?.profile.subgraph, client = binding?.client;
+        const subgraphUrl = isolated?.profile.subgraph, client = binding?.client;
         let status = null;
-        if (url && client) try { status = await indexStatus(url,await client.getBlockNumber({cacheTime:0}),fetch,Date.now(),async(number,hash)=>{const block=await client.getBlock({blockNumber:BigInt(number)});return block.hash?.toLowerCase()===hash.toLowerCase();}); } catch { /* RPC fallback remains available. */ }
+        if (subgraphUrl && client) {
+          if (indexStatusTtlMs > 0 && indexStatusCache && indexStatusCache.until > Date.now()) {
+            status = indexStatusCache.status;
+          } else if (indexStatusTtlMs > 0 && indexStatusPending) {
+            status = await indexStatusPending;
+          } else {
+            const read = (async () => {
+              try {
+                const value = await indexStatus(subgraphUrl,await client.getBlockNumber({cacheTime:0}),fetch,Date.now(),async(number,hash)=>{const block=await client.getBlock({blockNumber:BigInt(number)});return block.hash?.toLowerCase()===hash.toLowerCase();});
+                if (indexStatusTtlMs > 0 && value !== null) indexStatusCache = { status: value, until: Date.now() + indexStatusTtlMs };
+                return value;
+              } catch { /* RPC fallback remains available. */ return null; }
+            })();
+            if (indexStatusTtlMs > 0) {
+              indexStatusPending = read;
+              try { status = await read; } finally { if (indexStatusPending === read) indexStatusPending = undefined; }
+            } else status = await read;
+          }
+        }
         send(res,200,{status}); return;
       }
       if (isolated && /^\/api\/(?:social|wiki)(?:\/|$)/.test(path)) throw new HttpError('forbidden');

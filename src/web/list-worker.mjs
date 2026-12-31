@@ -6,7 +6,14 @@ const profile = workerData;
 const countRpc = rpcMethod => parentPort.postMessage({ rpcMethod });
 const deps = liveDependencies(profile, { cacheDisplayMetadata: true, countRpc });
 const freshDeps = liveDependencies(profile, { countRpc });
-const displayOps = new Set(['list','decisions','detail','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox']);
+const displayOps = new Set(['list','decisions','decision','detail','keeper','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox']);
+const displayBlockTtlMs = 12_000;
+function isCacheableDisplay(request) {
+  if (request.op === 'list') return true;
+  if ((request.op === 'decisions' || request.op === 'decision' || request.op === 'detail') && !request.account) return true;
+  if (request.op === 'keeper' && !request.account && !request.reopen) return true;
+  return false;
+}
 let observation, pending, observedAt = 0;
 function refreshBlock() {
   if (!pending) {
@@ -19,16 +26,23 @@ function refreshBlock() {
   }
   return pending;
 }
-function currentBlock() {
-  return observation && Date.now() - observedAt < 2500 ? observation : refreshBlock();
+async function currentBlock(minBlock = 0n) {
+  if (observation && Date.now() - observedAt < displayBlockTtlMs && (minBlock === 0n || observation.number >= minBlock)) return observation;
+  const block = await refreshBlock();
+  if (minBlock > 0n && block.number < minBlock) return refreshBlock();
+  return block;
 }
 let blockHash;
 const entries = new Map();
 async function read(request) {
-  if (!['list', 'decisions'].includes(request.op)) return query(profile,request,displayOps.has(request.op) ? deps : freshDeps);
-  const block = await currentBlock();
+  const useDisplayDeps = displayOps.has(request.op) && !request.reopen;
+  if (!isCacheableDisplay(request)) return query(profile, request, useDisplayDeps ? deps : freshDeps);
+  const minBlock = request.indexFloor && /^\d+$/.test(String(request.indexFloor)) ? BigInt(request.indexFloor) : 0n;
+  const block = await currentBlock(minBlock);
+  if (minBlock > 0n && block.number < minBlock) return query(profile, request, useDisplayDeps ? deps : freshDeps);
   if (blockHash !== block.hash) { entries.clear(); blockHash = block.hash; }
-  const key = JSON.stringify(request);
+  const { indexFloor: _indexFloor, ...cacheableRequest } = request;
+  const key = JSON.stringify(cacheableRequest);
   const hit = entries.get(key);
   if (hit) return hit;
   const pinned = { ...deps, client: { ...deps.client, getChainId: async () => profile.chainId, getBlockNumber: async () => block.number }, juryClock: n => n === block.number ? Promise.resolve(block.timestamp) : deps.juryClock(n) };
