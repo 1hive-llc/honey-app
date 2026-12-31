@@ -7,11 +7,14 @@ const deps = liveDependencies(profile, {cacheDisplayMetadata:true});
 const freshDeps = liveDependencies(profile, {batchRpc:true});
 const displayOps = new Set(['list','decisions','decision','detail','keeper','keeper-cases','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','appeal','settlement','action-deposit','decision-account','case-actions','jury','evidence']);
 const displayBlockTtlMs = 12_000;
+const cacheableDisplayOps = new Set(['list','identity','decisions','decision','detail','keeper','keeper-cases','jury']);
 function isCacheableDisplay(request) {
-  if (request.op === 'list' || request.op === 'identity') return true;
-  if ((request.op === 'decisions' || request.op === 'decision' || request.op === 'detail') && !request.account) return true;
-  if (request.op === 'keeper' && !request.account && !request.reopen) return true;
-  return false;
+  return cacheableDisplayOps.has(request.op);
+}
+function withDrawPin(drawPin) {
+  return drawPin?.drawRng && drawPin?.drawRngCodeHash
+    ? { ...profile, drawRng: drawPin.drawRng, drawRngCodeHash: drawPin.drawRngCodeHash }
+    : profile;
 }
 let observation, pending, observedAt = 0;
 function refreshBlock() {
@@ -33,28 +36,33 @@ async function currentBlock(minBlock = 0n) {
 }
 let blockHash;
 const entries = new Map();
-async function read(request) {
-  const useDisplayDeps = displayOps.has(request.op) && !request.reopen;
-  if (!isCacheableDisplay(request)) return query(profile, request, useDisplayDeps ? deps : freshDeps);
+async function read(request, drawPin) {
+  const effectiveProfile = withDrawPin(drawPin);
+  const useDisplayDeps = displayOps.has(request.op);
+  if (!isCacheableDisplay(request)) return query(effectiveProfile, request, useDisplayDeps ? deps : freshDeps);
   const minBlock = request.indexFloor && /^\d+$/.test(String(request.indexFloor)) ? BigInt(request.indexFloor) : 0n;
   const block = await currentBlock(minBlock);
-  if (minBlock > 0n && block.number < minBlock) return query(profile, request, useDisplayDeps ? deps : freshDeps);
+  if (minBlock > 0n && block.number < minBlock) return query(effectiveProfile, request, useDisplayDeps ? deps : freshDeps);
   if (blockHash !== block.hash) { entries.clear(); blockHash = block.hash; }
   const { indexFloor: _indexFloor, ...cacheableRequest } = request;
   const key = JSON.stringify(cacheableRequest);
   const hit = entries.get(key);
   if (hit) return hit;
   const pinned = { ...deps, client: { ...deps.client, getChainId: async () => profile.chainId, getBlockNumber: async () => block.number }, juryClock: n => n === block.number ? Promise.resolve(block.timestamp) : deps.juryClock(n) };
-  const result = query(profile, request, pinned);
+  const result = query(effectiveProfile, request, pinned);
   if (entries.size >= 64) entries.delete(entries.keys().next().value);
   entries.set(key, result);
-  try { return await result; } catch (error) { if (entries.get(key) === result) entries.delete(key); throw error; }
+  try {
+    const data = await result;
+    if (request.op === 'keeper' && request.reopen && data && data.stakingOpen === false && entries.get(key) === result) entries.delete(key);
+    return data;
+  } catch (error) { if (entries.get(key) === result) entries.delete(key); throw error; }
 }
 let active = 0;
-parentPort.on('message', async ({ request, port }) => {
+parentPort.on('message', async ({ request, port, drawPin }) => {
   if (active >= 8) { port.postMessage({ error: true }); port.close(); return; }
   active++;
-  try { port.postMessage({ data: await read(request) }); }
+  try { port.postMessage({ data: await read(request, drawPin) }); }
   catch (error) { port.postMessage({error:error instanceof QueryFailure ? error.code : 'unavailable'}); }
   finally { active--; port.close(); }
 });
