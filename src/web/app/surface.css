@@ -477,8 +477,8 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
 .signing-panel .review-row > b { margin-left:auto; text-align:right; font-variant-numeric:tabular-nums; }
 .signing-panel .review-row > b, .signing-panel .review-row > b > * { font-weight:600; color:var(--ink); }
 /* Details: exact contract addresses and fingerprints, collapsed by default and selectable in full when opened. */
-.signing-panel .review-details { order:4; flex:none; margin:4px 0 0; font-size:13px; color:var(--muted); }
-.signing-panel .review-details > summary { padding:10px 0; cursor:pointer; }
+.signing-panel .review-details { order:4; flex:none; margin:10px 0 0; padding-top:8px; border-top:1px solid var(--line); font-size:13px; color:var(--muted); }
+.signing-panel .review-details > summary { padding:6px 0; cursor:pointer; }
 .signing-panel .review-details .review-row { flex-direction:column; align-items:stretch; gap:2px; font-size:13px; }
 .signing-panel .review-details .review-row > b { margin-left:0; text-align:left; font-family:var(--mono); font-size:12px; font-weight:400; overflow-wrap:anywhere; word-break:break-all; user-select:text; -webkit-user-select:text; }
 .signing-panel .signing-previous, .signing-panel .signing-unit { color:var(--muted); font-weight:400; }
@@ -988,14 +988,19 @@ main:has(.my-support-stats) .head p, main:has(.decision-journey-row) .head p { m
 .decision-journey-row .decision-chart .chart-track { fill:var(--raised-2); }
 @media(max-width:700px) { .decision-journey-row { grid-template-columns:minmax(0,1fr); gap:10px; } .decision-journey-row > strong { text-align:left; } .decision-journey-row .btn { justify-self:start; } }
 /* Request review (links opened from outside Honey) */
-.signing-panel .request-notice .request-origin { margin:0 0 12px; padding:10px 12px; border-left:3px solid var(--amber, var(--accent)); border-radius:6px; background:color-mix(in srgb,var(--amber, var(--accent)) 12%,var(--raised)); color:var(--ink); font-size:14px; line-height:1.45; }
-.signing-panel .request-notice .request-facts { margin:0 0 10px; }
+.signing-panel .request-notice .request-origin { margin:0 0 12px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:var(--raised); color:var(--muted); font-size:13px; line-height:1.45; }
+.signing-panel .request-notice .request-facts { margin:0 0 12px; padding:10px 0; border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
 .signing-panel .request-notice .request-facts dd { overflow-wrap:anywhere; min-width:0; }
 /* Keep labels such as "From account" on one line at 390px; the value wraps instead. */
 .signing-panel .request-notice .request-facts dt { flex:0 0 auto; white-space:nowrap; }
 .signing-panel .request-notice :is(.request-effect,.request-guidance) { margin:0 0 10px; color:var(--ink); font-size:14px; line-height:1.5; }
 .signing-panel .request-notice .request-blocked { padding:10px 12px; border-radius:6px; background:color-mix(in srgb,var(--rose) 12%,var(--raised)); }
 .signing-panel .request-notice .request-return { margin:0 0 10px; font-size:13px; line-height:1.5; }
+.proposal-page-request #new-proposal,
+.proposal-page-request > .rail { opacity:.35; transition:opacity .15s ease; }
+.signing-panel:has(.request-notice) { z-index:200; }
+.keeper-delayed-fallback { margin-top:14px; padding-top:12px; border-top:1px solid var(--line); }
+.keeper-delayed-fallback > summary { color:var(--muted); font-size:13.5px; padding:4px 0; }
 .request-confirmation .request-return { color:var(--muted); }
 .request-refused { max-width:60ch; line-height:1.6; }
 .signing-panel[data-request-review] > * { flex-shrink:0; }

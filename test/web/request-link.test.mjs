@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { decodeRequestLink, requestWalletMismatch } from '../../src/web/app/request-link.js';
+import { decodeRequestLink, requestDone, requestGuidance, requestInvalid, requestOrigin, requestRefusal, requestReturn, requestReview, requestWalletMismatch } from '../../src/web/app/request-link.js';
 
 const docs = readFileSync(new URL('../../docs/request-links.md', import.meta.url), 'utf8');
 const vectors = [...docs.matchAll(/^- \*\*(.+)\*\*\n  - JSON: `([^`]+)`\n  - payload: `([^`]+)`/gm)].map(match => match.slice(1));
@@ -96,5 +96,28 @@ describe('request-link v1 wire format', () => {
   it('decodes UTF-8 titles and IPFS URLs', () => {
     const request = { ...proposal, params:{ ...proposal.params, title:'Café 🐝', link:'ipfs://bafyexample' } };
     expect(decodeRequestLink(encode(JSON.stringify(request)), now)).toEqual(request);
+  });
+
+  it('uses client-agnostic copy with no BB references', () => {
+    expect(requestOrigin).toBe('Your agent prepared this. Check every detail. Your wallet signs only what you approve.');
+    expect(requestDone).toBe("You can tell your agent it's done.");
+    const samples = [
+      requestOrigin,
+      requestInvalid,
+      requestReturn,
+      requestDone,
+      requestReview(proposal, { symbol: 'HNY', now }),
+      requestReview({ ...proposal, params: { ...proposal.params, amount: '10' } }, { symbol: 'HNY', now }),
+      requestReview(support, { symbol: 'HNY', now }),
+      requestReview({ ...support, params: { proposalId: '1', amount: '2' } }, { symbol: 'HNY', now }),
+      requestReview({ ...vote, action: 'conviction.withdraw', params: { proposalId: '7', amount: '1' } }, { symbol: 'HNY', now }),
+      requestReview({ ...vote, action: 'conviction.cancel', params: { proposalId: '7' } }, { symbol: 'HNY', now }),
+      requestReview(vote, { symbol: 'HNY', now }),
+      ...Object.values(requestRefusal).map(state => requestGuidance(proposal, state, { connected: vote.account, boundChainId: 100 })),
+    ];
+    for (const copy of samples) {
+      expect(copy).not.toMatch(/\bBB\b/i);
+    }
+    expect(requestReview(proposal, { symbol: 'HNY', now })).not.toContain('request-return');
   });
 });
