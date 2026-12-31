@@ -15,7 +15,8 @@ const id = '00000001-0000-4000-8000-000000000000';
 const title = 'Plan the community garden';
 const directory = mkdtempSync(join(scratchRoot(), 'honey-pin-browser-'));
 const screenshots = process.env.HONEY_SCREENSHOT_DIR;
-process.env.TMPDIR = scratchRoot();
+// Only redirect TMPDIR into the repo scratch dir when Chromium's SingletonSocket fits under Linux's 108-byte limit.
+if (join(scratchRoot(), 'org.chromium.Chromium.XXXXXX', 'SingletonSocket').length < 108) process.env.TMPDIR = scratchRoot();
 process.env.HONEY_APP_MODERATORS = account;
 let browser;
 try {

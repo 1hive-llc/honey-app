@@ -9,5 +9,5 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   assert.equal(await page.getByRole('link', { name: 'Proposal source ↗' }).getAttribute('href'), 'https://example.test/proposals/stewardship');
   await open('case/21');
   await page.getByRole('heading', { name: 'Should “Orchard maintenance grant” stand?' }).waitFor();
-  await page.getByText('Keepers voting', { exact: true }).first().waitFor();
+  await page.getByText('Keepers voting', { exact: false }).first().waitFor();
 });

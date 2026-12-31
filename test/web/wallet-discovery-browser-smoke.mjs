@@ -32,7 +32,7 @@ try {
    if(path==='case-actions/21')data=quote;
    if(path==='preview/case-action')data={...quote,action:'open-appeal',tx:{from:a,to:target,chainId:31337,value:'0',data:'0x',intent:{kind:'case.openAppeal',coreId:'3'},deployment:'local-fork',contract:'KeeperCore',simulation:{status:'success',blockNumber:'2',blockHash:hash}}};
    if(path==='signing-check')data={tx:{from:a,to:target,chainId:31337,value:'0',data:'0x'},simulation:{status:'success',blockNumber:'2',blockHash:hash}};
-   if(path==='signing-receipt')data={status:'success'};
+   if(path==='signing-receipt')data={status:'success',hash:'0xabc',block:'2'};
    await route.fulfill({json:data});
   });
   await page.addInitScript(() => localStorage.setItem('honey-wallet-disconnected','1'));
@@ -82,21 +82,21 @@ try {
     .filter(el => el.getBoundingClientRect().right > innerWidth + 1).map(el => el.id || el.className?.baseVal || el.className).slice(0,20)), []);
   await page.getByRole('button',{name:'Second wallet'}).click();
   assert.deepEqual(await page.evaluate(()=>Object.keys(window.providers[0].listeners)),[]);
-  await page.getByRole('button',{name:'Open appeal period'}).waitFor();
+  await page.getByRole('button',{name:'Check if the appeal period can open'}).waitFor();
   await page.locator('#wallet-account').click();
   await page.locator('#wallet-balance-detail').getByText(/80 HNY/).waitFor();
   await page.keyboard.press('Escape');
   assert.equal(await page.locator('#keeper-stake-form').count(), 0);
-  assert.equal(await page.locator('#case-actions-panel h2').textContent(), 'Open appeal period');
+  assert.equal(await page.locator('#case-actions-panel h2').textContent(), 'Check if the appeal period can open');
   await page.locator('#wallet-account').click();
 
   await page.locator('#wallet-account').click();
-  await page.getByRole('button',{name:'Open appeal period'}).click();
+  await page.getByRole('button',{name:'Check if the appeal period can open'}).click();
   await page.locator('[data-confirm-action]:visible').click();
   await page.getByRole('button',{name:'Done',exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>window.calls.filter(x=>x[1]==='eth_sendTransaction').map(x=>x[0]).join()),'1');
   await page.getByRole('button',{name:'Close confirmation panel'}).click();
-  await page.getByRole('button',{name:'Open appeal period'}).click();
+  await page.getByRole('button',{name:'Check if the appeal period can open'}).click();
   await page.getByRole('button',{name:'Close confirmation panel'}).click();
   await page.locator('#wallet-account').click(); await page.locator('#wallet-change').click(); await page.getByRole('button',{name:'First wallet'}).click();
   await page.getByRole('button',{name:'Review action'}).click();
@@ -104,7 +104,7 @@ try {
   assert.equal(await page.locator('[data-confirm-action]:visible').count(),0);
   assert.deepEqual(await page.evaluate(()=>Object.keys(window.providers[1].listeners)),[]);
   await page.getByRole('button',{name:'Close confirmation panel'}).click();
-  await page.getByRole('button',{name:'Open appeal period'}).click();
+  await page.getByRole('button',{name:'Check if the appeal period can open'}).click();
   emptyAfterSecondSend = true;
   await page.locator('[data-confirm-action]:visible').click();
   await page.getByRole('button',{name:'Done',exact:true}).waitFor();
