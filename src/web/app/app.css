@@ -354,3 +354,31 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); padding: 4px 6px; borde
 .load-failed p { margin: 0; color: var(--ink); }
 .load-failed button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
 :root[data-theme="light"] .load-failed button:focus-visible { outline-color: color-mix(in oklch, var(--blue), var(--tone-mix) var(--tone-amt)); }
+
+/* Unified disclosure control: crisp rotating CSS chevron instead of raw browser triangles. */
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details) > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  border-radius: 6px;
+}
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details) > summary::-webkit-details-marker { display: none; }
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details) > summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: translateY(-0.5px) rotate(-45deg);
+  opacity: .72;
+  transition: transform .16s ease, opacity .16s ease;
+}
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details)[open] > summary::before {
+  transform: translateY(-1.5px) rotate(45deg);
+  opacity: 1;
+}
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details) > summary:hover { color: var(--ink); }
+:is(.agent-link-editor, .identity-edit, .keeper-delayed-fallback, .decision-represent, .activity-evidence, .review-details, #new-proposal details, #identity-flow details, .wiki-diff-context, .wiki-contract details) > summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }

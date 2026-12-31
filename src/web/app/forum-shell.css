@@ -152,6 +152,13 @@ body > .ambient { display: none; }
 .forum-item-side .proposal-reading .proposal-state { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 650; letter-spacing: -.01em; color: var(--ink); }
 .proposal-reading .proposal-meaning { color: var(--ink); font-size: 14.5px; line-height: 1.5; text-wrap: pretty; }
 .proposal-reading .support-rows { margin-top: 4px; }
+.proposal-reading .proposal-terms { display: grid; gap: 8px; margin: 4px 0 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.proposal-reading .proposal-terms > div { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; font-size: 13.5px; line-height: 1.4; }
+.proposal-reading .proposal-terms dt { flex: 0 0 auto; color: var(--muted); }
+.proposal-reading .proposal-terms dd { margin: 0; color: var(--ink); font-weight: 550; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; min-width: 0; }
+.proposal-reading .proposal-terms a.addr { font-family: var(--mono); font-size: 13px; font-weight: 500; color: var(--link-ink); text-decoration: none; }
+.proposal-reading .proposal-terms a.addr:hover { text-decoration: underline; text-underline-offset: 2px; }
+.proposal-reading .proposal-share { color: var(--muted); font-weight: 400; }
 .proposal-reading .proposal-matter { display: grid; gap: 4px; padding-top: 12px; border-top: 1px solid var(--line); }
 .proposal-reading .proposal-matter h3 { margin: 0; font-size: 12px; line-height: 1.4; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
 .proposal-reading .proposal-matter p { margin: 0; color: var(--ink); font-size: 14.5px; line-height: 1.5; }
