@@ -54,15 +54,27 @@ body > .ambient { display: none; }
 .shell-menu a[aria-current] { background: var(--shell-button); font-weight: 600; }
 .shell-menu a[aria-current] .icon:last-child { margin-left: auto; color: var(--ink); }
 .shell-menu a .icon, .shell-menu button .icon { color: var(--muted); width: 16px; height: 16px; }
-#wallet-menu > .shell-menu { width: 302px; padding: 10px; gap: 6px; top: calc(100% + 12px); border-radius: 16px; }
-.shell-account-head { position: relative; padding: 5px 6px; }
-.shell-account-head .username { font-size: 15px; }
-.shell-account-head .identicon { width: 36px; height: 36px; }
-#wallet-menu .shell-account-head .wallet-address { position: absolute; margin-inline: 0; left: 49px; bottom: -2px; min-width: 112px; padding: 0; border: 0; justify-content: flex-start; gap: 6px; color: var(--faint); font: 400 12px var(--sans); }
-.shell-account-head .username b { align-self: start; margin-top: 0; }
-.shell-account-head .username .verified { align-self: start; }
-.shell-account-head #wallet-copy { padding: 0; min-height: 24px; }
-.shell-account-head .shell-close { position: absolute; right: 0; top: 0; display: none; }
+#wallet-menu > .shell-menu { width: 302px; padding: 10px; gap: 6px; top: calc(100% + 12px); border-radius: 16px; max-height: calc(100dvh - var(--shell-bar) - 16px); overflow: auto; overscroll-behavior: contain; }
+#wallet-menu .shell-account-head { display: flex; align-items: center; gap: 4px; }
+#wallet-menu .shell-close { display: none; }
+#wallet-profile {
+  flex: 1; min-width: 0; display: grid; grid-template-columns: 36px minmax(0, max-content) auto 1fr;
+  gap: 3px 0; padding: 10px; color: var(--ink); text-decoration: none;
+}
+#wallet-menu-user, #wallet-menu-user .username { display: contents; }
+#wallet-profile .identicon { grid-row: 1 / 3; width: 36px; height: 36px; }
+#wallet-profile b { margin-left: 10px; font-size: 15px; }
+#wallet-profile .verified { margin-left: 5px; }
+#wallet-profile .profile-action { grid-column: 2 / -1; margin-left: 10px; display: flex; align-items: center; gap: 2px; color: var(--link-ink); }
+#wallet-profile .profile-action .icon { color: inherit; width: 14px; height: 14px; }
+#wallet-menu .wallet-address { margin: 0; padding: 0 2px 0 10px; border: 0; color: var(--muted); font: 400 12px var(--sans); }
+#wallet-menu #wallet-copy { gap: 8px; padding: 0 8px; color: var(--ink); font: 500 12px var(--mono); cursor: pointer; }
+#wallet-menu :is(#wallet-profile, #wallet-copy):is(:hover, :focus-visible) { background: var(--shell-button); }
+#wallet-menu :is(#wallet-profile, #wallet-copy):active { background: color-mix(in srgb, var(--ink) 13%, var(--bg)); }
+#wallet-menu :is(#wallet-profile, #wallet-copy):focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+#wallet-menu > .wallet-fact, #wallet-menu .shell-theme { padding-inline: 10px; }
+#wallet-menu .wallet-fact > :first-child { flex: none; }
+#wallet-menu .wallet-fact > :last-child { min-width: 0; overflow-wrap: anywhere; }
 .shell-menu .wallet-fact, .shell-theme { display: flex; justify-content: space-between; align-items: center; padding: 5px 6px; gap: 8px; font-size: 13px; }
 .shell-menu .wallet-fact b { color: var(--ink); }
 .shell-menu-links, .shell-menu .wallet-exit-group { border-top: 1px solid var(--line); padding-top: 6px; }
@@ -85,23 +97,25 @@ body > .ambient { display: none; }
 .identicon { border-radius: 25%; background: color-mix(in oklch, var(--tone) 12%, var(--bg)); fill: var(--tone); }
 .verified { display: inline-flex; color: var(--tone); flex: none; }
 .forum-feed.social-feed { margin: 8px 24px 0 -4px; border: 0; border-radius: 0; background: transparent; }
-.forum-feed .forum-row { display: block; border: 0; border-bottom: 1px solid var(--line); padding: 14px 4px; }
-.forum-feed .forum-row:has(> .forum-row-status) { min-height: 132px; }
+.forum-feed .forum-row { display: block; border: 0; border-bottom: 1px solid var(--line); padding: 18px 4px 16px; }
+.forum-row-open { max-width: 680px; }
 .forum-type { font-size: 12px; font-weight: 500; color: var(--faint); }
-.forum-row h2 { font-size: 19px; line-height: 1.25; margin: 5px 0 7px; }
+.forum-row h2 { font-size: 19px; line-height: 1.25; margin: 0; overflow-wrap: anywhere; }
 .forum-row h2 a, .account-support-row h2 a { color: var(--ink); }
 .forum-row h2 a:hover, .account-support-row h2 a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .post-byline { display: flex; align-items: center; gap: 10px; min-height: 20px; color: var(--faint); font-size: 13px; }
 [data-forum-author]:empty { display: none; }
-.forum-row .post-byline { flex-wrap: wrap; gap: 2px 12px; color: var(--muted); }
+.forum-row .post-byline { flex-wrap: wrap; gap: 2px 12px; margin-top: 10px; color: var(--muted); }
 .forum-row-author, .forum-row-engagement, .reply-count { display: inline-flex; align-items: center; }
-.forum-row-author { min-width: 0; gap: 8px; }
+.forum-row-author { min-width: 0; flex-wrap: wrap; gap: 2px 8px; }
 .forum-row-author .username b { white-space: normal; overflow-wrap: anywhere; }
-.forum-row-time { white-space: nowrap; }
+.forum-row-time, .forum-row-pinned, .forum-row-last { white-space: nowrap; }
+.forum-row-pinned:has(+ .forum-row-time:not(:empty))::after { content: ' ·'; }
 .forum-row-engagement { gap: 10px; }
 .reply-count { gap: 4px; }
-.forum-row-excerpt { margin: 0 0 8px; font-size: 14px; color: var(--muted); overflow-wrap: anywhere; }
-.forum-row-status { min-height: 20px; margin-top: 6px; font-size: 13px; color: var(--muted); }
+.forum-row-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; margin: 6px 0 0; font-size: 14px; line-height: 1.5; color: var(--muted); overflow-wrap: anywhere; }
+.forum-row-status { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; min-height: 20px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.forum-row-kind { font-weight: 600; }
 .feed-status, .feed-phase { display: flex; align-items: center; gap: 10px; }
 .feed-phase { color: var(--tone, var(--muted)); font-weight: 600; }
 .feed-phase i { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
@@ -133,6 +147,18 @@ body > .ambient { display: none; }
 .proposal-page-status[class*="t-"] { color: color-mix(in srgb, var(--hue) 68%, var(--ink)); }
 .forum-item:has(.proposal-page-status) .forum-status-card > p { margin: 0; }
 .forum-item:has(.proposal-page-status) .forum-status-card > .support-rows:first-child { padding-top: 0; border-top: 0; }
+/* Proposal reading: the state, what it means, the figures, then a challenge or dispute as its own matter. */
+.forum-status-card.proposal-reading { gap: 10px; }
+.forum-item-side .proposal-reading .proposal-state { margin: 0; font-size: 18px; line-height: 1.3; font-weight: 650; letter-spacing: -.01em; color: var(--ink); }
+.proposal-reading .proposal-meaning { color: var(--ink); font-size: 14.5px; line-height: 1.5; text-wrap: pretty; }
+.proposal-reading .support-rows { margin-top: 4px; }
+.proposal-reading .proposal-matter { display: grid; gap: 4px; padding-top: 12px; border-top: 1px solid var(--line); }
+.proposal-reading .proposal-matter h3 { margin: 0; font-size: 12px; line-height: 1.4; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+.proposal-reading .proposal-matter p { margin: 0; color: var(--ink); font-size: 14.5px; line-height: 1.5; }
+.proposal-reading .proposal-matter .textlink { justify-self: start; min-height: 28px; font-size: 14px; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.proposal-unread { margin: 0; max-width: 56ch; font-size: 15px; line-height: 1.55; }
+.journey-grid .proposal-retry .btn { margin-top: 0; }
+@media (max-width: 680px) { .proposal-reading .proposal-matter .textlink { min-height: 44px; } }
 .cancel-panel .signing-panel {
   position: static;
   width: auto;
@@ -148,6 +174,8 @@ body > .ambient { display: none; }
 .cancel-panel .signing-panel h2.signing-title { order: 0; margin: 0 0 8px; font-size: 16px; letter-spacing: 0; }
 .cancel-panel .signing-panel .request-notice { order: 1; }
 .cancel-panel .journey-signing-body { overflow: visible; }
+/* The in-page cancel review neither scrolls nor clips, so the focus ring of its details group is drawn whole. */
+.cancel-panel .signing-panel:has(.journey-signing-body) { overflow: visible; }
 .cancel-panel .signing-panel .tx-status { order: 7; }
 .cancel-panel .signing-panel .note { margin-top: 0; }
 .cancel-panel .journey-signing-footer { padding: 12px 0 0; background: transparent; }
@@ -186,6 +214,31 @@ body > .ambient { display: none; }
 .forum-replies .community-composer { margin-top: 24px; display: grid; gap: 10px; }
 .community-composer textarea { width: 100%; min-height: 88px; padding: 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); color: var(--ink); font: inherit; resize: vertical; }
 .community-composer .btn { justify-self: end; }
+.forum-reply-entry.reply-target { margin-left: -14px; padding-left: 12px; border-left: 2px solid var(--ink); }
+.post-byline .reply-to { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.community-composer label { margin: 0; }
+.community-composer textarea { field-sizing: content; max-height: 50vh; }
+.forum-reply-entry .post-byline time { flex: none; white-space: nowrap; }
+.community-composer .text-action { border: 0; background: none; padding: 0; min-height: 28px; color: var(--muted); font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.community-composer .text-action:hover { color: var(--ink); }
+.post-byline .reply-sent { flex: none; padding: 0 7px; border: 1px solid var(--line-strong); border-radius: 999px; color: var(--ink); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.forum-reply-entry .post-byline:has(.reply-sent) { flex-wrap: wrap; row-gap: 2px; }
+.forum-reply-entry:focus-visible, .community-composer [data-reply-status]:focus-visible, .reply-sent-note:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 4px; }
+.reply-sent-note { margin: 16px 0; }
+.reply-sent-note .btn { margin-left: 4px; }
+.composer-context { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 6px; margin: 0; color: var(--muted); font-size: 13px; }
+.composer-context .composer-target { max-width: 100%; overflow: hidden; color: var(--ink); font-weight: 600; text-decoration: none; text-overflow: ellipsis; white-space: nowrap; }
+.composer-context .composer-target:disabled { color: inherit; font-weight: inherit; cursor: default; }
+.composer-context [data-reply-clear] { margin-left: auto; }
+.composer-context[data-reply-other] { gap: 0 10px; }
+.forum-replies .community-composer { scroll-margin-block: 70px 88px; }
+.composer-foot { display: flex; align-items: center; justify-content: flex-end; gap: 16px; min-width: 0; }
+.composer-as { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+/* Reply composer on a narrow phone: the posting account has its own line, so its short wallet is never cut by Discard and Post reply. Always there, so nothing moves when Discard appears. */
+@media (max-width: 360px) { #forum-reply .composer-foot { flex-wrap: wrap; row-gap: 8px; } #forum-reply .composer-as { flex: 1 0 100%; } }
+.community-composer [data-reply-status] { margin: 0; color: var(--ink); font-size: 14px; }
+.composer-closed { color: var(--muted); font-size: 14px; }
+@media (max-width: 600px) { .community-composer textarea { font-size: 16px; } .composer-context [data-reply-clear] { margin-left: 0; } }
 .forum-item-side .support-panel .form .support-estimate { margin: 0; }
 .account-support, .new-post-choice { padding-top: 32px; }
 .account-support h1, .new-post-choice h1 { font-size: 36px; margin-bottom: 28px; }
@@ -197,6 +250,81 @@ body > .ambient { display: none; }
 .new-post-choice { max-width: 720px; margin-inline: auto; }
 .new-post-choice a { display: flex; justify-content: space-between; align-items: center; border: 1px solid var(--line); border-radius: 10px; min-height: 70px; padding: 16px 20px; margin-bottom: 12px; color: var(--ink); font-size: 17px; font-weight: 600; }
 .new-post-choice a:hover { background: var(--raised); }
+/* New post: the page is the post. Title and text are written in place at reading size; everything else stays quiet. */
+body:has(#main .new-post) :is(#feed-controls, #new-post-link) { display: none; }
+.new-post { max-width: 660px; padding-top: 24px; }
+.new-post-head { display: flex; align-items: center; gap: 6px; min-height: 28px; color: var(--muted); font-size: 13px; }
+.new-post-crumb { display: flex; align-items: center; gap: 6px; }
+.new-post-crumb a { display: inline-flex; align-items: center; min-height: 28px; color: var(--muted); }
+.new-post-crumb a:hover { color: var(--ink); }
+.new-post-head h1 { margin: 0; color: var(--ink); font-size: 13px; font-weight: 600; letter-spacing: 0; }
+.new-post-head > .text-action, .new-post-undo { margin-left: auto; }
+.new-post-undo { display: inline-flex; align-items: center; gap: 10px; }
+.new-post-undo[hidden] { display: none; }
+.new-post .text-action { border: 0; background: none; padding: 0; min-height: 28px; color: var(--muted); font: inherit; font-size: 13px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.new-post .text-action:hover, .new-post-undo .text-action { color: var(--ink); }
+.new-post-form { display: grid; grid-template-columns: minmax(0, 1fr); margin-top: 10px; }
+.new-post-form textarea, .new-post-form input[type=url] { display: block; box-sizing: border-box; width: 100%; margin: 0; border: 0; border-radius: 6px; background: transparent; color: var(--ink); font-family: inherit; resize: none; }
+.new-post-form :is(textarea, input[type=url], select):focus-visible { outline: 2px solid var(--blue); outline-offset: 0; }
+.new-post-form ::placeholder { color: var(--faint); opacity: 1; }
+.new-post-form :is([name=title], [name=body]) { width: calc(100% + 20px); margin-inline: -10px; border-radius: 10px; }
+.new-post-form [name=title] { overflow: hidden; padding: 6px 10px; font-size: 28px; font-weight: 700; line-height: 1.2; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.new-post-form [name=body] { overflow: hidden; min-height: max(168px, calc(100dvh - 430px)); padding: 8px 10px; font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.new-post-form :is(textarea, input)[readonly] { color: var(--muted); }
+.new-post-note { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.4; }
+.new-post-note:empty, .new-post-status:empty { display: none; }
+.new-post-note:not(:empty) { padding-top: 4px; }
+.new-post-problem { color: color-mix(in oklch, var(--rose), var(--tone-mix) var(--tone-amt)); }
+.new-post-view { justify-self: start; min-width: 0; margin: 10px 0 8px; border: 0; }
+.new-post-view label { position: relative; display: inline-flex; margin: 0; cursor: pointer; }
+.new-post-view input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.new-post-view span { display: inline-flex; align-items: center; min-height: 30px; padding: 0 12px; border-radius: 7px; color: var(--muted); font: 500 13px/1 var(--sans); }
+.new-post-view input:checked + span { background: var(--bg); color: var(--ink); font-weight: 600; box-shadow: 0 0 0 1px var(--line), 0 1px 2px #0002; }
+.new-post-view input:focus-visible + span { outline: 2px solid var(--blue); outline-offset: 2px; }
+.new-post-write[hidden], .new-post-preview[hidden] { display: none; }
+.new-post .new-post-preview { max-width: none; color: var(--ink); font-size: 15px; line-height: 1.6; overflow-wrap: anywhere; }
+.new-post-preview:focus { outline: 0; }
+.new-post-preview > :first-child { margin-top: 0; }
+.new-post-preview p + p { margin-top: 14px; }
+.new-post .new-post-preview a { color: var(--link-ink); text-decoration: underline; text-underline-offset: 2px; }
+.new-post-preview .new-post-empty { color: var(--muted); }
+.new-post-link { margin-top: 14px; color: var(--muted); font-size: 13px; }
+.new-post-link summary { display: inline-flex; align-items: center; min-height: 32px; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; list-style: none; border-radius: 6px; }
+.new-post-link summary::-webkit-details-marker { display: none; }
+.new-post-link summary:hover { color: var(--ink); }
+.new-post-link summary:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+.new-post-link[open] summary { display: none; }
+.new-post-link label { display: block; margin: 0 0 4px; color: var(--muted); font-size: 13px; }
+.new-post-form .new-post-link input { padding: 9px 12px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); font-size: 15px; }
+.new-post-topic { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; color: var(--muted); font-size: 13px; }
+.new-post-topic select { padding: 6px 10px; border: 1px solid var(--line-strong); border-radius: 8px; background: var(--bg); color: var(--ink); font: inherit; }
+.new-post-status { margin: 16px 0 0; color: var(--ink); font-size: 14px; line-height: 1.45; }
+.new-post-status.new-post-problem { color: color-mix(in oklch, var(--rose), var(--tone-mix) var(--tone-amt)); }
+.new-post-status a { color: var(--link-ink); text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; }
+.new-post-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 12px 16px; min-width: 0; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.new-post-foot .composer-as { flex: 1 1 0; min-width: 0; margin: 0; }
+.new-post-foot .composer-as:has(.username) { display: flex; flex: 1 0 auto; align-items: center; gap: 6px; color: var(--muted); white-space: nowrap; }
+.new-post-foot .username b { color: var(--ink); font-weight: 600; }
+.new-post-foot .btn { flex: none; min-width: 96px; box-shadow: none; }
+.new-post-foot .btn:disabled { background: var(--raised-2); color: var(--muted); border-color: var(--line); cursor: default; }
+.new-post-earlier { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; margin: 12px 0 0; color: var(--muted); font-size: 13px; }
+.new-post-earlier[hidden] { display: none; }
+@media (max-width: 680px) {
+  .new-post { padding-top: 14px; }
+  .new-post-form [name=title] { font-size: 24px; }
+  .new-post-form [name=body] { min-height: max(132px, calc(100dvh - 448px)); font-size: 16px; }
+  .new-post-form .new-post-link input { font-size: 16px; }
+  .new-post .text-action, .new-post-link summary, .new-post-crumb a { min-height: 44px; }
+  .new-post-head { min-height: 44px; }
+  .new-post-view { margin-top: 6px; }
+  .new-post-view span { min-height: 36px; padding: 0 14px; }
+  .new-post-foot .btn { height: 44px; min-width: 104px; }
+  .new-post-foot .composer-as:not(:has(.username)) { flex-basis: 150px; white-space: normal; }
+}
+@media (max-width: 359px) {
+  .new-post-form [name=body] { min-height: max(96px, calc(100dvh - 500px)); }
+  .new-post-foot .btn { flex: 1 1 100%; }
+}
 @media (max-width: 1100px) {
   #global-search { width: min(280px, 26%); }
 }
@@ -207,6 +335,10 @@ body > .ambient { display: none; }
 }
 @media (max-width: 680px) {
   body { padding-left: 0; padding-bottom: calc(var(--shell-tabs) + env(safe-area-inset-bottom)); }
+  /* while the reply field is being edited, the browser's own caret reveal stops above the tab bar instead of at the window edge. */
+  html:has(#forum-reply textarea:focus) { scroll-padding-bottom: calc(var(--shell-tabs) + env(safe-area-inset-bottom) + 12px); }
+  /* same for the new-post form, both ends: its growing text and the next control stay between the top bar and the tab bar. */
+  html:has(#forum-new :focus) { scroll-padding-block: calc(var(--shell-bar) + 12px) calc(var(--shell-tabs) + env(safe-area-inset-bottom) + 12px); }
   body > .wrap { padding-inline: 20px; }
   .shell-nav { inset: auto 0 0; width: auto; height: calc(var(--shell-tabs) + env(safe-area-inset-bottom)); padding: 5px 12px env(safe-area-inset-bottom); border: 0; border-top: 1px solid var(--line); flex-direction: row; justify-content: space-around; gap: 0; }
   .shell-nav .shell-logo { display: none; }
@@ -226,14 +358,21 @@ body > .ambient { display: none; }
   #wallet-menu[open] > #wallet-account { position: relative; z-index: 30; }
   #wallet-menu[open] > .shell-account-scrim { display: block; position: fixed; inset: 0; z-index: 29; background: #0005; }
   #wallet-menu > .shell-menu { position: fixed; inset: auto 0 0; width: 100%; max-width: none; padding: 18px 20px max(16px, env(safe-area-inset-bottom)); border-radius: 16px 16px 0 0; max-height: 86vh; overflow: auto; z-index: 30; }
-  .shell-account-head .shell-close { display: flex; }
+  #wallet-menu .shell-close { display: flex; }
   #new-post-link { display: none; }
-  .shell-feed-list #new-post-link:not([hidden]) { display: grid; place-items: center; position: fixed; right: 16px; bottom: calc(var(--shell-tabs) + 16px + env(safe-area-inset-bottom)); padding: 0; width: 52px; height: 52px; border-radius: 16px; background: var(--ink); color: var(--bg); box-shadow: 0 4px 12px #0003; }
+  .shell-feed-list #new-post-link:not([hidden]) { display: inline-flex; padding-inline: 9px; }
+  .shell-feed-list #feed-controls .shell-segments .icon { display: none; }
+  .shell-feed-list .shell-account { gap: 6px; }
   #new-post-link span { display: none; }
   #search-dialog { width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; border-radius: 0; }
-  .forum-feed.social-feed { margin: 8px 0 0; }
-  .forum-feed .forum-row { padding: 22px 4px; }
-  .forum-feed .forum-row:has(> .forum-row-status) { min-height: 148px; }
+  .forum-feed.social-feed { margin: 8px 0 0; overflow: visible; }
+  .forum-feed .forum-row { padding: 8px 4px 18px; }
+  .forum-row h2 a { display: block; padding: 12px 0 8px; }
+  .forum-row-excerpt { -webkit-line-clamp: 3; margin-top: 0; }
+  .forum-row .post-votes button { position: relative; }
+  .forum-row .post-votes button::after { content: ''; position: absolute; inset: -8px -4px -8px -16px; }
+  .forum-row .post-votes button[data-direction="down"]::after { inset: -8px -6px -8px -14px; }
+  .forum-row .forum-vote-count { min-width: 14px; text-align: center; }
   .forum-item { display: block; padding-top: 24px; }
   .forum-opener h1 { font-size: 24px; }
   .forum-opener .community-prose { margin: 20px 0; }
@@ -254,7 +393,6 @@ body > .ambient { display: none; }
     text-overflow: ellipsis;
   }
 }
-#wallet-profile { display: inline-flex; padding: 0; min-height: 36px; }
 .shell-bar #wallet-connect, .forum-item .btn-primary { box-shadow: none; }
 #main:focus { outline: 0; }
 #support-form [data-support-estimate] { color: var(--muted); }
@@ -305,9 +443,25 @@ body > .ambient { display: none; }
 .case-evidence-page ul { padding-inline-start: 20px; }
 .forum-item .decision-vote-power { margin-bottom: 12px; }
 .forum-vote-result { color: var(--muted); }
-#search-results a > .username { display: flex; margin-top: 4px; }
 #search-results a .identicon { width: 16px; height: 16px; }
+#search-results p { margin: 0; padding: 0 8px; }
+#search-results .search-status, #search-results .search-note { color: var(--muted); font-size: 13px; line-height: 1.5; }
+#search-results .search-status { padding-bottom: 4px; }
+#search-results .search-empty { padding-bottom: 6px; font-weight: 500; }
+#search-results .search-more { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+#search-results .search-more > :first-child:not(:has(button)), #search-results p:has(button) + .search-note { padding-top: 6px; }
+#search-results .search-title, #search-results .search-excerpt { display: block; overflow-wrap: anywhere; }
+#search-results .search-excerpt { margin-top: 3px; color: var(--muted); font-size: 13px; line-height: 1.45; }
+#search-results .search-meta { display: flex; align-items: center; gap: 10px; min-width: 0; margin-top: 5px; color: var(--muted); font-size: 12px; }
+#search-results .search-meta .username { min-width: 0; }
+#search-results .search-meta time { flex: none; white-space: nowrap; }
+#search-results mark { border-radius: 3px; background: color-mix(in srgb, var(--amber) 34%, transparent); color: inherit; }
+#search-results button { display: inline-flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 0 14px; border-radius: 8px; background: var(--shell-button); color: var(--ink); font: inherit; font-weight: 500; }
+#search-results button[aria-disabled="true"] { color: var(--muted); cursor: progress; }
 .account-support-row .username a { color: var(--ink); }
+.account-support-row > div { min-width: 0; }
+.account-support-row .username-named { flex-wrap: wrap; row-gap: 2px; }
+.account-support-row .username-named [data-author-name] { max-width: calc(100% - 27px); }
 .account-support-row .username a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .disputes-page { padding: 32px 0 48px; }
 .disputes-page > h1 { margin: 0 0 16px; font-size: 32px; }
@@ -317,7 +471,47 @@ body > .ambient { display: none; }
 .disputes-columns .keeper-rail { min-width: 0; gap: 16px; scroll-margin-top: 64px; }
 .disputes-columns .keeper-rail .panel { margin: 0; padding: 20px; border: 1px solid var(--line); border-radius: 14px; background: var(--raised); box-shadow: none; }
 .disputes-columns .keeper-status { margin: 8px 0; }
+.keeper-closed { margin: 10px 0 12px; }
+.keeper-rail .keeper-leave { margin: 12px 0 0; }
+.keeper-rail :is(a, button, input) { scroll-margin-block: 70px 88px; }
 @media (max-width: 680px) {
   .disputes-page { padding-top: 20px; }
   .disputes-columns { grid-template-columns: minmax(0,1fr); }
+  #search-dialog form button { min-width: 44px; min-height: 44px; }
+}
+@media (max-width: 350px) {
+  .shell-feed-list .shell-bar { padding-inline: 8px; }
+  .shell-feed-list .shell-type > summary .icon:first-child { display: none; }
+  .shell-feed-list #feed-controls .shell-segments a { padding-inline: 6px; }
+  .shell-feed-list #new-post-link:not([hidden]), .shell-feed-list #global-search { padding-inline: 7px; }
+}
+/* The shared header fits a phone on every page and through every wallet sign-in state, without hiding a control or its words. */
+@media (max-width: 680px) {
+  /* While the wallet works (the only time Sign in is disabled), its progress label sits just under the header, where the reason box appears, instead of widening the bar. */
+  .shell-bar #wallet-connect:disabled { position: absolute; z-index: 70; top: calc(50% + 36px); right: 0; width: max-content; max-width: calc(100vw - 24px); height: auto; min-height: 36px; white-space: normal; text-align: start; }
+}
+@media (max-width: 350px) {
+  /* The compact feed controls the feed list already uses, on every page: decorative icons beside text labels go, the words stay. */
+  .shell-bar { padding-inline: 8px; }
+  .shell-type > summary .icon:first-child, #feed-controls .shell-segments .icon { display: none; }
+  #feed-controls .shell-segments a { padding-inline: 6px; }
+}
+
+/* a chosen name is isolated and always paired with the real wallet address. */
+.username .author-address, .reply-to .author-address, .composer-target .author-address { flex: none; overflow: visible; text-overflow: clip; padding: 0 5px; border: 1px solid var(--line-strong); border-radius: 5px; background: var(--shell-button); color: var(--muted); font: 500 11.5px/18px var(--mono); letter-spacing: -.01em; white-space: nowrap; text-decoration: none; }
+.username a.author-address:hover { color: var(--ink); border-color: var(--ink); }
+.username-named [data-author-name] { min-width: 0; }
+.username-named [data-author-name] bdi, .reply-to-name { unicode-bidi: isolate; }
+.post-byline:has(.username-named), .post-byline:has(.reply-to .author-address) { flex-wrap: wrap; row-gap: 2px; }
+.post-byline .reply-to:has(.author-address) { display: inline-flex; align-items: center; gap: 5px; flex: 0 1 auto; max-width: 100%; }
+.post-byline .reply-to .reply-to-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-context:has(.composer-target .author-address) { min-width: 0; }
+.composer-context .composer-target:has(.author-address) { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.composer-context .composer-target .reply-to-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* through 430px the header's controls are wider than a phone once the post type is longer than "All". The type and order controls take the first row and search, new post and the account the second; a bar with one row of controls keeps its height. Nothing is hidden, shortened or made smaller. */
+@media (max-width: 430px) {
+  .shell-bar { height: auto; min-height: var(--shell-bar); flex-wrap: wrap; align-content: center; row-gap: 8px; padding-block: 8px; }
+  #feed-controls { flex: 0 0 100%; }
+  .shell-type-menu { top: calc(100% + 56px); }
 }

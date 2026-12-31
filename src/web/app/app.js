@@ -4,30 +4,113 @@ import { requiredBalance, confirmationChange } from './confirmation.js';
 import { safeMarkdown } from './safe-markdown.js';
 import { emptyState } from './empty-state.js';
 import { displayError, planError } from './display-error.js';
-import { renderCommunityWiki } from './community-wiki.js';
-import { linkControls } from './session-controls.js';
+import { renderCommunityWiki, forgetWikiDrafts } from './community-wiki.js';
+import { agentLinksAvailable, linkControls, setAgentLinks, shortAddress } from './session-controls.js';
 import { forumPostPage, forumVote, wireForumVotes, wireForumPost, renderForumForm, linkedPostId, findLinkedProposals } from './community-forum.js';
-import { feedHref, feedOptions, icon, initShell, postTypes, relativeTime, postAuthor, username } from './forum-shell.js';
+import { feedHref, feedOptions, icon, initShell, postTypes, postTypeNames, relativeTime, postAuthor, username } from './forum-shell.js';
 import { validateAppealPreview } from './case-signing.js';
+import { caseBrief } from './case-brief.js';
 import { formatAmount as formatExactAmount } from "./amount.js";
 import { formatGovernanceAmount, neededSupportRaw, supportBuildTime, supportChange } from "./governance-amount.js";
 const formatAmount = (value, token) => formatGovernanceAmount(value, token, formatExactAmount);
 import { renderWiki } from "./wiki.js";
 import { renderSocial } from "./social.js";
-import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityLockAmount, identityLockLabel, identityLockNote, identityPresentation } from "./identity.js";
-import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL } from "./wallet.js";
+import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityLockAmount, identityLockLabel, identityLockNote, identityPresentation, identityPath, identityStepCopy, identityJourney, identityNext, identityReadOnlyNext, identityMeaning, identityNextFromQuote, identityDefenseRow, identityMoney, identityFollowing } from "./identity.js";
+import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL, HONEY_DEV_ORIGIN, unknownChain } from "./wallet.js";
 import { pairWalletConnect, walletConnectAdapter } from './walletconnect.js';
 const { FORUM_TEXT_LIMIT } = limits;
 const main = document.querySelector("#main");
 let appReady = false;
 let communityWrites = false;
+// Set only by the deployment: signed-in wallets may post, reply and edit their own profile. The server enforces it.
+let signedInParticipation = false;
 let fixtureTime, publicOrigin;
-const walletBinding = () => api(communityWrites && !signingAllowed ? 'wallet-binding' : 'signing-binding');
-let network = null, signingAllowed = false, walletGeneration = 0, boundChainId = null;
+const walletBinding = () => api(communityWrites && !fullSigning() ? 'wallet-binding' : 'signing-binding');
+let network = null, signingAllowed = false, identityFinalizeOnly = false, walletGeneration = 0, boundChainId = null;
+// on private Honey Dev the server allows wallet actions only to the signed-in session account, so the answer taken at
+// startup (before any session) is asked again once that account is signed in, and dropped whenever that stops being true.
+// Identity keeps its finalize-only path: fullSigning() is the ordinary, startup-granted allowance.
+let privateSigning = false, signingTurn = 0, publicJuryDraw = false, publicTestDao = false;
+const fullSigning = () => signingAllowed && !privateSigning;
+const hasPublicJuryDrawBinding = binding => Boolean(binding?.allowed === true && binding.chainId === 100 && Array.isArray(binding.capabilities) && binding.capabilities.includes('jury.draw'));
+const publicJuryDrawSubject = address => Boolean(
+  publicJuryDraw &&
+  network === 'deployment' &&
+  boundChainId === 100 &&
+  fullSigning() &&
+  signingChecked &&
+  deploymentValidated &&
+  walletConnected &&
+  account &&
+  (!address || address.toLowerCase() === account.toLowerCase())
+);
+const isHoneyDevFinalizeBinding = binding => Boolean(binding?.allowed === true && binding.chainId === 31337 && Array.isArray(binding.capabilities) && binding.capabilities.includes('identity.finalize'));
+const isPrivateHoneyDev = () => network === 'deployment' && publicOrigin === HONEY_DEV_ORIGIN && boundChainId === 31337;
+const canFinalizeIdentity = address => Boolean(!fullSigning() && identityFinalizeOnly && isPrivateHoneyDev() && walletConnected && deploymentValidated && sessionAccount && account && account.toLowerCase() === sessionAccount.toLowerCase() && address && account.toLowerCase() === address.toLowerCase());
+const readyFinalizeId = (identity, address) => {
+  if (!identity || identity.applicationStatus !== 'ready-to-finalize' || identity.verified !== false) return null;
+  if (!/^0x[0-9a-f]{40}$/i.test(identity.account || '') || !address || identity.account.toLowerCase() !== address.toLowerCase()) return null;
+  const appId = String(identity.applicationId ?? '');
+  return /^[1-9]\d*$/.test(appId) ? appId : null;
+};
+// the signed-in owner on private Honey Dev may start their OWN application. It needs the validated private-signing
+// session for the connected account and the existing finalize capability. It is never fullSigning() and opens nothing else.
+const canApplyPrivately = address => Boolean(privateSigning && signingAllowed && !fullSigning() && identityFinalizeOnly && isPrivateHoneyDev() && privateSigningSubject() && canFinalizeIdentity(address));
+// A definite "no application" record for exactly this account. Anything else (rejected, unknown, another account) is not it.
+const noApplicationFor = (identity, address) => Boolean(identity && typeof identity === 'object' && identity.applicationStatus === 'none' && identity.verified === false &&
+  /^0x[0-9a-f]{40}$/i.test(identity.account || '') && address && identity.account.toLowerCase() === address.toLowerCase());
+// One quote that supports a private self-application: the actor is the member, nothing is on record, and the deposit ledger
+// reports its lock permission. Every amount must be a plain chain integer in a displayable token. Otherwise nothing is offered.
+// One answer for both callers: true when the application can go ahead, the missing amount (a positive bigint) when every other
+// check holds and the only obstacle is that deposit plus wallet do not cover the bond, and false for anything else.
+const privateApplyState = (quote, address) => {
+  const digits = value => typeof value === 'string' && /^\d+$/.test(value);
+  if (!quote || typeof quote !== 'object' || !address || !account) return false;
+  if (![quote.account, quote.member].every(value => typeof value === 'string' && value.toLowerCase() === address.toLowerCase() && value.toLowerCase() === account.toLowerCase())) return false;
+  if (quote.verified !== false || quote.application !== null || quote.memberChallenge !== null) return false;
+  if (quote.managerPermissionNeeded !== true && quote.managerPermissionNeeded !== false) return false;
+  if (![quote.applicationBond, quote.available, quote.allowance, quote.balance, quote.timestamp].every(digits) || BigInt(quote.applicationBond) <= 0n) return false;
+  if (formatExactAmount(quote.applicationBond, quote.token).text === 'Unavailable') return false;
+  const actions = identityActions(quote);
+  if (actions.length !== 1 || actions[0].action !== 'apply') return false;
+  // The wallet must hold the exact shortfall, so no permission is asked for a deposit that cannot follow.
+  const missing = BigInt(quote.applicationBond) - BigInt(quote.available) - BigInt(quote.balance);
+  return missing > 0n ? missing : true;
+};
+const privateApplyQuote = (quote, address) => privateApplyState(quote, address) === true;
+const signingBindingFor = (path, body, tx) => {
+  const finalizeRoute = !fullSigning() && identityFinalizeOnly && isPrivateHoneyDev() && ((path === 'preview/identity' && body?.action === 'finalize') || (tx?.intent?.kind === 'identity.finalize' && tx?.deployment === 'test-dao-fork' && tx?.chainId === 31337));
+  return api(finalizeRoute ? 'wallet-binding' : 'signing-binding').then(binding => {
+    if (!finalizeRoute && fullSigning() && boundChainId === 100) publicJuryDraw = hasPublicJuryDrawBinding(binding);
+    return binding;
+  }).catch(error => { if (error?.code === 'wallet-actions-disabled' && dropPrivateSigning()) walletHeader(); throw error; });
+};
+// Whether the deployment gave a definite answer about on-chain actions. A failed check is not a refusal.
+let signingChecked = false;
 const fixtureAccount = "0x3333333333333333333333333333333333333333";
 const disconnectedAccount = () => network === "offline" ? fixtureAccount : "";
 let account = "", walletChain = null, walletConnected = false, sessionAccount = null, sessionNetwork = null;
 let provider = window.ethereum;
+const privateSigningSubject = () => Boolean(walletConnected && deploymentValidated && sessionAccount && account && account.toLowerCase() === sessionAccount.toLowerCase());
+const privateCandidate = () => network === 'deployment' && !fullSigning() && signedInParticipation && publicOrigin === HONEY_DEV_ORIGIN && location.origin === HONEY_DEV_ORIGIN && boundChainId === 31337;
+function dropPrivateSigning() {
+  signingTurn++;
+  if (!privateSigning) return false;
+  privateSigning = false; signingAllowed = false;
+  return true;
+}
+async function refreshPrivateSigning() {
+  const turn = ++signingTurn, expected = sessionAccount, wallet = walletGeneration, chosen = provider;
+  const current = () => turn === signingTurn && privateCandidate() && privateSigningSubject() && sessionAccount === expected && walletGeneration === wallet && provider === chosen;
+  let allowed = false;
+  if (current()) {
+    try { const binding = await api('signing-binding'); if (binding.allowed === true && binding.chainId === 31337) { await checkDeployment(chosen, binding); allowed = true; } } catch {}
+  }
+  if (turn !== signingTurn) return;
+  if (allowed && current()) { privateSigning = true; signingAllowed = true; signingChecked = true; }
+  else dropPrivateSigning();
+  walletHeader();
+}
 const escapeText = (value) =>
   String(value ?? "Unavailable").replace(
     /[&<>"']/g,
@@ -76,6 +159,7 @@ const card = (title, body, source = "") =>
 const panel = (title, body) =>
   `<section class="panel"><h2>${e(title)}</h2>${body}</section>`;
 const clientId = crypto.randomUUID().replaceAll('-', '');
+// Identical reads asked for at the same time share one request, within one wallet and session: the map is emptied when either changes or ends.
 const inFlightReads = new Map();
 const queuedReads = [];
 let activeReads = 0;
@@ -94,6 +178,9 @@ async function scheduledDaoRequest(request, priority) {
   }
 }
 const pendingWrites = new WeakMap();
+// Set only where the sign-in check stopped a profile Save or a Wiki Publish before anything was sent. Memory only: the next draw of any page takes it,
+// and it holds the form and route, never text or an account.
+let writeEnded = null;
 async function api(path, body, statusTarget) {
   if (body && (path.startsWith('write/') || path.startsWith('links/'))) {
     const target = statusTarget || document.activeElement?.closest('form,section') || main;
@@ -105,7 +192,7 @@ async function api(path, body, statusTarget) {
     }
     const request = authorizeWrite(path,target).then(() => performApi(path,body));
     pendingWrites.set(target,{key,request});
-    try { const result = await request; recentFeed.clear(); return result; } finally { pendingWrites.delete(target); }
+    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); return result; } finally { pendingWrites.delete(target); }
   }
   if (body) return performApi(path, body);
   const key = `${network}:${path}`;
@@ -116,7 +203,18 @@ async function api(path, body, statusTarget) {
 }
 const performApi = async (path, body, includeWalletBalance, requestGuard) => {
   const previewGeneration = walletGeneration;
-  const previewBinding = body && path.startsWith("preview/") && network === "deployment" ? await api("signing-binding") : null;
+  let previewBinding = null;
+  if (body && path.startsWith("preview/") && network === "deployment") {
+    previewBinding = await signingBindingFor(path, body);
+    if (!signingAllowed && !(identityFinalizeOnly && path === 'preview/identity' && body?.action === 'finalize' && isHoneyDevFinalizeBinding(previewBinding))) {
+      throw Error('On-chain wallet actions are unavailable for this deployment.');
+    }
+    if (!privateSigning && path === 'preview/case-action' && (body?.action === 'pass-phase' || body?.action === 'draw' || body?.action === 'start-voting')) {
+      if (!hasPublicJuryDrawBinding(previewBinding) || !publicJuryDrawSubject(body?.account)) {
+        throw Error('This Disputes action is unavailable on this deployment.');
+      }
+    }
+  }
   const fetchResponse = async () => {
     if (requestGuard) await requestGuard();
     return fetch("/api/" + path, {
@@ -134,7 +232,12 @@ const performApi = async (path, body, includeWalletBalance, requestGuard) => {
   let response = await request();
   for (let retry = 0; (!body || previewBinding) && response.status === 429 && retry < 4; retry++) { await new Promise(resolve => setTimeout(resolve, 250 * (retry + 1))); response = await request(); }
   const data = await response.json();
-  if (!response.ok) { const error = Error(data.error?.message || "Request failed. Try again."); error.code = data.error?.code; throw error; }
+  if (!response.ok) {
+    const error = Error(data.error?.message || "Request failed. Try again.");
+    error.code = data.error?.code;
+    if (path.startsWith('preview/')) error.previewPath = path;
+    throw error;
+  }
   if (!validResponseSource(path, network, data)) throw Error("Unexpected data source.");
   if (previewBinding && data.tx) {
     const compareBalance = includeWalletBalance ?? Boolean(document.querySelector('#wallet-account.has-balance'));
@@ -165,6 +268,8 @@ const options = document.querySelector('#wallet-options');
 const otherOptions = document.querySelector('#wallet-other-options');
 const announced = new Map();
 let connecting = false, deploymentValidated = false, unsupportedBatchProvider;
+// Set when the last Connect wallet attempt stopped because the wallet stayed on another network; shown in the request review sheet.
+let connectNetworkRefused = false;
 let walletSwitchTarget = null;
 let walletConnectProjectId, walletConnectProvider, walletConnectCleanup;
 let pairingWallet = false;
@@ -318,8 +423,13 @@ window.addEventListener('eip6963:announceProvider', event => {
   }
   drawWallets();
 });
+let wikiIdentity = '';
 function walletHeader() {
+  if (privateSigning && !privateSigningSubject()) dropPrivateSigning();
   drawWallets();
+  // Unsent Wiki text belongs to one connected, signed-in account on one network: forget all of it when that changes or ends.
+  const identity = `${network}|${walletConnected ? account.toLowerCase() : ''}|${sessionAccount?.toLowerCase() || ''}`;
+  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); }
   walletButton.hidden = !(communityWrites || signingAllowed) || walletConnected;
   const signedIn = walletConnected && sessionAccount?.toLowerCase() === account.toLowerCase();
   const subject = {author:account};
@@ -381,7 +491,7 @@ function walletHeader() {
 }
 async function connectWallet() {
   if (connecting) return;
-  connecting = true; walletButton.disabled = true; walletConnectError.hidden = true; walletStatus.textContent = ''; walletPhase('Check wallet…');
+  connecting = true; connectNetworkRefused = false; walletButton.disabled = true; walletConnectError.hidden = true; walletStatus.textContent = ''; walletPhase('Check wallet…');
   const selected = provider;
   const remote = selected && selected === walletConnectProvider;
   try {
@@ -401,14 +511,16 @@ async function connectWallet() {
       const binding = await walletBinding();
       if (selected !== provider || current !== walletGeneration) throw Error('Wallet changed. Try connecting again.');
       if (BigInt(chain) !== BigInt(binding.chainId)) {
-        const networkName = binding.chainId === 100 ? 'Gnosis' : 'the configured network';
+        // Only an explicit browser-wallet sign-in on the private Honey Dev origin may offer to add its chain.
+        const honeyDev = !remote && location.origin === HONEY_DEV_ORIGIN && binding.chainId === 31337;
+        const networkName = binding.chainId === 100 ? 'Gnosis' : honeyDev ? 'Honey Dev' : 'the configured network';
         const switchMessage = 'Switch your wallet to ' + networkName + ' to sign in.';
         walletPhase('Switch wallet network…');
         current = ++walletGeneration;
         invalidatePreviews();
         walletSwitchTarget = '0x' + binding.chainId.toString(16);
         try {
-          await switchNetwork(selected, binding, { addGnosis: true });
+          await switchNetwork(selected, binding, { addGnosis: true, addHoneyDevOn: honeyDev ? location.origin : null });
           if (remote) {
             const switched = await selected.request({method:'eth_accounts'});
             if (!switched?.length) throw Error('Your wallet did not approve an account on the configured network.');
@@ -416,9 +528,10 @@ async function connectWallet() {
           }
           chain = await selected.request({method:'eth_chainId'});
           if (BigInt(chain) !== BigInt(binding.chainId)) throw Error(switchMessage);
-          walletChain = chain;
+          walletChain = chain; connectNetworkRefused = false;
         } catch (error) {
-          if (error?.code === 4001) throw Error(switchMessage);
+          connectNetworkRefused = true;
+          if (error?.code === 4001 || honeyDev && unknownChain(error)) throw Error(switchMessage);
           throw error;
         } finally {
           walletSwitchTarget = null;
@@ -429,7 +542,8 @@ async function connectWallet() {
       deploymentValidated = true;
     }
     if (communityWrites && sessionAccount?.toLowerCase() !== account.toLowerCase()) { if (sessionAccount) await clearSession(); walletPhase('Sign in wallet…'); await signInWallet(); }
-    walletConnected = true;
+    walletConnected = true; connectNetworkRefused = false;
+    if (privateCandidate()) { await refreshPrivateSigning(); if (selected !== provider || current !== walletGeneration) throw Error('Wallet changed. Try connecting again.'); }
     walletStatus.textContent = ''; walletHeader(); if (remote || !document.querySelector('.tx:not([data-submitted])')) await render();
   } catch (err) {
     if (remote && walletConnectProvider === selected) void leaveWalletConnect('', { notifyWallet: false });
@@ -470,7 +584,7 @@ async function clearSession() {
   if (!sessionAccount) return;
   const response = await fetch('/api/auth/sign-out', { method:'POST', headers:{'x-honey-read':'1','x-honey-network':sessionNetwork || network,'content-type':'application/json'}, body:'{}' });
   if (!response.ok) throw Error('Could not end the session.');
-  sessionAccount = null; sessionNetwork = null;
+  sessionAccount = null; sessionNetwork = null; dropPrivateSigning(); forgetWikiDrafts(); inFlightReads.clear();
 }
 async function signInWallet() {
     const expected = account, current = walletGeneration, selected = network;
@@ -498,7 +612,9 @@ async function authorizeWrite(path, target) {
   if (session.account?.toLowerCase() !== account.toLowerCase()) {
     sessionAccount = null; sessionNetwork = null; walletConnected = false; account = disconnectedAccount(); walletChain = null;
     try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
-    walletHeader(); void render(); throw Error('Connect your wallet to continue.');
+    walletHeader();
+    if (path === 'write/profile' || path === 'write/page-edit' || path === 'write/page-create') writeEnded = {path, route:location.hash};
+    void render(); throw Error('Connect your wallet to continue.');
   }
 }
 walletMenu.addEventListener('click', event => { if (event.target.closest('a')) walletMenu.open = false; });
@@ -520,6 +636,38 @@ function invalidatePreviews(message, requestChange) {
   }
   return boxes.length > 0;
 }
+// My activity drawn for an account that is no longer connected must not stay readable or usable. Presentation only: its nodes stay in the
+// document so an open review or receipt keeps its target, and the render in flight is dropped so it cannot draw that account again.
+function clearOwnActivity(previous) {
+  const viewed = location.hash.match(/^#\/activity(?:\/(0x[0-9a-fA-F]{40}))?$/);
+  if (!viewed || (viewed[1] && viewed[1].toLowerCase() !== String(previous).toLowerCase())) return;
+  generation++;
+  main.querySelectorAll('.activity-grid').forEach(grid => { grid.inert = true; grid.style.display = 'none'; });
+  if (!main.querySelector('[data-activity-cleared]')) main.insertAdjacentHTML('beforeend', `<div data-activity-cleared>${card('Account changed', '<p>The connected account changed, so the previous account’s activity is no longer shown. Open My activity again from the wallet menu.</p>')}</div>`);
+}
+// Words being written by an account that is no longer connected must not stay readable or usable while the page is not redrawn (an open or
+// minimized review holds the redraw back, and sign-out may be slow). Presentation only, like clearOwnActivity: nodes stay in the document, no
+// draft is touched. A reply stays in memory with its author; the Profile and Wiki editors keep nothing across identities, as before.
+function clearOwnWriting() {
+  if (main.querySelector('[data-writing-cleared]')) return;
+  main.querySelectorAll('.username > small').forEach(mark => { if (mark.textContent === 'you') mark.hidden = true; });
+  const reply = main.querySelector('#forum-reply'), own = reply?.querySelector('.composer-as') ? reply : null;
+  const post = main.querySelector('#forum-new'), mine = post?.querySelector('[type=submit]') ? post : null;
+  const editor = own || mine || main.querySelector('#forum-edit, #own-profile-form, #page-new, #page-edit');
+  const shown = editor?.closest('details.identity-edit') || editor;
+  // Edit and Delete are only drawn for the author, so they go with the author even where nothing is being written.
+  const gone = [...(shown ? [shown] : []), ...main.querySelectorAll('#forum-edit, [data-edit], [data-delete]' + (own ? ', #forum-reply-focus, [data-reply-to]' : mine ? ', [data-post-discard], [data-post-discarded], [data-post-earlier]' : editor ? ', .identity-can' : ''))];
+  const held = gone.some(el => el.contains(document.activeElement));
+  // The notice goes where the writer was: at an open edit when focus was in it, otherwise at the composer. It only says what is true:
+  // an unsaved edit is gone; reply or post words that exist stay in memory with their author; an empty form is promised nothing.
+  const edit = main.querySelector('#forum-edit'), at = edit?.contains(document.activeElement) ? edit : shown || edit;
+  const kept = own ? own.elements.text.value.trim() : mine ? [mine.elements.title, mine.elements.body, mine.elements.url].some(field => field.value.trim()) : false;
+  gone.forEach(el => { el.inert = true; el.style.display = 'none'; });
+  if (!at) return;
+  at.insertAdjacentHTML('afterend', `<div data-writing-cleared tabindex="-1" role="status">${card('Account changed', `<p>The connected account changed, so what was being written here is no longer shown.${edit ? ' Unsaved edits won’t be restored.' : ''}${kept ? ` The unsent ${own ? 'reply' : 'post'} stays with the account that wrote it.` : ''} Open this page again to continue.</p>`)}</div>`);
+  // Only a writer whose focus was taken away is moved, and then to the middle so the notice is clear of the pinned bars.
+  if (held) { at.nextElementSibling.focus({preventScroll:true}); at.nextElementSibling.scrollIntoView({block:'center'}); }
+}
 async function accountsChanged(accounts) {
   if (!appReady) return;
   if (connecting) { if (!(walletConnectProvider && walletSwitchTarget) && account !== disconnectedAccount() && accounts[0]?.toLowerCase() !== account.toLowerCase()) walletGeneration++; return; }
@@ -529,10 +677,13 @@ async function accountsChanged(accounts) {
     return;
   }
   if (walletConnected && accounts[0]?.toLowerCase() === account.toLowerCase()) { walletGeneration++; invalidatePreviews(); walletHeader(); return; }
-  walletGeneration++;
+  walletGeneration++; dropPrivateSigning();
   const pendingRequest = requestSigningPending();
   const hadPreview = invalidatePreviews(undefined, 'The connected account changed. Reconnect and review the request again.');
+  const previous = account;
+  if (walletConnected) clearOwnWriting();
   walletConnected = false; account = disconnectedAccount(); walletChain = null; walletHeader();
+  clearOwnActivity(previous);
   if (sessionAccount && (!accounts[0] || accounts[0].toLowerCase() !== sessionAccount.toLowerCase())) { try { await clearSession(); } catch { walletStatus.textContent = 'Could not end the session.'; return; } }
   try { localStorage.setItem('honey-wallet-disconnected', '1'); } catch {}
   walletHeader(); if (!hadPreview && !pendingRequest) render();
@@ -541,15 +692,15 @@ async function chainChanged(chain) {
   if (!appReady) return;
   // Connect reads and verifies the requested chain itself. Other chain changes invalidate the attempt.
   if (connecting && (chain === walletSwitchTarget || chain === walletChain)) return;
-  deploymentValidated = false;
-  walletGeneration++;
+  deploymentValidated = false; connectNetworkRefused = false;
+  walletGeneration++; dropPrivateSigning();
   const pendingRequest = requestSigningPending();
   const hadPreview = invalidatePreviews(undefined, 'The wallet network changed. Switch back and review the request again.');
   walletChain = chain;
   if (connecting) return;
   walletHeader();
   if (network === "deployment") {
-    try { await checkDeployment(provider, await walletBinding()); deploymentValidated = true; walletHeader(); walletStatus.textContent = ""; }
+    try { const b = await walletBinding(); await checkDeployment(provider, b); deploymentValidated = true; if (!signingAllowed) identityFinalizeOnly = Boolean(identityFinalizeOnly && isHoneyDevFinalizeBinding(b)); walletHeader(); walletStatus.textContent = ""; if (privateCandidate()) await refreshPrivateSigning(); }
     catch (err) { walletStatus.textContent = displayError(err); }
   }
   if (!hadPreview && !pendingRequest) render();
@@ -601,7 +752,39 @@ signingIndicator.className = 'btn btn-quiet signing-indicator';
 signingIndicator.textContent = 'Confirmation pending';
 signingIndicator.hidden = true;
 document.querySelector('.shell-account').prepend(signingIndicator);
-signingIndicator.onclick = () => { if (activeSigningPanel) { activeSigningPanel.classList.remove('signing-panel-closed'); signingIndicator.hidden = true; } };
+signingIndicator.onclick = () => { if (activeSigningPanel) { activeSigningPanel.classList.remove('signing-panel-closed'); signingIndicator.hidden = true; (modalReviewBody() ?? (activeSigningPanel.dataset.sourceId === 'identity-result' ? activeSigningPanel.querySelector(':scope > .signing-panel-heading button') : null))?.focus({preventScroll:true}); } };
+// A ready request review is modal. Its scrolling body is a labelled tab stop, and Tab wraps inside the review.
+function modalReviewBody() {
+  const panel = activeSigningPanel;
+  return panel?.getAttribute('aria-modal') === 'true' && !panel.hidden && !panel.classList.contains('signing-panel-closed') ? panel.querySelector(':scope > .journey-signing-body') : null;
+}
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Tab' || event.altKey || event.ctrlKey || event.metaKey || document.querySelector('dialog[open]') || !modalReviewBody()) return;
+  const stops = [...activeSigningPanel.querySelectorAll('button, a[href], input, select, textarea, summary, [tabindex]')].filter(item => !item.disabled && item.tabIndex >= 0 && item.checkVisibility({visibilityProperty:true}));
+  const edge = event.shiftKey ? stops[0] : stops.at(-1);
+  if (activeSigningPanel.contains(document.activeElement) && document.activeElement !== edge) return;
+  event.preventDefault();
+  (event.shiftKey ? stops.at(-1) : stops[0])?.focus();
+});
+// While that review is open, everything outside it is inert: no focus, pointer or assistive-technology access.
+// Only nodes made inert here are restored when it closes, so inert set elsewhere is left alone. The cancel journey's
+// existing "Keep proposal" exit moves into its open review (last Tab stop) and back to its own panel when the review closes.
+const reviewExit = '[data-keep-proposal]';
+let inertBackground = [];
+function syncReviewInert() {
+  const panel = modalReviewBody() ? activeSigningPanel : null, next = [];
+  const exit = document.querySelector(reviewExit), home = exit?.closest('.cancel-panel');
+  if (panel && home?.contains(panel)) { if (exit.parentElement !== panel) panel.append(exit); }
+  else if (home && exit.parentElement !== home) home.append(exit);
+  for (let node = panel; node?.parentElement && node !== document.body; node = node.parentElement)
+    for (const sibling of node.parentElement.children) if (sibling !== node && (!sibling.inert || inertBackground.includes(sibling))) next.push(sibling);
+  for (const node of inertBackground) if (!next.includes(node)) node.inert = false;
+  for (const node of next) node.inert = true;
+  inertBackground = next;
+}
+new MutationObserver(syncReviewInert).observe(document.body, {subtree:true, childList:true, attributes:true, attributeFilter:['aria-modal','class','hidden']});
+// A press on the inert background would otherwise move focus to the page; keep it in the review.
+document.addEventListener('mousedown', event => { if (modalReviewBody() && !activeSigningPanel.contains(event.target)) event.preventDefault(); }, true);
 function signingPending() {
   return activeSigningPanel?.hasAttribute('data-pending-signature') ||
     activeSigningPanel?.querySelector('[data-submitted]:not([data-complete]), [data-confirm-action]:disabled:not([hidden])');
@@ -629,18 +812,29 @@ function openSigningPanel(target, title = 'Review') {
   const close = document.createElement('button'); close.type = 'button'; close.textContent = '×'; close.setAttribute('aria-label','Close confirmation panel');
   close.onclick = () => {
     signingIndicator.textContent = target.querySelector('.tx[data-complete]') ? 'View confirmation' : target.querySelector('.tx[data-submitted], [data-confirm-action]:disabled:not([hidden])') ? 'Confirmation pending' : 'Review action';
-    target.classList.add('signing-panel-closed'); signingIndicator.hidden = false;
+    const modal = modalReviewBody();
+    target.classList.add('signing-panel-closed'); signingIndicator.hidden = false; syncReviewInert();
+    if (modal || target.dataset.sourceId === 'identity-result') signingIndicator.focus();
   };
   heading.append(label,close); target.prepend(heading);
 }
+// Escape closes the identity review exactly as its close button does. Wallet menus and dialogs keep their own Escape.
+document.addEventListener('keydown', event => {
+  const panel = activeSigningPanel;
+  if (event.key !== 'Escape' || panel?.dataset.sourceId !== 'identity-result' || panel.hidden || !panel.classList.contains('signing-panel') || panel.classList.contains('signing-panel-closed')) return;
+  if (document.querySelector('dialog[open]') || walletMenu.open || options.checkVisibility() || otherOptions.checkVisibility()) return;
+  if (!panel.contains(document.activeElement) && document.activeElement?.closest('input, textarea, select, [contenteditable], #wallet-menu')) return;
+  panel.querySelector(':scope > .signing-panel-heading button')?.click();
+}, true);
 function dismissSigningPanel(target) {
   target.stopTracking?.();
   target.classList.remove('signing-panel','signing-panel-closed');
   if (target.dataset.originalRole) target.setAttribute('role',target.dataset.originalRole); else target.removeAttribute('role');
-  delete target.dataset.originalRole; target.removeAttribute('aria-label');
+  delete target.dataset.originalRole; target.removeAttribute('aria-label'); target.removeAttribute('aria-modal');
   target.querySelector('.signing-panel-heading')?.remove();
   target.querySelector('.request-notice')?.remove();
   if (activeSigningPanel === target) { activeSigningPanel = null; signingIndicator.hidden = true; }
+  syncReviewInert();
 }
 function showSequence(output, steps, completed, mode = 'separate') {
   const sequence = document.createElement('ol');
@@ -652,7 +846,7 @@ function showSequence(output, steps, completed, mode = 'separate') {
     const name = document.createElement('strong'), status = document.createElement('small');
     Object.assign(li.dataset,{kind:item.kind ?? '',label:item.label,amount:item.amount ?? '',state:done ? (item.satisfied ? 'satisfied' : 'done') : 'pending',hash:item.receipt?.hash ?? ''});
     name.textContent = item.label;
-    status.textContent = done ? (item.satisfied ? 'Satisfied on chain · receipt unavailable' : 'Done') : 'Not started';
+    status.textContent = done ? (item.satisfied ? 'Satisfied on chain · receipt unavailable' : 'Done') : '';
     li.append(name,status);
     if (current) { li.setAttribute('aria-current','step'); stepStatus = status; }
     if (done && item.receipt) {
@@ -679,6 +873,8 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
   context.panelTitle = owner.id === 'support-form' && owner.elements.moveSource?.closest('[data-move-picker]') && !owner.elements.moveSource.closest('[data-move-picker]').hidden ? `Move ${owner.elements.amount.value} ${owner.dataset.symbol} of support here` : owner.id === 'support-form' ? (label === 'Remove all support' ? `Remove all support from ${document.querySelector('.d-title h1')?.textContent || 'Abstain'}` : owner.dataset.proposalId === '1' ? `Set Abstain to ${owner.elements.amount.value} ${owner.dataset.symbol}` : label.startsWith('Lower') ? `${label} on ${document.querySelector('.d-title h1')?.textContent || 'this proposal'}` : BigInt(owner.dataset.current || '0') > 0n ? `Set support to ${owner.elements.amount.value} ${owner.dataset.symbol}` : `Support ${document.querySelector('.d-title h1')?.textContent || 'this proposal'} with ${owner.elements.amount.value} ${owner.dataset.symbol}`) : next.at(-1) || label;
   const keeperReview = context.keeperReview;
   if (keeperReview) context.panelTitle = keeperReview.title;
+  // scoped to the private fork's Keeper stake reviews only.
+  const privateKeeper = Boolean(keeperReview) && tx.deployment === 'test-dao-fork' && tx.chainId === 31337;
   const terms = {...context.response,...context.observation?.value};
   const costFields = ['challengerCollateralRaw','arbitratorFeeRaw','totalDebitRaw','submitterFeeRaw','applicationBond','challengeBond','responseBond','feeCost','minimumStakeRaw'];
   const costs = Object.fromEntries(costFields.filter(key => terms[key] !== undefined).map(key => [key,String(terms[key])]));
@@ -730,8 +926,9 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
   const confirmations = steps.length - (batch ? calls.length-1 : 0);
   // The support journey counts every confirmation of the action, including the ones already done.
   const allConfirmations = owner.id === 'support-form' || keeperReview ? completed.length + confirmations : confirmations;
-  count.dataset.remaining = String(confirmations);
-  count.textContent = allConfirmations + ' wallet confirmation' + (allConfirmations === 1 ? '' : 's') + (completed.length && owner.id !== 'support-form' && !keeperReview ? ' remaining' : '');
+  count.dataset.remaining = String(confirmations); count.dataset.total = String(allConfirmations);
+  // Counts planned wallet requests: a batch is one request, sequential steps are one request each.
+  count.textContent = privateKeeper && completed.length ? confirmations + ' wallet request' + (confirmations === 1 ? '' : 's') + ' remaining' : allConfirmations + ' wallet request' + (allConfirmations === 1 ? '' : 's') + (completed.length && owner.id !== 'support-form' && !keeperReview ? ' remaining' : ' planned');
   target.append(count);
   const status = showSequence(target,[...completed,...steps],completed.length,batch ? 'batch' : 'separate');
   if (!batch && calls.length > 1) {
@@ -749,7 +946,7 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
     await onAdvance();
   } : undefined;
   attachSigning(target,tx,batch ? `Confirm ${calls.length} actions` : label,rebuild,undefined,advance,message => { status.textContent = /wallet/i.test(message) ? 'Waiting for you' : /network|receipt/i.test(message) ? 'Sent' : /complete|confirmed/i.test(message) ? 'Done' : message; },next.length > 0);
-  if (keeperReview?.allowed && !accepted?.length && !recovery && !transactionPanel.classList.contains('signing-panel-closed')) {
+  if (keeperReview?.allowed && !privateKeeper && !accepted?.length && !recovery && !transactionPanel.classList.contains('signing-panel-closed')) {
     transactionPanel.querySelector('[data-confirm-action]')?.click();
   }
   if (accepted?.length && !recovery) {
@@ -813,25 +1010,43 @@ async function refreshTransactionCards(partial = false) {
     const status = await api(`identity?account=${encodeURIComponent(match[1])}`); if (!current()) return;
     const view = identityPresentation(status?.identity);
     const identity = status?.identity, heading = main.querySelector('.identity-heading');
+    const narrowFinalizeHere = Boolean(canFinalizeIdentity(match[1]) && readyFinalizeId(identity, match[1]));
+    const chip = view.state === 'ready-to-finalize' && !fullSigning() && !narrowFinalizeHere ? 'Verification unfinished' : view.copy;
+    const journey = main.querySelector('.membership');
+    if (journey) {
+      if (!privateMemberProfile(match[1])) return;
+      // between the steps of a self-application the record is still "none". Keep the wired form so the next step can be prepared.
+      if (partial && journey.querySelector('#identity-flow.member-apply') && noApplicationFor(identity, match[1]) && canApplyPrivately(match[1])) return view.state;
+      journey.outerHTML = membershipJourney(match[1], identity);
+      wireIdentityNext(main);
+      main.querySelector('#identity-retry')?.addEventListener('click', render);
+      if (!partial) await wireIdentityFlow(match[1], status);
+      return view.state;
+    }
     let pill = heading?.querySelector('.identity-pill');
     if (view.state === 'unavailable') pill?.parentElement.remove();
     else if (heading) {
       if (!pill) { const wrapper = document.createElement('span'); pill = document.createElement('span'); pill.className = 'pill identity-pill'; wrapper.append(pill); heading.prepend(wrapper); }
-      pill.textContent = view.copy; pill.parentElement.className = `t-${view.tone}`;
+      pill.textContent = chip; pill.parentElement.className = `t-${view.tone}`;
     }
     const body = main.querySelector('.social-grid .card .card-b');
     if (body) {
-      const label = {none:'Not verified',pending:'Pending','ready-to-finalize':'Ready to complete verification',challenged:'Challenged',verified:'Verified member',rejected:'Rejected'}[view.state];
+      const label = {none:'Not verified',pending:'Pending','ready-to-finalize':chip,challenged:'Challenged',verified:'Verified member',rejected:'Rejected'}[view.state];
       const date = view.date;
-      const rows = [...(label ? [['Status', label]] : []), ...(date && view.state === 'pending' ? [['Challenge window', `Closes ${date}`]] : date && ['ready-to-finalize','verified'].includes(view.state) ? [['Challenge window', `Closed ${date}`]] : []), ...(view.state === 'challenged' && identityDate(identity?.responseDeadline) ? [['Response deadline', identityDate(identity.responseDeadline)]] : [])];
-      body.innerHTML = view.state === 'unavailable' ? '<p>Could not load the verification status. <button class="text-action" type="button" id="identity-retry">Retry</button></p>' : `<div class="rec identity-record">${rows.map(([name,value]) => `<div><span>${e(name)}</span><b>${e(value)}</b></div>`).join('')}</div><p class="social-muted">${e(view.next)}</p>`;
+      const rows = [...(label ? [['Status', label]] : []), ...(date && view.state === 'pending' ? [['Challenge window', `Closes ${date}`]] : date && ['ready-to-finalize','verified'].includes(view.state) ? [['Challenge window', `Closed ${date}`]] : []), ...(view.state === 'challenged' && identityDate(identity?.responseDeadline) ? [['Defense deadline', `${identityDate(identity.responseDeadline)} (applies only if no defense is recorded)`, 'defense']] : [])];
+      body.innerHTML = view.state === 'unavailable' ? '<p>Could not load the verification status. <button class="text-action" type="button" id="identity-retry">Retry</button></p>' : `${identityNextHtml(identity, match[1])}<div class="rec identity-record">${rows.map(([name,value,key]) => `<div${key ? ` data-record="${key}"` : ''}><span>${e(name)}</span><b>${e(value)}</b></div>`).join('')}</div>`;
+      wireIdentityNext(body);
       body.querySelector('#identity-retry')?.addEventListener('click', () => { void refreshTransactionCards(); });
     }
-    if (!partial) await wireIdentityFlow(match[1]);
+    if (!partial) await wireIdentityFlow(match[1], status);
+    return view.state;
   } else if ((match = route.match(/^#\/(case|decision-case)\/(\d+)$/))) {
     if (!partial) {
       const kind = match[1] === 'case' ? 'proposals' : 'votes';
       const view = await caseView(match[2], kind); staged.innerHTML = view.html; if (!current()) return;
+      // The brief lives in the opener; replace it from the same fresh read as the sidebar.
+      replace('.forum-opener .forum-type');
+      replace('.case-brief');
       replace('.forum-item-side');
       await wireKeeperCase(match[2], kind, current);
     }
@@ -861,16 +1076,41 @@ function setSigningValue(value, content) {
   const amount = document.createElement('strong'); amount.textContent = match[2]; value.append(amount);
   if (match[3] || match[4]) { const unit = document.createElement('span'); unit.className = 'signing-unit'; unit.textContent = ` ${[match[3],match[4]].filter(Boolean).join(' ')}`; value.append(unit); }
 }
+// Evidence review: the previewed intent must carry exactly the submitted reference bytes and the submitted subject, or no review opens. What is shown is those verified bytes and that verified subject.
+function verifiedEvidence(result, submitted) {
+  const refusal = () => Error('Could not verify this action. Review it again.'), intent = result?.tx?.intent;
+  if (intent?.kind !== 'agreement.evidence' || typeof intent.evidence !== 'string' || typeof submitted?.reference !== 'string' || !submitted.reference) throw refusal();
+  const bytes = new TextEncoder().encode(submitted.reference);
+  if (intent.evidence.toLowerCase() !== '0x' + Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')) throw refusal();
+  if (!['proposals','votes'].includes(result.kind) || result.kind !== submitted.kind || typeof result.id !== 'string' || result.id !== String(submitted.id)) throw refusal();
+  return {subject:`${result.kind === 'votes' ? 'Decision' : 'Proposal'} #${result.id}`, reference:new TextDecoder('utf-8', {fatal:true}).decode(bytes)};
+}
 function appendReviewRows(target, rows) {
-  rows = rows.filter(([,before,after]) => before !== after);
+  rows = rows.filter(([,before,after,keep]) => keep || before !== after);
   if (!rows.length) return;
   const box = document.createElement('div'); box.className = 'support-preview';
-  for (const [label,before,after] of rows) { const row = document.createElement('div'), name = document.createElement('span'), value = document.createElement('b'); name.textContent = label; value.textContent = `${before} → ${after}`; row.append(name,value); box.append(row); }
+  for (const [label,before,after] of rows) box.append(reviewRow(label, `${before} → ${after}`).row);
   target.append(box);
 }
+// shared review row: every review builds its label and value rows here, so the row and its styles (.review-row in surface.css) change in one place.
+function reviewRow(label, value) {
+  const row = document.createElement('div'), key = document.createElement('span'), text = document.createElement('b');
+  row.className = 'review-row'; key.textContent = label; text.textContent = value; row.append(key, text);
+  return {row, text};
+}
+// mechanical identifiers (full contract addresses, fingerprints) sit in one collapsed Details that is keyboard reachable before Confirm. It is built closed with each review, so nothing carries over between steps.
+function reviewDetails(items) {
+  const details = document.createElement('details'), summary = document.createElement('summary');
+  details.className = 'review-details'; summary.textContent = 'Details'; details.append(summary);
+  for (const [label, value] of items) details.append(reviewRow(label, value).row);
+  return details;
+}
 function attachSigning(target, tx, description, rebuild, revalidate = async () => {}, onConfirmed, onProgress = () => {}, intermediateStep = false) {
-  if (!signingAllowed || network !== "deployment" || !tx) return;
-  const deploymentName = { 'local-fork': 'Local fork', 'test-dao': 'Test DAO', production: 'Production' }[tx.deployment];
+  const narrowFinalize = !fullSigning() && tx?.intent?.kind === 'identity.finalize' && tx?.deployment === 'test-dao-fork' && tx?.chainId === 31337 && canFinalizeIdentity(tx.from);
+  const publicCaseDraw = !privateSigning && ['court.passPhase', 'case.draw', 'case.startVoting'].includes(tx?.intent?.kind);
+  if ((!signingAllowed && !narrowFinalize) || network !== "deployment" || !tx) return;
+  if (publicCaseDraw && (!publicJuryDrawSubject(tx.from) || tx.deployment !== 'test-dao' || tx.chainId !== 100 || !hasPublicJuryDrawBinding(tx._signingContext?.binding))) return;
+  const deploymentName = { 'local-fork': 'Local fork', 'test-dao': 'Test DAO', 'test-dao-fork': 'Honey Dev (private 31337)', production: 'Production' }[tx.deployment];
   if (!deploymentName || typeof tx.contract !== 'string' || !tx.contract.trim() || !tx.from || !tx.to || tx.simulation?.status !== 'success' || !tx.simulation?.blockNumber || !tx.simulation?.blockHash) throw Error('Could not verify this action. Review it again.');
   const contractName = { ConvictionVoting: 'Conviction Voting', DecisionVoting: 'Decision Voting', Agreement: 'Agreement', AgreementStaking: 'Agreement staking', Honey: 'Collateral token', KeeperCore: 'Keepers', KeeperSortition: 'Keepers', DisputeKit: 'Disputes', IdentityRegistry: 'Identity registry', IdentityStakeRegistry: 'Identity stake registry', IdentityArbitrator: 'Identity Disputes' }[tx.contract];
   if (!contractName) throw Error('Could not verify the destination. Review the action again.');
@@ -885,7 +1125,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   const previewGeneration = tx._signingContext?.generation;
   const originalBinding = tx._signingContext?.binding;
   if (!target.querySelector('.proposal-sequence')) {
-    const count = document.createElement('p'); count.className = 'confirmation-count'; count.textContent = '1 wallet confirmation'; count.dataset.remaining = '1'; target.append(count);
+    const count = document.createElement('p'); count.className = 'confirmation-count'; count.textContent = '1 wallet request planned'; count.dataset.remaining = '1'; count.dataset.total = '1'; target.append(count);
     showSequence(target,[{label:description}],0);
   }
   const box = document.createElement("section"); box.className = "tx";
@@ -905,11 +1145,17 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   }
   const supportFlow = ['conviction.stake','conviction.withdraw'].includes(tx.intent?.kind);
   const keeperReview = tx._signingContext?.keeperReview;
+  const privateKeeper = Boolean(keeperReview) && tx.deployment === 'test-dao-fork' && tx.chainId === 31337;
   const cancelFlow = tx.intent?.kind === 'conviction.cancel';
+  // A request-link transaction the wallet already sent must never read as failed or invite a second approval.
+  const requestLinkFlow = Boolean(tx._signingContext?.showRequestNotice);
   const journeyFlow = cancelFlow || supportFlow || Boolean(keeperReview) || ['decision.vote','decision.voteRepresentative','decision.execute','conviction.execute'].includes(tx.intent?.kind);
   const proposalFlow = target.id === 'new-proposal-result';
   const keeperFlow = Boolean(keeperReview);
   const previewRows = supportFlow || proposalFlow || keeperFlow ? [] : [["DAO", deploymentName], ["Account", short(tx.from), tx.from], ...(tx.display?.amounts || []).map(item => [item.label, item.value])];
+  const evidenceReview = tx.intent?.kind === 'agreement.evidence' ? tx._evidenceReview : null;
+  if (tx.intent?.kind === 'agreement.evidence' && !evidenceReview) throw Error('Could not verify this action. Review it again.');
+  if (evidenceReview) previewRows.push(["Dispute on", evidenceReview.subject], ["Evidence reference", evidenceReview.reference]);
   const walletBalance = tx._signingContext?.response.walletBalance;
   if (walletBalance && !supportFlow && !keeperFlow) previewRows.push(["Wallet balance",formatExactAmount(walletBalance.balanceRaw,walletBalance.token).text]);
   if (tx.display?.deadline && /^\d+$/.test(tx.display.deadline)) {
@@ -917,11 +1163,25 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     if (deadline) previewRows.push(["Deadline", deadline]);
   }
   let walletBalanceText = walletBalance && (supportFlow || keeperFlow) ? document.createElement("span") : undefined;
-  for (const [label, value, full] of previewRows) {
-    const row = document.createElement("div"), key = document.createElement("span"), text = document.createElement("b");
+  const escalationReview = tx._signingContext?.escalationReview; // set only by the private 31337 Open Dispute flow.
+  if (escalationReview) previewRows.splice(2,0,...escalationReview.rows);
+  for (const [label, value, full, rowClass] of previewRows) {
+    const {row, text} = reviewRow(label, value);
+    if (rowClass) row.classList.add(rowClass);
     if (label === 'Wallet balance') walletBalanceText = text;
-    key.textContent = label; setSigningValue(text, value); if (full) text.title = full; row.append(key, text); body.append(row);
+    setSigningValue(text, value); if (full) text.title = full; body.append(row);
+    if (evidenceReview && label === 'Evidence reference') { text.textContent = value; row.dataset.evidenceReference = ''; const record = document.createElement('p'); record.className = 'note evidence-record'; record.textContent = 'Your wallet records this reference on chain under your account. Anyone can read it and it cannot be edited or removed. Honey does not upload or store the file it points to.'; row.append(record); }
   }
+  // consent: private self-application reviews name who is permitted and what is recorded. Rows are set only by the identity flow from its checked quote and preview.
+  // the row names the verified contract and its consequence. The exact address or fingerprint the flow verified is in Details, before Confirm.
+  const consentIdentifiers = [];
+  for (const [label, value, explain, identifier] of (previewRows.length ? tx._signingContext?.consentRows || [] : [])) {
+    const {row} = reviewRow(label, value); row.dataset.consentRow = ''; body.append(row);
+    if (explain) { const note = document.createElement('p'); note.className = 'note'; note.dataset.consentNote = ''; note.textContent = explain; body.append(note); }
+    if (identifier) consentIdentifiers.push(identifier);
+  }
+  if (consentIdentifiers.length) { const details = reviewDetails(consentIdentifiers); details.dataset.consentDetails = ''; body.append(details); }
+  if (escalationReview) { const note = document.createElement('p'); note.className = 'escalation-note'; note.textContent = escalationReview.note; body.append(note); }
 
   const button = document.createElement("button"); button.type = "button"; button.className = "btn btn-primary"; button.dataset.confirmAction = ""; button.textContent = keeperReview?.confirm || (journeyFlow ? "Confirm in wallet" : description); body.append(button);
   let rebuilding = false;
@@ -951,7 +1211,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       };
     }
   };
-  const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn signing-cancel"; cancel.textContent = "Cancel"; cancel.onclick = () => { if ((button.disabled || box.dataset.submitted !== undefined) && box.dataset.complete === undefined) { target.classList.add('signing-panel-closed'); signingIndicator.textContent = 'Confirmation pending'; signingIndicator.hidden = false; return; } dismissSigningPanel(target); const panel = box.closest('#case-actions-panel'); target.hidden = true; if (panel && !panel.querySelector('#case-actions-controls button')) panel.hidden = true; }; body.append(cancel);
+  const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn signing-cancel"; cancel.textContent = "Cancel"; cancel.onclick = () => { const modal = modalReviewBody(); if ((button.disabled || box.dataset.submitted !== undefined) && box.dataset.complete === undefined) { target.classList.add('signing-panel-closed'); signingIndicator.textContent = 'Confirmation pending'; signingIndicator.hidden = false; syncReviewInert(); if (modal) signingIndicator.focus(); return; } dismissSigningPanel(target); const panel = box.closest('#case-actions-panel'); target.hidden = true; if (panel && !panel.querySelector('#case-actions-controls button')) panel.hidden = true; if (modal) { const opener = main.querySelector('[data-review-request]'); (opener?.checkVisibility({visibilityProperty:true}) ? opener : main).focus({preventScroll:true}); } else if (target.dataset.sourceId === 'identity-result') { const opener = main.querySelector('#identity-action [data-action]'); (opener?.checkVisibility({visibilityProperty:true}) ? opener : main).focus({preventScroll:true}); } }; body.append(cancel);
   if (canStopRequest) {
     const dismiss = cancel.onclick;
     cancel.onclick = () => {
@@ -973,6 +1233,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   openSigningPanel(target);
   if (wasClosed) { target.classList.add('signing-panel-closed'); signingIndicator.hidden = false; }
   target.querySelector('.signing-panel-heading').after(title);
+  if (tx._signingContext?.consentRows?.length) target.scrollTop = 0; // consent: each prepared review opens at its heading, not where the previous step was left.
   tx._signingContext?.showRequestNotice?.(target);
   if (state.dataset.confirmChange !== undefined) { target.querySelector('.signing-panel-heading span').textContent = 'Review again'; target.querySelector('.support-preview')?.setAttribute('data-changed',''); }
   if (target.querySelector('.support-preview>div')) {
@@ -988,7 +1249,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       allowed.append(heading, 'Disputes can now take the approved amount from your wallet, but nothing has moved yet. Confirm again to stake it.');
       title.after(allowed);
     }
-    if (context && supportFlow) { const targetId = main.querySelector('#support-form')?.dataset.proposalId || String(tx.intent?.proposalId || ''); context.textContent = targetId === '1' ? 'Abstain' : `${main.querySelector('.d-title h1')?.textContent || titleFor(targetId)} · proposal #${targetId}`; }
+    if (context && supportFlow) { const targetId = main.querySelector('#support-form')?.dataset.proposalId || String(tx.intent?.proposalId || ''); const name = main.querySelector('.d-title h1')?.textContent || titleFor(targetId); context.textContent = targetId === '1' ? 'Abstain' : name.trim().toLowerCase() === `proposal #${targetId}` ? name : `${name} · proposal #${targetId}`; }
     if (context && tx.intent?.kind?.startsWith('decision.')) context.textContent = `Decision #${tx.intent.voteId || ''} · ${main.querySelector('.decision-title')?.textContent || ''}`;
     if (supportFlow && tx.intent?.kind === 'conviction.stake') title.textContent = title.textContent.replace(/^Support .+ with (.+)$/, 'Support with $1');
     if (supportFlow && tx.intent?.kind === 'conviction.withdraw') title.textContent = title.textContent.replace(/^Remove all support from .+$/, 'Withdraw all your support').replace(/^(Lower support to .+?) on .+$/, '$1');
@@ -998,11 +1259,11 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   }
   const reviewTitle = title.textContent;
   const proposedSupport = journeyFlow ? [...target.querySelectorAll('.support-preview')].flatMap(preview => [...preview.querySelectorAll('b')].map(value => [value, value.textContent])) : [];
-  if (target.querySelector('.proposal-sequence a[download]')) button.focus({preventScroll:false});
+  if (target.querySelector('.proposal-sequence a[download]')) { if (!tx._signingContext?.consentRows?.length) button.focus({preventScroll:false}); else if (!wasClosed) { title.tabIndex = -1; title.focus({preventScroll:true}); } } // consent: a continued review opens at its heading and focus rests on that heading (not an action), never on a Confirm that is out of view; a review the person closed is left alone.
   const footer = document.createElement('p'); footer.className = 'signing-help';
-  const countText = target.querySelector('.confirmation-count')?.textContent || '';
+  const countTotal = target.querySelector('.confirmation-count')?.dataset.total || '';
   const remainingConfirmations = Number(target.querySelector('.confirmation-count')?.dataset.remaining || 0);
-  footer.textContent = journeyFlow && remainingConfirmations === 2 ? 'Your wallet will ask you to confirm twice, one after the other.' : /^1 wallet/.test(countText) || (journeyFlow && remainingConfirmations === 1) ? 'Your wallet will ask you to confirm once.' : 'Your wallet will ask you to confirm each step.';
+  footer.textContent = tx._signingContext?.showRequestNotice ? 'Approve in your wallet only if it shows this action. Wallets differ in how many prompts they show.' : journeyFlow && remainingConfirmations === 2 ? 'Check each in your wallet before you approve.' : (journeyFlow && remainingConfirmations === 1) || countTotal === '1' ? 'Check it in your wallet before you approve.' : 'Check each step in your wallet before you approve. Your wallet decides how it asks.';
   target.append(footer);
   // After the first half of a move, stopping leaves the moved amount free.
   const firstDone = supportFlow ? target.querySelector('.move-first-done') : null;
@@ -1028,7 +1289,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     const row = target.querySelector('.proposal-sequence [aria-current=step]'), small = row?.querySelector('small');
     if (!small || batchId) return;
     const phase = target.dataset.phase;
-    const text = failed ? (target.dataset.rejected ? 'Not started' : 'Failed') : phase === 'waiting' ? 'Waiting for you' : phase === 'sent' ? 'Sent' : '';
+    const text = failed ? (target.dataset.rejected ? 'Not started' : target.dataset.unverified ? 'Unconfirmed' : 'Failed') : phase === 'waiting' ? 'Waiting for you' : phase === 'sent' ? 'Sent' : '';
     if (text) small.textContent = text;
     linkStep(row);
   };
@@ -1039,6 +1300,13 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     for (const child of [...target.children]) journeyBody.append(child);
     actions.append(button,refresh,cancel,footer);
     target.append(journeyBody,actions);
+    if (tx._signingContext?.showRequestNotice) {
+      target.setAttribute('aria-modal','true');
+      journeyBody.tabIndex = 0; journeyBody.setAttribute('role','group'); journeyBody.setAttribute('aria-label','Review details. Scroll with the arrow keys.');
+      const plan = journeyBody.querySelector('.proposal-sequence');
+      if (plan) { plan.tabIndex = 0; plan.setAttribute('aria-label','Planned wallet requests'); }
+      if (!wasClosed && !target.contains(document.activeElement)) journeyBody.focus({preventScroll:true});
+    }
   }
   const explorer = document.createElement("a");
   explorer.className = "textlink transaction-link";
@@ -1048,10 +1316,15 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
   explorer.hidden = true;
   state.after(explorer);
   let minedReceipt, submittedHash, batchId, batchResponseUnknown = false;
+  // Display only (): the single row of a one-step private case action. Every other workflow returns null and is untouched.
+  const caseSentRow = () => (target.id === 'case-actions-result' || target.dataset.sourceId === 'case-actions-result') && !journeyFlow && !batchId && !requestSequence && !requestLinkFlow && tx.deployment === 'test-dao-fork' && tx.chainId === 31337 && submittedHash
+    && target.querySelector('.confirmation-count')?.dataset.total === '1' && target.querySelectorAll('.proposal-sequence li').length === 1 ? target.querySelector('.proposal-sequence [aria-current=step] small') : null;
   const progress = (message, failed = false) => {
     delete state.dataset.confirmChange;
     state.setAttribute("role", failed ? "alert" : "status");
     state.setAttribute("aria-live", failed ? "assertive" : "polite");
+    // A closed identity review's indicator follows the outcome reported here: a refusal is not "pending", and only the completed, re-checked verification is a confirmation.
+    if (target.dataset.sourceId === 'identity-result' && activeSigningPanel === target && target.classList.contains('signing-panel-closed') && (failed || box.dataset.complete !== undefined)) signingIndicator.textContent = failed ? 'Review action' : 'View confirmation';
     const shown = journeyFlow ? journeyCopy(message, failed) : message;
     if (state.textContent !== shown) state.textContent = shown;
     footer.hidden = failed || /complete/.test(message);
@@ -1066,10 +1339,12 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       const step = target.querySelector('.proposal-sequence [aria-current=step]');
       if (step) { step.dataset.state = transitionStep({state:step.dataset.state}, 'confirming').state; step.dataset.hash = event.hash; }
       submittedHash = event.hash;
+      { const small = caseSentRow(); if (small) small.textContent = 'Sent'; }
       box.dataset.submitted = '';
       header.textContent = "Transaction sent";
       button.hidden = false; button.disabled = true; button.textContent = 'Waiting to be recorded';
       if (journeyFlow) target.dataset.phase = 'sent';
+      if (privateKeeper) target.querySelector('.keeper-allowed')?.remove();
       if (tx.chainId === 100 && /^0x[0-9a-f]{64}$/i.test(event.hash)) {
         explorer.href = "https://gnosisscan.io/tx/" + event.hash;
         explorer.hidden = journeyFlow;
@@ -1091,7 +1366,8 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     };
     button.disabled = true;
     if (proposedSupport.length) { const caption = target.querySelector('.signing-caption'); if (caption) { caption.hidden = false; caption.textContent = keeperReview?.caption || 'What changes'; } target.querySelectorAll('.support-preview,.journey-signing-body>p.note').forEach(row => row.hidden = false); for (const [value, text] of proposedSupport) setSigningValue(value, text); }
-    delete target.dataset.rejected; delete target.dataset.phase;
+    if (target.dataset.unverified) { const small = caseSentRow(); if (small) small.textContent = 'Sent · checking confirmation'; }
+    delete target.dataset.rejected; delete target.dataset.unverified; delete target.dataset.phase; target.querySelector('.request-no-repeat')?.remove();
     if (journeyFlow) cancel.textContent = cancelLabel;
     title.textContent = reviewTitle;
     for (const previous of document.querySelectorAll('#transaction-progress [data-complete]')) previous.remove();
@@ -1100,7 +1376,9 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
 
     try {
       if (!submittedHash) tx._signingContext?.guard?.();
-      const binding = await api("signing-binding");
+      const binding = await signingBindingFor(null, null, tx);
+      if (narrowFinalize && (!canFinalizeIdentity(tx.from) || !isHoneyDevFinalizeBinding(binding))) throw Error('Verification finalization is unavailable on this deployment.');
+      if (publicCaseDraw && (!publicJuryDrawSubject(tx.from) || !hasPublicJuryDrawBinding(binding))) throw Error('Drawing the jury is unavailable on this deployment.');
       if (!originalBinding || (!submittedHash && previewGeneration !== walletGeneration) || JSON.stringify(originalBinding) !== JSON.stringify(binding)) throw Error(STALE_REFUSAL);
       const check = async () => {
         const context = tx._signingContext;
@@ -1148,6 +1426,9 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           button.disabled = false;
           await rebuild();
           throw Error(change);
+        }
+        if (publicCaseDraw) {
+          if (!publicJuryDrawSubject(tx.from)) throw Error('Connect the matching wallet to continue this court action.');
         }
         await revalidate();
         if (!tx.intent) throw Error('Could not verify this action. Review it again.');
@@ -1231,7 +1512,12 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         tx._signingContext.batchReceipts = [];
         const parent = tx.fundingIntent ?? tx.calls.at(-1).intent;
         for (const [index,call] of tx.calls.entries()) {
-          finalReceipt = await api('signing-receipt',{from:tx.from,intent:call.intent,...((call.intent.kind === 'token.approve' || !tx._signingContext.plan && call.intent.kind !== parent.kind) ? {fundingIntent:parent} : {}),walletBatch:true,hash:(receipts[index] ?? receipts[0]).transactionHash});
+          const expectedHash = (receipts[index] ?? receipts[0]).transactionHash;
+          finalReceipt = await api('signing-receipt',{from:tx.from,intent:call.intent,...((call.intent.kind === 'token.approve' || !tx._signingContext.plan && call.intent.kind !== parent.kind) ? {fundingIntent:parent} : {}),walletBatch:true,hash:expectedHash});
+          // batched receipts must verify as faithful successes for the exact mined hash; any other answer is unverified.
+          if (finalReceipt?.status !== 'success' || typeof finalReceipt.hash !== 'string' || finalReceipt.hash.toLowerCase() !== expectedHash.toLowerCase()) {
+            throw Object.assign(Error('The receipt could not verify this batched transaction. Do not approve it again; check your wallet activity first.'), {receiptUnverified:true});
+          }
           if (requestSequence && index === tx.calls.length - 1 && !/^\d+$/.test(finalReceipt.proposalId || '')) {
             throw Error('The receipt did not identify the new proposal.');
           }
@@ -1256,30 +1542,124 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         : await signPreview(provider, binding, tx, {revalidate:check, isCurrent:() => {
           guardApproval();
           tx._signingContext.guard?.();
-          return network === "deployment" && box.isConnected && previewGeneration === walletGeneration;
+          return network === "deployment" && box.isConnected && previewGeneration === walletGeneration && (!narrowFinalize || canFinalizeIdentity(tx.from)) && (!publicCaseDraw || publicJuryDrawSubject(tx.from));
         }, status:received}));
       minedReceipt = receipt;
       const preparedNext = intermediateStep && !approval?.stopped && tx._signingContext.prepareNext?.();
-      const checkedReceipt = await api('signing-receipt', { from: tx.from, intent: tx.intent, ...(tx.fundingIntent ? { fundingIntent: tx.fundingIntent } : {}), hash: receipt.transactionHash });
-      if (cancelFlow && (checkedReceipt.status !== 'success' || checkedReceipt.hash?.toLowerCase() !== receipt.transactionHash.toLowerCase())) {
+      const checkedReceipt = await api('signing-receipt', { from: tx.from, intent: tx.intent, ...(tx.fundingIntent ? { fundingIntent: tx.fundingIntent } : {}), hash: receipt.transactionHash })
+        .catch(error => { error.receiptUnverified = true; throw error; });
+      // accept a divergent step receipt only when hash, intent kind, scope, case id, expected and observed
+      // values all match the reviewed intent; reject anything untrusted or non-success as unverified.
+      const validateDivergence = (intent, walletHash, checked) => {
+        if (checked?.status !== 'divergent') return null;
+        if (typeof checked.hash !== 'string' || checked.hash.toLowerCase() !== walletHash.toLowerCase()) return null;
+        const d = checked.divergence;
+        if (!d || typeof d !== 'object') return null;
+        if (intent?.kind === 'court.passPhase') {
+          const expected = intent.phase === '0' ? 1 : intent.phase === '1' ? 2 : intent.phase === '2' ? 0 : -1;
+          if (expected < 0 || d.scope !== 'phase' || d.coreId !== undefined || d.expected !== expected) return null;
+          if (!Number.isInteger(d.observed) || d.observed < 0 || d.observed > 2 || d.observed === expected) return null;
+          return d;
+        }
+        if (['case.openAppeal', 'case.closeAppeal', 'case.startVoting'].includes(intent?.kind)) {
+          const expected = intent.kind === 'case.startVoting' ? 2 : intent.kind === 'case.openAppeal' ? 3 : 4;
+          if (d.scope !== 'period' || typeof intent.coreId !== 'string' || typeof d.coreId !== 'string' || d.coreId !== intent.coreId || d.expected !== expected) return null;
+          if (!Number.isInteger(d.observed) || d.observed < 0 || d.observed > 4 || d.observed === expected) return null;
+          return d;
+        }
+        return null;
+      };
+      const divergence = !narrowFinalize && !cancelFlow && !requestLinkFlow && !requestSequence
+        ? validateDivergence(tx.intent, receipt.transactionHash, checkedReceipt) : null;
+      const verifiedSuccess = checkedReceipt?.status === 'success'
+        && typeof checkedReceipt.hash === 'string'
+        && checkedReceipt.hash.toLowerCase() === receipt.transactionHash.toLowerCase();
+      if (narrowFinalize && !verifiedSuccess) {
+        throw Object.assign(Error('The receipt could not verify this verification.'), {receiptUnverified:true});
+      }
+      if (cancelFlow && !verifiedSuccess) {
         throw Error('The receipt could not verify this cancellation.');
+      }
+      // Request links use the same receipt contract: a 200 counts only if it reports success for the hash the wallet sent.
+      if (requestLinkFlow && !verifiedSuccess) {
+        throw Object.assign(Error('The receipt did not match this transaction.'), {receiptUnverified:true});
+      }
+      if (!verifiedSuccess && !divergence) {
+        throw Object.assign(Error('The receipt could not verify this transaction. Do not approve it again; check your wallet activity first.'), {receiptUnverified:true});
       }
       if (requestSequence && !intermediateStep && !/^\d+$/.test(checkedReceipt.proposalId || '')) throw Error('The receipt did not identify the new proposal.');
       const currentStep = target.querySelector('.proposal-sequence [aria-current=step]');
-      markStepDone(currentStep, checkedReceipt);
+      if (divergence) {
+        box.dataset.hash = checkedReceipt.hash;
+        const receiptLink = () => {
+          const link = document.createElement('a');
+          link.textContent = 'Transaction receipt';
+          link.href = 'data:application/json,' + encodeURIComponent(JSON.stringify(checkedReceipt, null, 2));
+          link.download = checkedReceipt.hash + '.json';
+          return link;
+        };
+        if (currentStep) {
+          currentStep.dataset.hash = checkedReceipt.hash;
+          currentStep.removeAttribute('aria-current');
+          if (currentStep.querySelector('small')) currentStep.querySelector('small').textContent = 'Different step';
+          if (!currentStep.querySelector('a[download]')) currentStep.append(receiptLink());
+          linkStep(currentStep);
+        } else if (!body.querySelector('a[download]')) {
+          body.append(receiptLink());
+        }
+      } else {
+        markStepDone(currentStep, checkedReceipt);
+      }
       if (supportFlow) {
         title.textContent = description === 'Remove all support' ? 'Support removed' : description.startsWith('Lower') ? 'Support lowered' : firstDone ? 'Support moved' : 'Support added';
       }
-      if (journeyFlow) target.dataset.phase = 'done';
-      progress("Your transaction is complete.");
-      if (currentStep?.querySelector("small")) currentStep.querySelector("small").textContent = "Done";
-      linkStep(currentStep);
-      cancel.hidden = false;
-      header.textContent = "Transaction confirmed";
-      box.dataset.complete = '';
-      cancel.textContent = "Done";
-      cancel.disabled = true;
-      if (journeyFlow && !intermediateStep) { const caption = target.querySelector('.signing-caption'); if (caption) caption.textContent = keeperReview?.caption ? 'What you confirmed' : 'What changed'; }
+      if (journeyFlow && !divergence) target.dataset.phase = 'done';
+      if (privateKeeper) { target.querySelector('.keeper-allowed')?.remove(); if (!intermediateStep) { const count = target.querySelector('.confirmation-count'), steps = target.querySelectorAll('.proposal-sequence li').length; if (count) count.textContent = divergence ? 'Different step recorded' : steps + (steps === 1 ? ' step complete' : ' steps complete'); } }
+      if (narrowFinalize) {
+        header.textContent = "Confirming verification";
+        progress("Receipt confirmed. Updating verification status…");
+      } else if (divergence) {
+        const approved = tx.intent.kind === 'case.openAppeal' ? 'opening appeals'
+          : tx.intent.kind === 'case.closeAppeal' ? 'closing appeals'
+          : tx.intent.kind === 'case.startVoting' ? 'starting voting'
+          : divergence.expected === 1 ? 'advancing the court to generating'
+          : divergence.expected === 2 ? 'advancing the court to drawing' : 'reopening staking';
+        const observed = divergence.scope === 'phase'
+          ? { 0: 'staking', 1: 'generating', 2: 'drawing' }[divergence.observed]
+          : { 0: 'evidence', 1: 'commit', 2: 'voting', 3: 'appeals', 4: 'execution' }[divergence.observed];
+        const subject = divergence.scope === 'phase' ? 'court' : 'case';
+        progress(`You approved ${approved}. The receipt shows ${observed} instead. Refresh for the latest ${subject} status. Don’t send again.`, true);
+        cancel.hidden = false;
+        header.textContent = "Different step recorded";
+        box.dataset.complete = '';
+        cancel.textContent = "Close";
+        cancel.disabled = true;
+      } else {
+        progress("Your transaction is complete.");
+        if (currentStep?.querySelector("small")) currentStep.querySelector("small").textContent = "Done";
+        linkStep(currentStep);
+        cancel.hidden = false;
+        header.textContent = "Transaction confirmed";
+        box.dataset.complete = '';
+        cancel.textContent = "Done";
+        cancel.disabled = true;
+      }
+      if (journeyFlow && !intermediateStep && !divergence) { const caption = target.querySelector('.signing-caption'); if (caption) caption.textContent = keeperReview?.caption ? 'What you confirmed' : 'What changed'; }
+      // on the private fork a confirmed Keeper stake or apply request is not proof the stake changed (it may wait for the draw, and a waiting
+      // change can fail when applied). Say what was requested, stay conditional, and only name the stake the refreshed standing actually shows.
+      const keeperOutcome = privateKeeper && !intermediateStep && !narrowFinalize && !divergence && ['keeper.stake', 'keeper.applyQueued', 'court.passPhase'].includes(tx.intent?.kind) ? tx.intent.kind : '';
+      if (keeperOutcome) {
+        const caption = target.querySelector('.signing-caption'); if (caption) caption.textContent = 'What you asked for';
+        state.dataset.heading = 'Your request is confirmed';
+        state.textContent = keeperOutcome === 'court.passPhase' ? 'No stake has changed. Check your Keeper standing to see whether staking is open.' : keeperOutcome === 'keeper.stake'
+          ? 'Your stake may not have changed yet. If a draw is under way, your previous stake can still be drawn, nothing has returned to your wallet, and someone must make the change after the draw ends. Check your Keeper standing.'
+          : 'A waiting change can still fail when it is applied. Check your Keeper standing for your current stake.';
+        if (!target.querySelector('.signing-keeper-standing')) {
+          const link = document.createElement('a'); link.className = 'signing-all-support signing-keeper-standing'; link.href = '#/disputes#keeper-standing'; link.textContent = 'See your Keeper standing';
+          link.onclick = () => { dismissSigningPanel(target); target.hidden = true; };
+          cancel.after(link);
+        }
+      }
       if (supportFlow && !intermediateStep) {
         target.querySelectorAll('.journey-signing-body>p.note').forEach(note => note.hidden = true);
         const support = tx._signingContext?.response?.support, proposalId = String(tx.intent?.proposalId ?? '');
@@ -1305,10 +1685,10 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
           cancel.after(all);
         }
       }
-      if (!intermediateStep && !journeyFlow) { const count = target.querySelector('.confirmation-count'); if (count) { const total = target.querySelectorAll('.proposal-sequence li').length; count.textContent = `${total} ${total === 1 ? 'step' : 'steps'} complete`; } }
+      if (!intermediateStep && !divergence && (!journeyFlow || (target.dataset.sourceId || target.id) === 'ballot-result')) { const count = target.querySelector('.confirmation-count'); if (count) { const total = target.querySelectorAll('.proposal-sequence li').length; count.textContent = `${total} ${total === 1 ? 'step' : 'steps'} complete`; } }
       button.remove();
       const walletChanged = requestSequence && intermediateStep && previewGeneration !== walletGeneration;
-      const continuing = intermediateStep && !walletChanged && !approval?.stopped && location.hash === route && network === selectedNetwork && target.isConnected;
+      const continuing = !divergence && intermediateStep && !walletChanged && !approval?.stopped && location.hash === route && network === selectedNetwork && target.isConnected;
       if (continuing) {
         target.dataset.continuing = 'true';
         progress('Step confirmed. Preparing the next step…');
@@ -1330,9 +1710,62 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         progress(requestWalletChange(), true);
       }
       if (location.hash !== route || network !== selectedNetwork) { cancel.disabled = false; return; }
-      try { if (!cancelFlow && !tx._signingContext.guard) await refreshTransactionCards(intermediateStep); }
-      catch { if (!intermediateStep) progress('Confirmed. The page could not be updated; refresh it after closing.', true); }
-      try { if (onConfirmed) await onConfirmed(checkedReceipt, preparedNext); } finally { cancel.disabled = false; if (!intermediateStep) target.scrollTop = 0; }
+      let refreshedState;
+      try { if (!cancelFlow && !tx._signingContext.guard) refreshedState = await refreshTransactionCards(intermediateStep); }
+      catch {
+        if (narrowFinalize) {
+          header.textContent = "Status check needed";
+          cancel.hidden = false; cancel.textContent = "Close"; cancel.disabled = false;
+          progress('Receipt confirmed, but the updated verification status could not be loaded yet. Refresh the page to check.', true);
+          return;
+        }
+        if (!intermediateStep && !divergence) progress('Confirmed. The page could not be updated; refresh it after closing.', true);
+      }
+      if (narrowFinalize) {
+        if (refreshedState !== 'verified') {
+          header.textContent = "Status check needed";
+          cancel.hidden = false; cancel.textContent = "Close"; cancel.disabled = false;
+          progress('Receipt confirmed, but your profile does not show Verified member yet. Refresh the page to check.', true);
+          return;
+        }
+        if (currentStep?.querySelector("small")) currentStep.querySelector("small").textContent = "Done";
+        header.textContent = "Transaction confirmed";
+        box.dataset.complete = '';
+        cancel.hidden = false; cancel.textContent = "Done"; cancel.disabled = true;
+        progress("Your transaction is complete.");
+      }
+      if (keeperOutcome && target.isConnected && state.dataset.heading === 'Your request is confirmed') {
+        // Not awaited: the standing read never delays dismissal or the accepted receipt. Its result is used only if this same completed panel, route, network and wallet are still current.
+        const pending = state.textContent, same = value => String(value ?? '').toLowerCase() === String(tx.from).toLowerCase();
+        void (async () => {
+          const group = await api(`keeper?account=${encodeURIComponent(tx.from)}`), standing = group?.standing, queued = standing?.queuedStakeRaw;
+          if (!target.isConnected || !box.isConnected || location.hash !== route || network !== selectedNetwork || !same(account) || state.dataset.heading !== 'Your request is confirmed' || state.textContent !== pending) return;
+          if (keeperOutcome === 'court.passPhase') {
+            if (group?.stakingOpen !== true) return;
+            state.dataset.heading = 'Staking is open again for the court';
+            state.textContent = /^[1-9]\d*$/.test(String(group.waitingChanges)) ? 'No stake has changed. A waiting change can now be applied from your Keeper standing, as a separate action.' : 'No stake has changed.';
+            return;
+          }
+          if (!standing || !/^\d+$/.test(String(standing.stakeRaw)) || !Array.isArray(queued)) return;
+          const fmt = raw => formatExactAmount(String(raw), group.token).text, now = BigInt(standing.stakeRaw);
+          if (keeperOutcome === 'keeper.stake') {
+            const want = BigInt(tx.intent.target);
+            if (queued.length && BigInt(queued.at(-1)) === want && now !== want) {
+              state.dataset.heading = `Your change to ${fmt(want)} is waiting`;
+              state.textContent = want < now
+                ? `Your Keeper stake is still ${fmt(now)} and can still be drawn. Nothing has returned to your wallet. After the draw ends, someone must make the change; you can do it from your Keeper standing.`
+                : `Your Keeper stake is still ${fmt(now)}. The increase counts only once someone makes the change after the draw ends; you can do it from your Keeper standing.`;
+            } else if (!queued.length && now === want) {
+              state.dataset.heading = `Your Keeper stake is now ${fmt(now)}`;
+              state.textContent = 'This is what your Keeper standing shows now.';
+            }
+          } else if (queued.length) {
+            state.dataset.heading = 'A change of yours is still waiting';
+            state.textContent = `Your Keeper stake is still ${fmt(now)}. Check your Keeper standing.`;
+          } else state.textContent = `Your Keeper standing now shows a stake of ${fmt(now)}. A waiting change can fail when it is applied, so check this is what you expected.`;
+        })().catch(() => { /* The conditional wording stays. */ });
+      }
+      try { if (onConfirmed && !divergence) await onConfirmed(checkedReceipt, preparedNext); } finally { cancel.disabled = false; if (!intermediateStep) target.scrollTop = 0; }
     } catch (err) {
       if (!box.isConnected) return;
       if (requestSequence && !approval?.stopped) requestSequence.approval = undefined;
@@ -1340,7 +1773,13 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       const rejected = /wallet request rejected/i.test(displayed);
       if (rejected) { target.dataset.rejected = 'true'; if (journeyFlow) title.textContent = 'Rejected in wallet'; }
       else if (journeyFlow && err.finished) title.textContent = supportFlow ? (tx.intent?.kind === 'conviction.stake' ? 'Support not added' : 'Support not withdrawn') : 'The change did not go through';
-      const reason = rejected ? 'You declined the request in your wallet. Nothing was sent. You can try again.' : displayed;
+      const timedOut = /^Confirmation timed out\./.test(displayed);
+      const unverified = (requestLinkFlow || (!narrowFinalize && tx.deployment === 'test-dao-fork' && tx.chainId === 31337)) && submittedHash && !batchId && !err.finished && (err.receiptUnverified || timedOut);
+      if (unverified) { target.dataset.unverified = 'true'; target.querySelector('.keeper-allowed')?.remove(); }
+      // Specific server refusals keep their own words; only the generic outage/refusal answer and the timeout are replaced.
+      const reason = rejected ? 'You declined the request in your wallet. Nothing was sent. You can try again.'
+        : unverified && (timedOut || err.code === 'unavailable') ? `Your wallet sent this transaction, but ${timedOut ? 'it is not confirmed yet' : 'Honey could not verify its receipt, so it may not have done what you approved'}. Do not approve it again. Check your wallet’s activity, then check confirmation again.`
+        : displayed;
       const step = target.querySelector('.proposal-sequence [aria-current=step]');
       if (step && !(batchId && err.finished)) step.dataset.state = transitionStep({state:step.dataset.state}, 'failed', {error:reason}).state;
       if (batchId && err.finished) {
@@ -1371,6 +1810,18 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       if (err.finished) { submittedHash = null; delete box.dataset.submitted;  }
       header.textContent = "Transaction needs attention";
       progress(reason, reason !== stoppedCopy);
+      if (unverified) { const small = caseSentRow(); if (small) { small.textContent = 'Sent · not verified'; const count = target.querySelector('.confirmation-count'); if (count) count.textContent = 'Already sent from your wallet · no new request'; } }
+      // A decline sent nothing: bring its reason into view above the sticky retry (scroll-padding keeps it clear); never resend.
+      if (rejected) requestAnimationFrame(() => { if (state.isConnected) state.scrollIntoView({block:'nearest'}); });
+      target.querySelector('.request-no-repeat')?.remove();
+      if (unverified && !/Do not approve it again\./.test(reason)) {
+        // A specific refusal keeps its own words; the no-repeat warning sits right under it.
+        const warning = document.createElement('p');
+        warning.className = 'note request-no-repeat';
+        warning.textContent = 'Your wallet already sent this transaction. Do not approve it again. Check your wallet’s activity, then check confirmation again.';
+        state.after(warning);
+      }
+      if (unverified) state.scrollIntoView?.({block:'nearest'});
       if (requestSequence) {
         cancel.disabled = false;
         cancel.textContent = 'Close';
@@ -1383,6 +1834,13 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
       }
       if (!submittedHash && (err.message === STALE_REFUSAL || previewGeneration !== walletGeneration)) {
         box.markStale(err.walletConnectEnded ? reason : undefined, err.message === STALE_REFUSAL ? requestWalletChange() : reason);
+      }
+      else if (requestLinkFlow && !submittedHash && !batchId && displayed === 'This request link has expired.') {
+        // Expired before anything was sent: hold, as on entry. Retrying cannot succeed; nothing was sent.
+        button.hidden = true;
+        target.querySelector('.request-notice')?.remove();
+        tx._signingContext?.showRequestNotice?.(target);
+        cancel.hidden = false; cancel.disabled = false; cancel.textContent = 'Close';
       }
       else {
         button.hidden = false;
@@ -1420,6 +1878,9 @@ function titleFor(id) {
 }
 const shareLabel = value => `${(value * 100).toFixed(1)}%`;
 const barPosition = value => Math.max(0, Math.min(100, value * 100));
+// An open proposal whose dispute ended against it. The proposal read holds both records, and neither is overridden: every place that names the
+// proposal's state on its page uses this one test, so the kicker, the status and the feed row cannot tell different stories.
+const recordsConflict = d => d?.data?.status === 'Active' && d?.court?.challengeState === 'Accepted';
 function proposalStatus(p, d, fallback) {
   if (fallback === 'Challenged' || d?.court?.challengeState === 'Disputed') return ['Challenged', 'Challenged'];
   if (p?.status === 'Paused') return ['Challenged', 'Paused'];
@@ -1597,16 +2058,28 @@ function wireNewProposal(postId, request, editedProposal) {
     form.elements.link.parentElement.hidden = form.elements.link.disabled = !external;
     form.elements.link.required = external;
   };
+  // Private Honey Dev cannot store hosted proposal posts: lead with the supported existing-post link.
+  if (isPrivateHoneyDev()) {
+    form.elements.source.value = 'external'; form.elements.source.onchange();
+    form.elements.source.options[0].hidden = form.elements.source.options[0].disabled = true;
+    form.elements.source.parentElement.hidden = true;
+    // A member with no post yet needs somewhere to write it: link the discussion composer, whose post page offers “Turn into a proposal”.
+    form.elements.link.insertAdjacentHTML('afterend', communityWrites
+      ? '<small id="proposal-link-help">No post yet? <a class="textlink" href="#/forum/new" data-proposal-write>Write it as a discussion</a> first, then choose “Turn into a proposal” on it. Or paste a link to an existing post.</small>'
+      : '<small id="proposal-link-help">To propose your own discussion, open it in the Feed and choose “Turn into a proposal”. Or paste a link to an existing post.</small>');
+  }
   if (postId) api(`forum?post=${encodeURIComponent(postId)}`).then(({rows}) => {
     const post = rows?.[0];
     if (!form.isConnected || !post || !walletConnected || post.agent || post.deleted || post.author.toLowerCase() !== account.toLowerCase()) return;
     form.elements.title.value = post.title.slice(0,160);
     form.elements.source.value = 'external'; form.elements.source.onchange();
     form.elements.link.value = (publicOrigin ?? location.origin) + '/' + forumIdHref(postId);
+    const help = form.querySelector('#proposal-link-help'); if (help) help.textContent = 'Linked to your discussion. The proposal will point to that post.';
   }).catch(() => {});
   if (request) {
     form.noValidate = true;
     form.elements.beneficiary.value = request.expectedAccount;
+    request.symbol = currentConfig?.pool?.symbol;
   }
   const prefill = request?.params ?? editedProposal;
   if (prefill) {
@@ -1616,7 +2089,7 @@ function wireNewProposal(postId, request, editedProposal) {
     form.elements.source.onchange();
     form.elements.link.value = prefill.link;
   }
-  if (!prefill && !postId && sessionAccount && walletConnected) api('proposal-draft').then(({draft}) => {
+  if (!prefill && !postId && !isPrivateHoneyDev() && sessionAccount && walletConnected) api('proposal-draft').then(({draft}) => {
     if (draft && form.isConnected && !form.elements.title.value && !form.elements.description.value && draft.author.toLowerCase() === account.toLowerCase()) {
       form.elements.title.value = draft.title;
       form.elements.description.value = draft.body;
@@ -1732,8 +2205,8 @@ function wireNewProposal(postId, request, editedProposal) {
         return;
       }
       output.replaceChildren();
-      const collateral = document.createElement('div'); collateral.className = 'support-preview'; const collateralRow = document.createElement('div'); const collateralLabel = document.createElement('span'); const collateralValue = document.createElement('b'); collateralLabel.textContent = 'Proposal deposit'; collateralValue.textContent = formatAmount(result.collateralRaw,collateralToken).text; collateralRow.append(collateralLabel,collateralValue); collateral.append(collateralRow); output.append(collateral);
-      if (result.reusedDeposit && completedSteps.length === 0) { const reused = document.createElement('p'); reused.textContent = 'Your deposit from an earlier proposal is reused'; output.append(reused); }
+      const collateral = document.createElement('div'); collateral.className = 'support-preview'; collateral.append(reviewRow('Proposal deposit', formatAmount(result.collateralRaw,collateralToken).text).row); output.append(collateral);
+      if (result.reusedDeposit && completedSteps.length === 0) { const reused = document.createElement('p'); reused.textContent = 'Existing Agreement stake covers this deposit.'; output.append(reused); }
       if (BigInt(result.collateralRaw) > 0n) { const risk = document.createElement('p'); risk.className = 'signing-risk'; risk.textContent = 'The deposit is held while the proposal is open and may be lost if it is challenged and Keepers rule against it.'; output.append(risk); }
       const stepText = item => {
         if (item.kind === 'conviction.addProposal') return 'Request ' + input.amount + ' ' + (input.stable ? 'stable tokens' : currentConfig.pool?.symbol || 'tokens') + ' for ' + short(input.beneficiary);
@@ -1769,7 +2242,8 @@ function wireNewProposal(postId, request, editedProposal) {
       if (requestSequence?.approval?.stopped) return;
       const count = document.createElement('p'); count.className = 'confirmation-count';
       const confirmations = batch ? 1 : result.sequence.length;
-      count.textContent = confirmations + ' wallet confirmation' + (confirmations === 1 ? '' : 's') + (completedSteps.length ? ' remaining' : '');
+      count.dataset.total = String(confirmations);
+      count.textContent = confirmations + ' wallet request' + (confirmations === 1 ? '' : 's') + (completedSteps.length ? ' remaining' : ' planned');
       output.append(count);
       const stepStatus = showSequence(output, steps, completedSteps.length, batch ? 'batch' : 'separate');
       if (funding && result.tx?._signingContext) {
@@ -1881,14 +2355,14 @@ function abstainMeter(d, selected = null) {
 }
 function supportControl(d, tucked = false) {
   const symbol = e(d.tokens?.support?.symbol || 'tokens'), id = d.id ?? (d.data?.reservedAbstain ? '1' : '');
-  return `<section class="panel support-panel"${tucked ? ' hidden' : ''}><h2><span data-support-title>Your support</span><span class="support-free" data-available></span></h2><form class="form" id="support-form" data-proposal-id="${e(id)}" data-current="${e(d.accountStakeRaw ?? '')}" data-status="${e(d.data?.status ?? '')}" data-projection="${e(JSON.stringify({display:d.display,convictionParameters:d.convictionParameters,data:d.data,tokens:d.tokens}))}" data-total="${e(d.data?.stakedTokens ?? '')}" data-decimals="${e(d.tokens?.support?.decimals ?? '')}" data-symbol="${symbol}"><button type="button" class="btn btn-quiet" data-retry-support hidden>Try again</button><label data-move-picker hidden>Move support from<select name="moveSource"></select></label><div class="support-input"><input name="amount" inputmode="decimal" aria-label="Your support amount" autocomplete="off" required disabled><span>${symbol}</span></div><input type="range" name="slider" min="0" max="10000" value="0" aria-label="Your support" disabled><div class="support-bounds"><span>0</span><button type="button" data-max disabled aria-label="Use the most you can"><span data-support-max></span><span data-support-max-unit></span></button></div><p class="support-error" data-support-error role="status" hidden></p><div class="support-rows" data-support-change></div><p class="note support-estimate" data-support-estimate hidden></p><button class="btn btn-primary" type="submit" disabled>Support</button><button type="button" class="btn btn-quiet" data-remove hidden>Withdraw all support</button><button type="button" class="btn btn-primary" data-connect hidden>Connect wallet</button><button type="button" class="btn btn-quiet" data-use-free hidden>Use free ${symbol} instead</button><p class="note" data-support-note></p>${supportWikiLink()}</form><div id="support-result"></div></section>`;
+  return `<section class="panel support-panel"${tucked ? ' hidden' : ''}><h2><span data-support-title>Your support</span><span class="support-free" data-available></span></h2><form class="form" id="support-form" data-proposal-id="${e(id)}" data-current="${e(d.accountStakeRaw ?? '')}" data-status="${e(d.data?.status ?? '')}" data-projection="${e(JSON.stringify({display:d.display,convictionParameters:d.convictionParameters,data:d.data,tokens:d.tokens}))}" data-total="${e(d.data?.stakedTokens ?? '')}" data-decimals="${e(d.tokens?.support?.decimals ?? '')}" data-symbol="${symbol}"><button type="button" class="btn btn-quiet" data-retry-support hidden>Retry balance check</button><label data-move-picker hidden>Move support from<select name="moveSource"></select></label><div class="support-input"><input name="amount" inputmode="decimal" aria-label="Your support amount" autocomplete="off" required disabled><span>${symbol}</span></div><input type="range" name="slider" min="0" max="10000" value="0" aria-label="Your support" disabled><div class="support-bounds"><span>0</span><button type="button" data-max disabled aria-label="Use the most you can"><span data-support-max></span><span data-support-max-unit></span></button></div><p class="support-error" data-support-error role="status" hidden></p><div class="support-rows" data-support-change></div><p class="note support-estimate" data-support-estimate hidden></p><button class="btn btn-primary" type="submit" disabled>Support</button><button type="button" class="btn btn-quiet" data-remove hidden>Withdraw all support</button><button type="button" class="btn btn-primary" data-connect hidden>Connect wallet</button><button type="button" class="btn btn-quiet" data-use-free hidden>Use free ${symbol} instead</button><p class="note" data-support-note></p>${supportWikiLink()}</form><div id="support-result"></div></section>`;
 }
 const cancelTitle = 'Cancel proposal';
 const cancelCopy = "Your proposal closes and can't get more support. Your collateral is released. Supporters can withdraw their support afterwards.";
 const cancelUnavailable = 'Only the wallet that submitted an open proposal can cancel it.';
 
 async function detail(id, supplied, request) {
-  let d; try { d = await api("proposals/" + encodeURIComponent(id) + (walletConnected ? `?account=${encodeURIComponent(account)}` : "")); } catch { const known = list.find(row => row.id === id)?.title; return `${journeyCrumbs}<div class="d-head journey-head"><div class="d-title"><div class="line1"><span class="meta">Proposal #${e(id)}</span></div><h1>${known ? e(known) : `Proposal #${e(id)}: details unavailable`}</h1>${known ? '' : "<p>This proposal can't be read on this DAO.</p>"}</div></div><div class="d-grid journey-grid"><div class="col">${card('Support', `<div class="cv-display unread"><div class="status-top"><span class="pct">–</span><span class="of">Support figures unavailable</span></div><div class="cv-track"></div><div class="cv-scale"><span>0%</span><span>6%</span></div></div>${journeyStats(null,'not available')}${supportWikiLink()}`)}</div><aside class="rail"><section class="panel support-panel"><h2>Your support</h2><button type="button" class="btn btn-primary" data-retry-proposal>Try again</button></section></aside></div>`; }
+  let d; try { d = await api("proposals/" + encodeURIComponent(id) + (walletConnected ? `?account=${encodeURIComponent(account)}` : "")); } catch { const known = list.find(row => row.id === id)?.title; return `${journeyCrumbs}<div class="d-head journey-head"><div class="d-title"><div class="line1"><span class="meta">Proposal #${e(id)}</span></div><h1>${known ? e(known) : `Proposal #${e(id)}: details unavailable`}</h1>${known ? '' : "<p>This proposal can't be read on this DAO.</p>"}</div></div><div class="d-grid journey-grid"><div class="col">${card('Status unavailable', '<p class="proposal-unread">Nothing about this proposal could be read, so its status, request and support are not shown.</p>')}</div><aside class="rail"><section class="panel support-panel proposal-retry"><button type="button" class="btn btn-primary" data-retry-proposal>Try again</button></section></aside></div>`; }
   const p = d.data;
   if (p.reservedAbstain) {
     if (id !== '1') return `<nav class="crumbs"><a href="#/">Proposals</a></nav><h1>Abstain unavailable</h1><p>This reserved option is not supported on this deployment.</p>`;
@@ -1901,14 +2375,18 @@ async function detail(id, supplied, request) {
   const isSignal = signaling(p);
   const requested = formatAmount(p.requestedAmount, d.tokens?.requested).text;
   const [label, state] = proposalStatus(p, d, p.status);
-  const status = {label:label || 'Unavailable', tone:{Cancelled:'t-rose', Executed:'t-green', Challenged:'t-amber', Paused:'t-amber'}[state]};
+  const conflict = recordsConflict(d);
+  // In a conflict the kicker keeps the proposal's own status and says whose record it is.
+  const status = {label:conflict ? `Proposal record: ${label}` : label || 'Unavailable', tone:conflict ? 't-amber' : {Cancelled:'t-rose', Executed:'t-green', Challenged:'t-amber', Paused:'t-amber'}[state]};
   const closed = ['Cancelled','Executed'].includes(p.status);
   const disputeOutcome = {
     Accepted:'Dispute resolved: the proposal was rejected.',
     Rejected:'Dispute resolved: the proposal stands.',
     Voided:'Dispute voided: the proposal stands.',
   }[d.court?.challengeState];
-  const summary = proposalStatusCard(d, isSignal, state, requested, closed ? disputeOutcome : undefined);
+  const challenge = d.court?.challengeState, inDispute = ['Disputed', 'Accepted', 'Rejected', 'Voided'].includes(challenge);
+  const caseLink = inDispute ? `<a class="textlink" href="#/case/${e(id)}">${challenge === 'Disputed' ? 'View dispute' : 'Read the dispute'}${/^\d+$/.test(d.court.coreDispute || '') ? ` · Case #${e(d.court.coreDispute)}` : ''}</a>` : '';
+  const summary = proposalStatusCard(d, isSignal, label ? state : undefined, requested, {waiting:challenge === 'Waiting', open:challenge === 'Disputed', conflict, outcome:disputeOutcome, link:caseLink || (challenge === 'Waiting' ? challengeResponseLink(d) : ''), challenger:challenge === 'Waiting' ? (d.court.challenger ?? null) : undefined});
   const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
   const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
   const cancelRequest = request?.action === 'conviction.cancel';
@@ -1916,12 +2394,11 @@ async function detail(id, supplied, request) {
     signingAllowed && walletConnected && BigInt(id) !== 1n && p.status === 'Active' &&
     p.submitter?.toLowerCase() === account.toLowerCase();
   const canWithdraw = walletConnected && wholeAmount(d.accountStakeRaw) && BigInt(d.accountStakeRaw) > 0n;
+  if (request) request.symbol = d.tokens?.support?.symbol;
   const control = request ? requestActionControl(request, d.tokens?.support?.symbol)
     : signingAllowed && !d.creationOnly && (!closed || canWithdraw) ? supportControl({...d,id}, canCarry) : '';
   const cancel = canCancel || cancelRequest ? `<section class="panel cancel-panel" id="cancel-result" hidden><div id="cancel-preview"></div><button type="button" class="text-action" data-keep-proposal>Keep proposal</button></section>` : '';
-  const dispute = d.court?.challengeState === 'Waiting' ? 'Waiting for the proposer to respond.' : !closed && disputeOutcome;
-  const action = d.court?.challengeState === 'Disputed' ? `<a class="textlink" href="#/case/${e(id)}">View dispute</a>`
-    : (signingAllowed || network === 'offline') && p.status === 'Active' && d.court?.challengeState === 'Unchallenged' ? `<a class="textlink" href="#/challenge/${e(id)}">Challenge</a>` : dispute ? e(dispute) : '';
+  const action = !inDispute && (signingAllowed || network === 'offline') && p.status === 'Active' && challenge === 'Unchallenged' ? `<a class="textlink" href="#/challenge/${e(id)}">Challenge</a>` : '';
   const side = summary + carry + control + cancel + '<section class="journey-where" data-journey-where></section>' + (action ? `<p>${action}</p>` : '');
   if (!d.metadata?.title && !list.length) list = (await api('proposals').catch(() => null))?.rows || [];
   const title = d.metadata?.title || titleFor(id);
@@ -2024,6 +2501,8 @@ function wireGovernance(id) {
     };
     const update = () => {
       journeySteps.delete(form); revision++; output.replaceChildren();
+      // Display only: lets the amount text shrink to stay whole in the card (value is untouched).
+      number.style.setProperty('--chars', String(Math.max(number.value.length, 8)));
       const value = unit && parse(number.value);
       const known = value !== null && value !== undefined && current !== undefined;
       const over = known && maximum !== undefined && value > maximum;
@@ -2043,7 +2522,7 @@ function wireGovernance(id) {
         errorLine.textContent = !over ? '' : moveSource ? `Only ${amountText(maximum)} is there to move. Lower the amount.` : `You have ${amountText(maximum - current)} free. Lower the amount${moveRows.length ? ', or move support here from another proposal' : ''}.`;
         removeButton.hidden = current === 0n || !!moveSource || (!closedStatus && known && value === 0n);
         noteLine.textContent = closedStatus ? (current === 0n ? '' : form.dataset.status === 'Cancelled' ? 'Withdraw this support to use it elsewhere.' : 'This support is freed when you support another proposal, or you can withdraw it now.')
-          : moveSource ? 'Two wallet confirmations: lower support there, then add it here.'
+          : moveSource ? 'Two steps, each a separate transaction: lower support there, then add it here.'
           : 'Tokens stay in your wallet.';
       }
       if (known && maximum !== undefined) { slider.value = maximum ? String((over ? maximum : value) * 10000n / maximum) : '0'; }
@@ -2055,11 +2534,10 @@ function wireGovernance(id) {
       titleLine.textContent = moveSource ? 'Move support here' : 'Your support';
       availableLabel.textContent = moveSource ? `from ${nameFor(moveSource.proposalId)}` : closedStatus || maximum === undefined ? '' : `${amountText(maximum - current)} free`;
       availableLabel.title = moveSource || closedStatus || maximum === undefined ? '' : `${decimal(maximum - current)} ${symbol} free to use here`;
-      if (maximum !== undefined) { maxLabel.textContent = pretty(maximum); maxLabel.title = `${decimal(maximum)} ${symbol}`; maxUnit.textContent = moveSource ? ' there' : ' free'; }
+      if (maximum !== undefined) { const total = !moveSource && current !== undefined && current > 0n; maxLabel.textContent = pretty(maximum); maxLabel.title = total ? `${decimal(maximum)} ${symbol} at most in total: your current support plus what is free` : `${decimal(maximum)} ${symbol}`; maxUnit.textContent = moveSource ? ' there' : total ? ' max total' : ' free'; }
       freeButton.hidden = !moveSource;
     };
     removeButton.onclick = () => { if (moveSource) freeButton.click(); number.value = '0'; update(); if (closedStatus) form.requestSubmit(); };
-    form.querySelector('[data-retry-support]').onclick = () => render();
     form.querySelector('[data-connect]').onclick = () => document.querySelector('#wallet-connect')?.click();
     number.addEventListener('input',update);
     slider.addEventListener('input',() => { if (maximum === undefined) return; number.value = decimal(maximum * BigInt(slider.value) / 10000n); update(); });
@@ -2068,9 +2546,14 @@ function wireGovernance(id) {
     if (toggle) toggle.onclick = () => { const panel = form.closest('.panel'); panel.hidden = !panel.hidden; toggle.setAttribute('aria-expanded', String(!panel.hidden)); if (!panel.hidden) number.focus(); };
     if (walletConnected && unit && /^\d+$/.test(currentText)) {
       current = BigInt(currentText); number.value = decimal(current); if (closedStatus) { removeButton.textContent = `Withdraw ${amountText(current)}`; removeButton.className = 'btn btn-primary'; } availableLabel.textContent = 'Reading your balance'; update();
-      const actor = account;
-      api('support-summary?account=' + encodeURIComponent(actor)).then(summary => {
-        if (!form.isConnected || actor !== account) return;
+      const actor = account, actorChain = walletChain, actorRoute = location.hash;
+      // Only this form's balance read is repeated on retry: the rest of the page (including a verified
+      // receipt notice and its manual BB instruction) stays as it is. A result is dropped if the page,
+      // account, wallet chain or route changed while it was pending.
+      const summaryCurrent = () => form.isConnected && actor === account && walletConnected && actorChain === walletChain && actorRoute === location.hash;
+      let summaryPending = false;
+      const loadSummary = () => { summaryPending = true; return api('support-summary?account=' + encodeURIComponent(actor)).then(summary => {
+        if (!summaryCurrent()) return;
         if (!/^\d+$/.test(String(summary.unallocatedRaw ?? '')) || summary.token?.decimals !== decimals || summary.token?.symbol !== symbol) throw Error('Available balance is unavailable.');
         available = BigInt(summary.unallocatedRaw);
         reusableRows = (summary.proposals || []).some(row => row.status === 'Unknown') ? [] : (summary.proposals || []).filter(row => row.proposalId !== id && ['Executed','Cancelled'].includes(row.status) && /^\d+$/.test(String(row.stakeRaw)));
@@ -2098,7 +2581,15 @@ function wireGovernance(id) {
         if (/^\d+$/.test(String(summary.totalStakeRaw)) && /^\d+$/.test(String(summary.walletBalanceRaw))) summaryObservation = {totalStakeRaw:summary.totalStakeRaw,walletBalanceRaw:summary.walletBalanceRaw,token:summary.token,proposals:summary.proposals};
         showLimits();
         number.disabled = slider.disabled = form.querySelector('[data-max]').disabled = false; update();
-      }).catch(() => { if (form.isConnected) { availableLabel.textContent = ''; noteLine.textContent = 'Your balance could not be read.'; form.querySelector('[data-retry-support]').hidden = false; } });
+      }).catch(() => { if (summaryCurrent()) { availableLabel.textContent = ''; noteLine.textContent = 'Your balance could not be read.'; form.querySelector('[data-retry-support]').hidden = false; } })
+        .finally(() => { summaryPending = false; }); };
+      form.querySelector('[data-retry-support]').onclick = event => {
+        if (summaryPending) return;
+        if (!summaryCurrent()) { render(); return; }
+        event.currentTarget.hidden = true; noteLine.textContent = ''; availableLabel.textContent = 'Reading your balance';
+        loadSummary();
+      };
+      loadSummary();
     } else { form.querySelector('[data-connect]').hidden = walletConnected; noteLine.textContent = walletConnected ? 'Your support could not be read. Reload to try again.' : ''; }
     form.addEventListener("submit", async ev => {
       ev.preventDefault(); const version = ++revision; const actor = account; output.textContent = "Checking details…";
@@ -2120,7 +2611,7 @@ function wireGovernance(id) {
             done.append(doneHeading,doneText); output.append(done);
             const box = document.createElement('div'); box.className = 'support-preview';
             const sourceNow = fresh.proposals?.find(row => row.proposalId === sourceId);
-            if (sourceNow && /^\d+$/.test(String(sourceNow.stakeRaw))) { const row=document.createElement('div'), name=document.createElement('span'), value=document.createElement('b'); name.textContent='Your support for ' + titleFor(sourceId); value.textContent=`${pretty(BigInt(sourceNow.stakeRaw))}, done`; row.append(name,value); box.append(row); }
+            if (sourceNow && /^\d+$/.test(String(sourceNow.stakeRaw))) box.append(reviewRow('Your support for ' + titleFor(sourceId), `${pretty(BigInt(sourceNow.stakeRaw))}, done`).row);
             for (const [label, before, after] of [...(next.support ? [['Your support for this proposal',BigInt(next.support.accountBeforeRaw),BigInt(next.support.accountAfterRaw)],['All support behind this proposal',BigInt(next.support.totalBeforeRaw),BigInt(next.support.totalAfterRaw)]] : []),...(/^\d+$/.test(String(fresh.unallocatedRaw)) && BigInt(fresh.unallocatedRaw) >= selected ? [['Free to use elsewhere',BigInt(fresh.unallocatedRaw),BigInt(fresh.unallocatedRaw) - selected]] : [])]) { const row = document.createElement('div'), name = document.createElement('span'), value = document.createElement('b'); name.textContent = label; value.textContent = `${pretty(before)} → ${pretty(after)}`; row.append(name,value); box.append(row); }
             output.append(box,moveNote());
             if (next.tx?._signingContext) next.tx._signingContext.observation = {path:'support-summary?account=' + encodeURIComponent(actor),value:{totalStakeRaw:fresh.totalStakeRaw,walletBalanceRaw:fresh.walletBalanceRaw,token:fresh.token,proposals:fresh.proposals},select:value => ({totalStakeRaw:value.totalStakeRaw,walletBalanceRaw:value.walletBalanceRaw,token:value.token,proposals:value.proposals})};
@@ -2131,7 +2622,7 @@ function wireGovernance(id) {
           if (!form.isConnected || version !== revision || actor !== account) return;
           output.replaceChildren();
           const box = document.createElement('div'); box.className = 'support-preview';
-          for (const [label,before,after] of [['Your support for ' + titleFor(sourceId),BigInt(source.stakeRaw),BigInt(source.stakeRaw) - selected],['Your support for this proposal',current,current + selected],...(/^\d+$/.test(form.dataset.total) ? [['All support behind this proposal',BigInt(form.dataset.total),BigInt(form.dataset.total) + selected]] : []),...(summaryObservation ? [['Free to use elsewhere',available,available]] : [])]) { const row = document.createElement('div'), name = document.createElement('span'), value = document.createElement('b'); name.textContent = label; value.textContent = before === after ? `${pretty(before)}, unchanged` : `${pretty(before)} → ${pretty(after)}`; row.append(name,value); box.append(row); }
+          for (const [label,before,after] of [['Your support for ' + titleFor(sourceId),BigInt(source.stakeRaw),BigInt(source.stakeRaw) - selected],['Your support for this proposal',current,current + selected],...(/^\d+$/.test(form.dataset.total) ? [['All support behind this proposal',BigInt(form.dataset.total),BigInt(form.dataset.total) + selected]] : []),...(summaryObservation ? [['Free to use elsewhere',available,available]] : [])]) box.append(reviewRow(label, before === after ? `${pretty(before)}, unchanged` : `${pretty(before)} → ${pretty(after)}`).row);
           output.append(box,moveNote());
           if (summaryObservation && first.tx?._signingContext) first.tx._signingContext.observation = {path:'support-summary?account=' + encodeURIComponent(actor),value:summaryObservation,select:value => ({totalStakeRaw:value.totalStakeRaw,walletBalanceRaw:value.walletBalanceRaw,token:value.token,proposals:value.proposals})};
           const restartMove = async () => { dismissSigningPanel(transactionPanel); transactionPanel.hidden = true; await render(); const notice = document.createElement('p'); notice.className = 'notice'; notice.setAttribute('role','status'); notice.textContent = 'Your support changed. Review the move again before confirming.'; main.prepend(notice); };
@@ -2154,8 +2645,7 @@ function wireGovernance(id) {
             const compact = value => value.text.endsWith(` ${symbol}`) ? value.text.slice(0, -symbol.length - 1) : value.text;
             const box = document.createElement('div'); box.className = 'support-preview';
             for (const [label, left, right] of [[id === '1' ? 'Your Abstain' : 'Your support for this proposal', before, after], [id === '1' ? "Everyone's Abstain" : 'All support behind this proposal', totalBefore, totalAfter]]) {
-              const row = document.createElement('div'), name = document.createElement('span'), value = document.createElement('b');
-              name.textContent = label; value.textContent = `${compact(left)} → ${compact(right)} ${symbol}`; row.append(name, value); box.append(row);
+              box.append(reviewRow(label, `${compact(left)} → ${compact(right)} ${symbol}`).row);
             }
             if (summaryObservation) {
               const allBefore = BigInt(summaryObservation.totalStakeRaw), change = selected - current;
@@ -2241,8 +2731,8 @@ async function voteDetail(id, supplied, request) {
   const ownVote = hasVoted ? `You voted ${state}${hasPower ? ` with ${e(power.text)}` : ''}.` : state === 'Not voted' ? 'You did not vote.' : '';
   const execute = row.status === 'Passed';
   const voteTitle = execute ? 'Carry it out' : hasVoted ? `You voted ${state}` : walletConnected && closed && state === 'Not voted' ? 'You did not vote' : 'Your vote';
-  const voteBody = network === 'deployment' && !signingAllowed ? '<p>On-chain wallet actions are unavailable for this deployment.</p>' : execute
-    ? `${vote.canExecute && row.executionScript ? `<p>This takes one wallet confirmation. It does not use or move your ${e(symbol)}.</p><form class="form" id="decision-execute-form"><input type="hidden" name="script" value="${e(row.executionScript)}"><button class="btn btn-primary">Carry out decision</button></form>` : '<p>This decision cannot be carried out yet. Its short wait may still be running, or what it runs could not be checked.</p>'}<div id="decision-execute-result" role="status"></div>${walletConnected && ownVote ? `<p class="note">${ownVote}</p>` : ''}`
+  const voteBody = network === 'deployment' && !signingAllowed ? `<p>${signingChecked ? 'Wallet actions on this decision are unavailable here.' : 'Whether wallet actions on this decision are available here could not be checked.'}</p>` : execute
+    ? `${vote.canExecute && row.executionScript ? `<p>This is one transaction. It does not use or move your ${e(symbol)}.</p><form class="form" id="decision-execute-form"><input type="hidden" name="script" value="${e(row.executionScript)}"><button class="btn btn-primary">Carry out decision</button></form>` : '<p>This decision cannot be carried out yet. Its short wait may still be running, or what it runs could not be checked.</p>'}<div id="decision-execute-result" role="status"></div>${walletConnected && ownVote ? `<p class="note">${ownVote}</p>` : ''}`
     : !walletConnected ? '<p class="note">Connect your wallet to vote.</p><button class="btn btn-quiet" data-connect-wallet>Connect wallet</button>'
     : hasVoted ? `${voted}${voteForm}`
     : closed ? (state === 'Not voted' ? '<p>Voting has closed.</p>' : '')
@@ -2281,21 +2771,46 @@ function wireActivityChallenges() {
         const clear = result.step === 'clear';
         const approval = result.tx.display.amounts.find(item => item.label === 'Exact approval');
         const label = quote.approvalReady ? (clear ? 'Clear existing allowance' : `Approve ${approval.value}`) : open;
+        // private 31337 Open Dispute review says what is approved, for which item, and what stopping leaves behind. Confirmed quote, intent and transaction values only.
+        if (result.tx.deployment === 'test-dao-fork' && result.tx.chainId === 31337) {
+          const tx = result.tx, approving = Boolean(quote.approvalReady), token = tx._signingContext.response?.walletBalance?.token;
+          const subject = /^\d+$/.test(String(id)) ? `${kind === 'votes' ? 'Decision' : 'Proposal'} #${id}` : null;
+          const spender = approving && tx.intent?.kind === 'token.approve' && tx.intent.funding === 'agreement.collateral' && /^0x095ea7b3(?:00){12}[0-9a-f]{40}[0-9a-f]{64}$/i.test(tx.data || '') ? `0x${tx.data.slice(34,74)}` : null;
+          const destination = !approving && tx.contract === 'Agreement' && tx.intent?.kind === 'agreement.dispute' && /^0x[0-9a-f]{40}$/i.test(tx.to || '') ? tx.to : null;
+          const allowance = token && /^\d+$/.test(String(quote.allowanceRaw ?? '')) ? formatExactAmount(String(quote.allowanceRaw),token).text : null;
+          const rows = [];
+          if (subject) rows.push(['Dispute on',subject]);
+          if (spender) rows.push(['Spender · Agreement',spender,undefined,'escalation-address']);
+          if (destination) rows.push(['Contract · Agreement',destination,undefined,'escalation-address']);
+          if (allowance) rows.push(['Current approval',allowance]);
+          const item = subject || 'this item', cost = fee || 'the fee';
+          const note = !approving ? `Opens the dispute on ${item} and pays the ${fee ? `${fee} ` : ''}Disputes fee if the transaction succeeds. If you stop now, no dispute is opened and no fee is paid. Any approval already given to the Agreement stays in place.`
+            : clear ? `Resets your ${allowance && BigInt(quote.allowanceRaw) > 0n ? `current ${allowance}` : 'existing'} approval for the Agreement to 0, so the next step can approve exactly ${cost}. This does not pay the fee or open the dispute. If you stop after this step, the approval stays at 0.`
+            : `Lets the Agreement take up to ${approval.value} from this wallet for the Disputes fee. Approving does not pay the fee or open the dispute. If you stop after this step, this permission stays in place.`;
+          tx._signingContext.escalationReview = {rows,note};
+        }
         output.replaceChildren();
         await signStep(container, output, result.tx, label, () => container.querySelector('[data-dispute]').click(),
           quote.approvalReady ? [...(clear ? ['Approve fee'] : []), open] : []);
       } catch (error) { if (container.isConnected) output.textContent = displayError(error); }
     });
-    const form = container.querySelector('[data-evidence]'); let revision = 0;
-    form?.addEventListener('input', () => {revision++; output.replaceChildren();});
+    const form = container.querySelector('[data-evidence]'); let revision = 0, reviewed = null;
+    // The review is shown in the shared confirmation panel, so an edit withdraws that exact review too while it is still only awaiting consent.
+    form?.addEventListener('input', () => {
+      revision++; output.replaceChildren();
+      const panel = activeSigningPanel;
+      if (reviewed?.isConnected && panel?.contains(reviewed) && !signingPending() && panel.querySelector('[data-confirm-action]:not(:disabled):not([hidden])')) { dismissSigningPanel(panel); if (panel === transactionPanel) transactionPanel.hidden = true; else panel.replaceChildren(); }
+      reviewed = null;
+    });
     form?.addEventListener('submit', async event => {
       event.preventDefault(); const version = ++revision; output.textContent = 'Checking details…';
       try {
         const kind = container.dataset.challengeKind, id = container.dataset.challengeId;
-        const input = {kind,id,account:actor,reference:form.elements.reference.value};
+        const input = Object.freeze({kind,id,account:actor,reference:form.elements.reference.value});
         const result = await api('preview/evidence',input);
         if (!container.isConnected || actor !== account || version !== revision) return;
-        output.replaceChildren(); attachSigning(output,result.tx,'Submit evidence',() => form.requestSubmit());
+        Object.defineProperty(result.tx,'_evidenceReview',{value:verifiedEvidence(result,input)});
+          output.replaceChildren(); attachSigning(output,result.tx,'Submit evidence',() => form.requestSubmit()); reviewed = activeSigningPanel?.querySelector('[data-evidence-reference]') ?? null;
       } catch (error) { if (container.isConnected && version === revision) output.textContent = displayError(error); }
     });
   });
@@ -2332,7 +2847,7 @@ function wireRetrieve() {
 function decisionReview(output, result, observed, path, supports) {
   const v = observed.data, old = v.voter?.state, power = /^\d+$/.test(String(observed.power)) ? BigInt(observed.power) : null;
   const rows = [];
-  if (['Absent','Yea','Nay'].includes(old)) rows.push(['Your vote',old === 'Yea' ? 'Yes' : old === 'Nay' ? 'No' : 'Not voted',supports ? 'Yes' : 'No']);
+  if (['Absent','Yea','Nay'].includes(old)) rows.push(['Vote recorded for this account',old === 'Yea' ? 'Yes' : old === 'Nay' ? 'No' : 'None',supports ? 'Yes' : 'No',true]);
   if (power !== null && ['Absent','Yea','Nay'].includes(old) && /^\d+$/.test(String(v.yea)) && /^\d+$/.test(String(v.nay))) {
     const yea = BigInt(v.yea), nay = BigInt(v.nay), yesAfter = yea - (old === 'Yea' ? power : 0n) + (supports ? power : 0n), noAfter = nay - (old === 'Nay' ? power : 0n) + (!supports ? power : 0n);
     if (yesAfter >= 0n && noAfter >= 0n) rows.push(['Yes',formatAmount(String(yea),observed.token).text,formatAmount(String(yesAfter),observed.token).text],['No',formatAmount(String(nay),observed.token).text,formatAmount(String(noAfter),observed.token).text]);
@@ -2523,6 +3038,9 @@ const keeperWikiLink = wrapper => {
   return wrapper === 'section' ? `<section>${link}</section>` : `<p class="note">${link}</p>`;
 };
 const keeperLoss = held => journeyCallout('amber', `${held} at risk per seat`, 'Missing a ruling or ruling against the final result costs the held stake. If you miss a ruling or fall below the minimum after a loss, your available stake returns to your wallet and you stop being a Keeper.');
+// This app's signing check answered that rulings are not taken here. A failed check is not a refusal and says nothing.
+const keeperRulingOffHere = () => network === 'deployment' && signingChecked && !signingAllowed;
+const keeperOffHereStatus = ['Ruling due, can’t rule here', 'rose'];
 function keeperStakeForm(group, active, changing) {
   const { standing, minimumStakeRaw, token } = group;
   const minimum = keeperInput(minimumStakeRaw);
@@ -2577,7 +3095,7 @@ function wireKeeperAmount(form) {
       increases && group.hiddenVotes !== false ? 'Changing Keeper stake is unavailable.' : increases && !standing.eligible ? 'Get verified before increasing your stake.' : `Enter at least ${fmt(minimum)} or withdraw all.` :
       increases ? 'Approve the exact increase, then stake it.' :
       wantExit && held > 0n ? 'Collect any remaining held stake after settlement.' : '';
-    form.querySelector('[data-stake-note]').textContent = [message, valid && !group.stakingOpen ? 'The change waits until the draw ends.' : ''].filter(Boolean).join(' ');
+    form.querySelector('[data-stake-note]').textContent = [message, valid && !group.stakingOpen ? increases && isPrivateHoneyDev() ? 'After the draw, someone must apply the increase before it counts.' : 'The change waits until the draw ends.' : ''].filter(Boolean).join(' ');
   };
   form.addEventListener('input', paint);
   for (const button of form.querySelectorAll('[data-stake-value]')) button.addEventListener('click', () => {
@@ -2603,46 +3121,54 @@ async function keeperStanding() {
   const pending = standing?.queuedStakeRaw?.at(-1);
   const wait = pending !== undefined;
   const canSign = actor && signingAllowed && deploymentValidated;
-  const status = needsRuling ? (needsRuling.status === 'unavailable' ? ['Cannot rule here', 'rose'] : ['Ruling needed', 'amber']) : staked ? ['Keeper', 'green'] : wait ? ['Stake waiting'] : ['Not a Keeper yet'];
+  const status = needsRuling ? (needsRuling.status === 'unavailable' ? ['Cannot rule here', 'rose'] : keeperRulingOffHere() ? keeperOffHereStatus : ['Ruling needed', 'amber']) : staked ? ['Keeper', 'green'] : wait ? ['Stake waiting'] : isPrivateHoneyDev() && !active && BigInt(standing?.collectRaw || '0') > 0n ? ['No active stake'] : ['Not a Keeper yet'];
   const canApply = canSign && group.stakingOpen && BigInt(group.waitingChanges) > 0n;
-  const queueButton = canApply ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="apply-waiting">Make the change now</button><div id="keeper-queue-result" role="status"></div>' : '';
+  // Reopening staking is its own reviewed action; applying a waiting change stays separate.
+  const canReopen = canSign && group.stakingOpen === false && group.reopen?.available === true && group.reopen.action === 'reopen-staking' && Number(group.reopen.phase) === 2 && String(group.reopen.disputesWithoutJurors) === '0';
+  const queueButton = canApply ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="apply-waiting">Make the change now</button><div id="keeper-queue-result" role="status"></div>'
+    : canReopen ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="reopen-staking">Review reopening</button><div id="keeper-queue-result" role="status"></div>' : '';
   const waitTitle = wait ? staked ? `Your change to ${fmt(pending)}` : `Your stake of ${fmt(pending)}` : 'Waiting stake changes';
-  const waitBanner = wait || canApply ? journeyCallout('amber', `${waitTitle} ${group.stakingOpen ? 'can be made now' : 'is waiting'}`,
+  const waitBanner = wait || canApply || canReopen ? journeyCallout('amber',
+    !wait && canReopen ? 'Staking is closed for the court' : `${waitTitle} ${group.stakingOpen ? 'can be made now' : 'is waiting'}`,
     group.stakingOpen ? '' :
-    BigInt(pending) > BigInt(standing.stakeRaw) ? 'Keep the tokens and allowance available until the draw ends.' :
+    canReopen ? (wait ? 'Staking is closed for the whole court. Reopening it does not make this change.' : 'All open cases have Keepers drawn. Anyone can reopen staking for the whole court.') :
+    BigInt(pending) > BigInt(standing.stakeRaw) ? isPrivateHoneyDev() ? 'This increase doesn’t count yet. Anyone can apply it after the draw. Keep enough tokens and allowance available until then.' : 'Keep the tokens and allowance available until the draw ends.' :
     `You can still be drawn with ${fmt(standing.stakeRaw)} until the change is made.`, queueButton) : '';
   const collect = canSign && BigInt(standing.collectRaw) > 0n ? `<button class="btn btn-quiet keeper-step-action" type="button" data-keeper-action="collect">Collect ${e(fmt(standing.collectRaw))}</button><div id="keeper-collect-result" role="status"></div>` : '';
   const changing = staked && location.hash === '#/disputes/change-stake';
   const changeForm = canSign && changing ? keeperStakeForm(group, active, true) : '';
   const changeLink = canSign && staked && !changing ? '<a class="keeper-text-link" href="#/disputes/change-stake">Change your stake</a>' : '';
-  const blocked = hiddenVotes !== false ? journeyCallout('rose', 'Keeper stake is unavailable', hiddenVotes === true ? 'Cases here use hidden rulings you cannot cast from this app.' : 'Try again to check whether cases use hidden rulings.') : '';
+  const blocked = hiddenVotes !== false ? journeyCallout('rose', isPrivateHoneyDev() ? 'New or increased Keeper stake is unavailable' : 'Keeper stake is unavailable', hiddenVotes === true ? 'Cases here use hidden rulings you cannot cast from this app.' : 'Try again to check whether cases use hidden rulings.') : '';
   const noWallet = !actor ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-connect>Connect wallet</button>' : '';
   const stakeForm = !staked && eligible && !wait && hiddenVotes === false && canSign ? keeperStakeForm(group, active, false) : '';
-  const deadline = needsRuling && keeperDate(needsRuling.deadline);
+  const deadline = needsRuling && utcSecondsDate(needsRuling.deadline);
   const caseButton = active && ['ruling-needed', 'unavailable', 'appeal', 'ready-to-settle', 'ruled'].includes(active.status) ?
     `<a class="btn btn-primary keeper-step-action" href="${keeperCaseHref(active)}">Open ${e(keeperCaseName(active))}</a>` : '';
   const nextStep = needsRuling
-    ? `${needsRuling.status === 'unavailable' ? 'Check' : 'Read the evidence and rule on'} ${keeperCaseName(needsRuling)}`
-    : active?.status === 'ready-to-settle' ? `Settle ${keeperCaseName(active)}`
+    ? needsRuling.status !== 'unavailable' && keeperRulingOffHere() ? `Your ruling is due on ${keeperCaseName(needsRuling)}, but you can’t rule here` : `${needsRuling.status === 'unavailable' ? 'Check' : 'Read the evidence and rule on'} ${keeperCaseName(needsRuling)}`
+    : active?.status === 'ready-to-settle' ? `${keeperCaseName(active)} is ready to settle`
     : active?.status === 'appeal' ? `Follow the appeal window for ${keeperCaseName(active)}`
     : active?.status === 'ruled' ? `Wait for voting to close on ${keeperCaseName(active)}`
     : active ? `Wait for voting to open on ${keeperCaseName(active)}`
     : assignments?.coverage === 'partial' || !assignments ? 'Check your cases for assignments'
     : 'Wait to be drawn for a case';
-  const duties = staked ? `<ol class="keeper-steps">${keeperStep(null, 'current', nextStep, '', deadline ? `Voting can close by ${deadline}` : '', caseButton)}</ol>${changeForm}` :
+  // This app answered that it does not take stakes or rulings here (a checked refusal, not a failed read). Says nothing about the court or other wallet actions.
+  const readOnly = network === 'deployment' && signingChecked && !signingAllowed && !staked;
+  const readOnlyNote = readOnly ? `<div class="keeper-closed">${journeyCallout('neutral', 'You can read cases here, but can’t stake or rule', 'Open a dispute to read its evidence. No wallet is needed.')}</div>` : '';
+  const duties = staked ? `<ol class="keeper-steps">${keeperStep(null, 'current', nextStep, '', deadline ? `Voting can be closed after ${deadline}, or sooner once every seat has voted` : '', caseButton)}</ol>${changeForm}` :
     `<ol class="keeper-steps">
-      ${keeperStep(1, eligible ? 'done' : 'current', eligible ? 'You are a verified member' : 'Become a verified member', '', '', actor && !eligible ? `<a class="keeper-text-link" href="#/u/${e(actor)}/attest">Get verified</a>` : noWallet)}
-      ${keeperStep(2, eligible ? 'current' : 'ahead', `Stake ${token.symbol}`, '', '', stakeForm)}
-      ${keeperStep(3, 'ahead', 'Wait to be drawn for a case', '', '')}
+      ${keeperStep(1, eligible ? 'done' : 'current', eligible ? 'You are a verified member' : 'Become a verified member', '', '', actor && !eligible ? `<a class="keeper-text-link" href="#/u/${e(actor)}/attest">Get verified</a>` : readOnly ? noWallet.replace('btn-primary', 'btn-quiet') : noWallet)}
+      ${keeperStep(2, eligible && !readOnly ? 'current' : 'ahead', `Stake ${token.symbol}`, 'A stake gives a chance of being drawn, not a guaranteed case.', '', stakeForm)}
+      ${keeperStep(3, 'ahead', 'Wait to be drawn for a case', 'Check here for cases you are drawn for.', '')}
       ${keeperStep(4, 'ahead', 'Read the evidence and rule', '', '')}
-    </ol>${stakeForm || wait ? '' : keeperLoss(held)}`;
+    </ol>${stakeForm || wait ? '' : keeperLoss(held)}<p class="note keeper-leave">Lowering or withdrawing a stake can wait, and stake held on a case stays held until the case settles.</p>`;
   return `<aside id="keeper-standing" class="keeper-journey keeper-rail" aria-labelledby="keeper-standing-title">
-    <section class="panel"><h2 id="keeper-standing-title">Your Keeper standing</h2>
-      <div class="keeper-status">${keeperPill(...status)}<span>Minimum stake ${e(minimum)}</span></div>
+    <section class="panel"><h2 id="keeper-standing-title">Your Keeper standing</h2>${readOnlyNote}
+      ${standing ? `<div class="keeper-status">${keeperPill(...status)}<span>Minimum stake ${e(minimum)}</span></div>` : keeperFacts([['Minimum stake', minimum]])}
       ${standing ? keeperFacts([['Verified member', eligible ? 'Yes' : 'Not yet'], ['Keeper stake', fmt(standing.stakeRaw)], ['Held on cases', fmt(standing.heldRaw)]]) : '<p>Connect a wallet to see your standing.</p>'}
       ${wholeAmount(group.totalStakedRaw) ? keeperFacts([['Staked by Keepers',fmt(group.totalStakedRaw)]]) : ''}
       ${collect}${actor ? `<div class="keeper-standing-links"><a class="keeper-text-link" href="#/disputes/your-cases">View your cases</a>${changeLink}</div>` : ''}
-      ${keeperWikiLink()}
+      ${readOnly ? '' : keeperWikiLink()}
     </section>
     <section class="panel" aria-label="Keeper duties">${waitBanner}${blocked}${duties}</section>
   </aside>`;
@@ -2651,6 +3177,13 @@ const keeperRuling = (choice, kind) => {
   const subject = kind === 'votes' ? 'decision' : 'proposal';
   return { '2': `The ${subject} stands`, '1': `The ${subject} is cancelled`, '0': 'Refuse to rule' }[choice];
 };
+// Case brief dates and deadlines: absolute UTC to the second, from the chain reading.
+function utcSecondsDate(raw) {
+  if (!wholeAmount(raw)) return null;
+  const timestamp = Number(raw) * 1000;
+  if (!Number.isSafeInteger(timestamp) || timestamp <= 0) return null;
+  return new Date(timestamp).toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}
 function keeperDate(raw, dayOnly = false) {
   if (!wholeAmount(raw)) return null;
   const timestamp = Number(raw) * 1000;
@@ -2678,14 +3211,14 @@ async function yourKeeperCases(page) {
   const { standing, token } = group, fmt = raw => formatExactAmount(String(raw), token).text;
   const ranks = ['ruling-needed', 'unavailable', 'ruled', 'appeal', 'ready-to-settle', 'waiting', 'settled'];
   const rows = data.rows.filter(row => row.keeper).toSorted((a, b) => ranks.indexOf(a.status) - ranks.indexOf(b.status));
-  const needed = rows.filter(row => row.status === 'ruling-needed');
+  const needed = rows.filter(row => row.status === 'ruling-needed'), offHere = keeperRulingOffHere();
   const list = rows.map(row => {
     const { result, ruling } = row.keeper;
     const holding = fmt(BigInt(row.keeper.heldPerSeatRaw) * BigInt(row.seats.length));
-    const deadline = keeperDate(row.deadline);
+    const deadline = utcSecondsDate(row.deadline);
     const final = ruling?.tied ? 'The rulings were tied.' : ruling ? `${keeperRuling(ruling.choice, row.kind)}.` : '';
     const own = row.seats.find(seat => seat.voted);
-    const [label, tone] = keeperCaseStatuses[row.status] || keeperCaseStatuses.waiting;
+    const [label, tone] = offHere && row.status === 'ruling-needed' ? keeperOffHereStatus : keeperCaseStatuses[row.status] || keeperCaseStatuses.waiting;
     const held = `${holding} held`;
     const seats = `You hold ${row.seats.length} of ${row.totalSeats} seats. ${held}.`;
     const notes = {
@@ -2697,22 +3230,51 @@ async function yourKeeperCases(page) {
       settled: [final, result ? keeperResultText(result, fmt) : ''].filter(Boolean).join(' '),
       waiting: seats
     };
-    const detail = row.status === 'ruling-needed' && deadline ? `Voting can close by ${deadline}` :
-      row.status === 'appeal' && deadline ? `Appeal window ends ${deadline}` : label;
+    const detail = row.status === 'ruling-needed' && deadline ? `Voting can be closed after ${deadline}, or sooner once every seat has voted` :
+      row.status === 'appeal' && deadline ? `Appeal window can be closed from ${deadline}, or from its midpoint if no choice is fully funded` : label;
     const resultTone = row.status === 'settled' && result ? BigInt(result.returnedRaw) > 0n ? 'green' : 'rose' : tone;
-    const link = `<a class="${row.status === 'ruling-needed' ? 'btn btn-primary keeper-step-action' : 'keeper-text-link'}" href="${keeperCaseHref(row)}">${row.status === 'ready-to-settle' ? 'Settle' : 'Open'} ${e(keeperCaseName(row))}</a>`;
+    const link = `<a class="${row.status === 'ruling-needed' ? 'btn btn-primary keeper-step-action' : 'keeper-text-link'}" href="${keeperCaseHref(row)}">Open ${e(keeperCaseName(row))}</a>`;
     const subject = row.kind === 'votes' ? 'decision' : 'proposal';
     return `<li class="keeper-step t-${resultTone}" data-state="${row.status === 'ruling-needed' ? 'current' : 'ahead'}"><span class="keeper-step-number" aria-hidden="true">${e(row.keeper.coreId)}</span><div><h2>${e(keeperCaseName(row))} · Should ${e(row.title ? `“${row.title}”` : `${subject} #${row.id}`)} stand?</h2>${notes[row.status] ? `<p>${e(notes[row.status])}</p>` : ''}<small>${e(detail)}</small>${link}</div></li>`;
   });
-  return `<div class="keeper-journey">${crumbs}<div class="keeper-status">${keeperPill(...(needed.length ? keeperCaseStatuses['ruling-needed'] : ['Your cases', 'neutral']))}</div><header><h1>Your cases</h1></header>
+  return `<div class="keeper-journey">${crumbs}<div class="keeper-status">${keeperPill(...(needed.length ? offHere ? keeperOffHereStatus : keeperCaseStatuses['ruling-needed'] : ['Your cases', 'neutral']))}</div><header><h1>Your cases</h1></header>
   <div class="keeper-columns"><section class="keeper-roster"><ol class="keeper-steps keeper-inbox">${list.join('')}</ol>${list.length ? '' : '<p>No cases were found on this page.</p>'}${data.coverage === 'partial' ? '<p class="note">Some cases could not be checked. Try again to refresh this page.</p>' : ''}
   ${page > 1 || data.hasNext ? `<nav class="keeper-pages" aria-label="Your cases pages">${page > 1 ? `<a href="#/disputes/your-cases/${page - 1}">Previous</a>` : ''}<span>Page ${page}</span>${data.hasNext ? `<a href="#/disputes/your-cases/${page + 1}">Next</a>` : ''}</nav>` : ''}</section>
   <aside class="keeper-rail"><section><h2>Your Keeper standing</h2>${keeperFacts([['Verified member', standing.eligible ? 'Yes' : 'Not yet'], ['Keeper stake', fmt(standing.stakeRaw)], ['Held on cases', fmt(standing.heldRaw)], ['Cases to rule on this page', needed.length ? String(needed.length) : null]])}</section>${keeperWikiLink('section')}</aside></div></div>`;
 }
 
+// The jury read failed while the proposal/decision read succeeded. Render only what that
+// primary read states: the Agreement challenge link, its challenger, opening date and
+// challenge state. No Keeper, seat, ruling, round, deadline or evidence values, and no controls.
+// Anything else (no linked case, evidence page) keeps the original jury error.
+async function caseFactsOnly(id, kind, d, supplied, evidencePage, juryError) {
+  if (evidencePage || !d.court || !['Disputed', 'Accepted', 'Rejected', 'Voided'].includes(d.court.challengeState)) throw juryError;
+  const isDecision = kind === 'votes', subject = isDecision ? 'decision' : 'proposal', Subject = isDecision ? 'Decision' : 'Proposal';
+  const decisionRow = isDecision ? await readAvailable(`decisions/${id}`) : null;
+  const label = d.metadata?.title || d.data?.title || d.title || decisionRow?.title || (!isDecision ? list.find(row => String(row.id) === String(id))?.title : null) || `${Subject} #${id}`;
+  const heading = `Should ${label === `${Subject} #${id}` ? label : `“${label}”`} stand?`;
+  const caseNumber = /^\d+$/.test(d.court.coreDispute || '') ? `Case #${d.court.coreDispute}` : null;
+  const challenger = d.court.challenger || null;
+  const opened = d.challengeOpenedAt ? friendlyDate(new Date(d.challengeOpenedAt)) : null;
+  const who = challenger ? `<span class="case-party-address" title="${e(challenger)}">${e(walletShort(challenger))}</span>` : 'A member';
+  const subjectLink = `<a class="textlink" href="#/${isDecision ? 'decisions' : 'proposal'}/${e(id)}">${Subject} #${e(id)}${label === `${Subject} #${id}` ? '' : ` “${e(label)}”`}</a>`;
+  const closedText = { Accepted: `${Subject} #${id} is cancelled.`, Rejected: `${Subject} #${id} stands.`, Voided: `Voided: ${Subject} #${id} stands.` }[d.court.challengeState];
+  const outcome = closedText ? `<section class="case-brief-block case-outcome" aria-labelledby="case-outcome-title"><h2 id="case-outcome-title">Outcome</h2><p class="case-outcome-line"><b>${e(closedText)}</b></p><p class="note">From the Agreement challenge record. How Keepers ruled is not shown.</p></section>` : '';
+
+  // Keeper data did not load. Say what is unknown and offer a reload; the Agreement record alone decides whether an outcome is shown.
+  const missing = 'Keeper rulings, deadlines and evidence links did not load.';
+  const reload = '<p class="case-reload"><button type="button" class="btn btn-quiet" data-case-reload>Reload</button></p>';
+  const unknown = closedText ? '' : `<section class="case-brief-block case-standing case-unloaded" data-case-missing aria-labelledby="case-standing-title"><h2 id="case-standing-title">Where it stands</h2><p class="case-standing-line"><b>Current status unknown.</b></p><p>${missing} No ruling is shown.</p>${reload}</section>`;
+  const body = `<div class="case-brief"${closedText ? ' data-case-closed' : ''}>${outcome}${unknown}<section class="case-brief-block case-happened" aria-labelledby="case-happened-title"><h2 id="case-happened-title">What happened</h2><p>${who} challenged ${subjectLink}${opened ? ` on ${e(opened)}` : ''}.${caseNumber ? ` The challenge went to Disputes as ${e(caseNumber)}.` : ''}</p></section>${closedText ? `<div class="case-brief-block case-unloaded" data-case-missing><p class="note case-missing">${missing}</p>${reload}</div>` : ''}</div>`;
+  const discussion = await linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied);
+  return itemView('disputes', {title:heading, body:'', author:d.court.challenger, createdAt:d.challengeOpenedAt && Date.parse(d.challengeOpenedAt)}, discussion, {status:caseKicker(caseNumber, undefined, d.court.state), body});
+}
+
 async function caseView(id, kind = 'proposals', supplied, evidencePage = false) {
   const connected = walletConnected, actor = connected ? account : '0x0000000000000000000000000000000000000001';
-  const [d, j] = await Promise.all([api(`${kind}/${id}`), api(`jury/${kind}/${id}?account=${encodeURIComponent(actor)}`)]);
+  let juryError = null;
+  const [d, j] = await Promise.all([api(`${kind}/${id}`), api(`jury/${kind}/${id}?account=${encodeURIComponent(actor)}`).catch(err => { juryError = err; return null; })]);
+  if (!j) return caseFactsOnly(id, kind, d, supplied, evidencePage, juryError);
   const { jury, keeper } = j;
   const isDecision = kind === 'votes';
   const subject = isDecision ? 'decision' : 'proposal';
@@ -2734,15 +3296,15 @@ async function caseView(id, kind = 'proposals', supplied, evidencePage = false) 
   const ready = phase === 'execution' && keeper !== null && keeper !== undefined && !settled;
   const canSign = connected && signingAllowed && deploymentValidated;
   const canRule = canSign && jury.canPreview && !unavailable;
-  const deadline = keeperDate(j.timing?.timeThreshold);
+  const offHere = connected && keeperRulingOffHere() && voting && pending.length > 0 && !unavailable;
+  const deadline = utcSecondsDate(j.timing?.timeThreshold);
   const outcome = keeper?.ruling?.tied ? 'The rulings were tied' : keeper?.ruling ? keeperRuling(keeper.ruling.choice, kind) : '';
   const ownChoice = ruled && owned.every(seat => seat.choice === owned[0].choice) ? keeperRuling(owned[0].choice, kind) : null;
   const caseNumber = keeper ? `Case #${keeper.coreId}` : /^\d+$/.test(d.court.coreDispute || '') ? `Case #${d.court.coreDispute}` : 'Disputes case';
-  const decisionTitle = isDecision ? (await readAvailable(`decisions/${id}`))?.title : null;
+  const decisionRow = isDecision ? await readAvailable(`decisions/${id}`) : null, decisionTitle = decisionRow?.title;
   const label = d.metadata?.title || d.data?.title || d.title || decisionTitle || (!isDecision ? list.find(row => String(row.id) === String(id))?.title : null) || `${isDecision ? 'Decision' : 'Proposal'} #${id}`;
   const heading = `Should ${label === `Proposal #${id}` || label === `Decision #${id}` ? label : `“${label}”`} stand?`;
   const amount = !isDecision && !signaling(d.data) ? formatAmount(d.data?.requestedAmount, d.tokens?.requested).text : null;
-  const request = amount && amount !== 'Unavailable' ? `Proposal #${id} asks for ${amount}.` : `Dispute for ${subject} #${id}.`;
   const missed = 'You stop being a Keeper and your available stake returns to your wallet.';
   const resultLost = result && (result.lossSeats ? Number(result.lossSeats) > 0 : result.lostRaw && BigInt(result.lostRaw) > 0n);
   const callout = settled ? journeyCallout(result ? resultLost ? 'rose' : 'green' : 'neutral', result ? `Settled. ${keeperResultText(result, fmt)}` : 'Case settled', result?.removed ? '' : outcome) :
@@ -2750,6 +3312,7 @@ async function caseView(id, kind = 'proposals', supplied, evidencePage = false) 
     phase === 'appeal' ? journeyCallout('blue', `Voting closed${outcome ? ': ' + outcome.toLowerCase() : ''}`, 'The side that lost has only the first half of the window to fund an appeal.') :
     unavailable ? journeyCallout('rose', jury.hiddenVotes ? 'Hidden rulings cannot be cast here' : 'Ruling is currently unavailable', pending.length ? `Missing your ruling costs the held stake. ${missed}` : '') :
     voting && ruled ? journeyCallout('green', ownChoice ? `You ruled: ${ownChoice.toLowerCase()}` : 'You ruled', 'Voting can close once all seats have ruled.') :
+    offHere ? journeyCallout('rose', 'You can’t rule here', `Your ruling is still due. Missing it costs the held stake. ${missed}`) :
     voting && pending.length ? journeyCallout('amber', 'Missing your ruling costs the held stake', missed) :
     phase === 'execution' ? journeyCallout('blue', 'Settlement status unavailable') :
     journeyCallout('blue', voting ? 'Keepers are ruling' : 'Evidence is open');
@@ -2761,40 +3324,47 @@ async function caseView(id, kind = 'proposals', supplied, evidencePage = false) 
       const sender = item.submitter?.toLowerCase();
       const role = sender && sender === d.court.challenger?.toLowerCase() ? 'the challenger' :
         sender && sender === d.data?.submitter?.toLowerCase() ? 'the proposer' : null;
-      const title = role === 'the challenger' ? 'Challenge evidence' : role === 'the proposer' ? 'Proposer evidence' : 'Evidence link';
-      return [{ href, title, by: sender ? `From ${role || walletShort(sender)}` : '', external: true }];
+      return [{ href, title: String(item.uri), by: sender ? `From ${role || walletShort(sender)}` : '', external: true }];
     });
     const evidence = [{ href: proposalHref, title: `${isDecision ? 'Decision' : 'Proposal'} #${id}: ${label}` }, ...evidenceItems];
     const evidenceRows = evidence.map(({ href, title, by, external }) =>
-      `<li><a class="textlink" href="${e(href)}"${external ? ' rel="noopener noreferrer" target="_blank"' : ''}>${e(title)}${external ? ' ↗' : ''}</a>${by ? `<p class="note">${e(by)}</p>` : ''}</li>`).join('');
+      `<li><a class="textlink${external ? ' evidence-reference' : ''}" href="${e(href)}"${external ? ' rel="noopener noreferrer" target="_blank"' : ''}>${e(title)}${external ? ' ↗' : ''}</a>${by ? `<p class="note">${e(by)}</p>` : ''}</li>`).join('');
     return `<section class="case-evidence-page"><a class="textlink" href="${caseHref}">Back to dispute</a><h1>Evidence</h1><p class="note">${e(caseNumber)}</p>${j.evidence?.status === 'unavailable' ? '<p class="note">Evidence links are unavailable. Reload to try again.</p>' : ''}<ul>${evidenceRows}</ul>${keeperWikiLink()}</section>`;
   }
   const facts = voting && (ruled || !canRule) && !jury.hiddenVotes && jury.votesCast != null ?
     keeperFacts([['Rulings cast so far', `${jury.votesCast} of ${jury.totalSeats} seats`]]) : '';
   const options = [['submitter', '2'], ['challenger', '1'], ['refuse', '0']];
-  const caseFacts = keeperFacts([['Held for your seat',pending.length ? held : null],['Voting can close by',canRule ? deadline : null]]);
+  const caseFacts = keeperFacts([[owned.length > 1 ? 'Held for your seats' : 'Held for your seat',pending.length ? held : null],['Voting can be closed after',(canRule || offHere) && deadline ? `${deadline}, or sooner once every seat has voted` : null]]);
   const ballot = `<form id="ballot-form" class="form" data-keeper-ballot="${e(JSON.stringify({ caseNumber, held, seats: pending.length, totalSeats: jury.totalSeats, deadline, kind, jury }))}"><fieldset class="ballot-choices"><legend class="keeper-screen-reader">Choose your ruling</legend>${options.map(([value, choice], i) => `<label><input type="radio" name="choice" value="${value}" ${i === 0 ? 'required' : ''}><span>${keeperRuling(choice, kind)}</span></label>`).join('')}</fieldset><label>Reason<textarea name="justification" maxlength="500" required></textarea></label>${caseFacts}${facts}<button class="btn btn-primary" type="submit">Cast ruling</button><p class="note">Your ruling and reason are public and final.</p></form><div id="ballot-result" role="status"></div>`;
   const votes = keeper?.tally && !jury.hiddenVotes ? `<ul class="keeper-tally">${options.map(([value, choice]) => `<li>${keeperRuling(choice, kind)} · ${e(keeper.tally[value])}</li>`).join('')}</ul>` : '';
   const resultFacts = result ? keeperFacts([['Held for your seats, released', BigInt(result.returnedRaw) > 0n ? fmt(result.returnedRaw) : null],
     ['Held for your seats, lost', resultLost ? fmt(result.lostRaw) : null], ['Share added to Keeper stake', fmt(result.stakeShareRaw)],
     ['Share paid to wallet', fmt(result.walletShareRaw)], ['Case fee paid to wallet', fmt(result.feeRaw)], ['Your Keeper stake now', currentAmount]]) : '';
-  const reasons = (keeper?.reasons || []).map(reason => `<p class="keeper-public-reason">${e(reason)}</p>`).join('');
-  const cardTitle = settled ? (owned.length ? 'Your result' : 'Result') : ready ? 'Settle this case' : phase === 'appeal' ? `Rulings · ${jury.totalSeats} seats` : owned.length ? `Your ruling · ${owned.length} ${owned.length === 1 ? 'seat' : 'seats'}` : 'Rulings';
+  const reasons = (jury.hiddenVotes && voting ? [] : keeper?.reasons || []).map(reason => `<p class="keeper-public-reason">${e(reason)}</p>`).join('');
+  const cardTitle = settled ? (owned.length ? 'Your result' : 'Result') : ready ? 'Keeper rewards pending' : phase === 'appeal' ? `Rulings · ${jury.totalSeats} seats` : owned.length ? `Your ruling · ${owned.length} ${owned.length === 1 ? 'seat' : 'seats'}` : 'Rulings';
   const actionPanel = canSign && !isDecision ? '<div id="case-actions-panel" hidden><h2 class="keeper-screen-reader">Disputes actions</h2><div id="case-actions"><div id="case-actions-controls"></div><div id="case-actions-result" role="status"></div></div></div>' : '';
+  // Rewards pending on a proposal case whose action panel is withheld from a connected reader. A checked refusal and a failed check are different facts; a reader without a wallet and a decision case are told nothing.
+  const settleHere = ready && connected && !isDecision && network === 'deployment' && !signingAllowed ?
+    `<p class="note" data-settle-here="${signingChecked ? 'refused' : 'unchecked'}">${signingChecked ? 'You can’t settle rewards here. Check back for the result.' : 'Honey couldn’t check whether you can settle rewards here. Reload to try again.'}</p>` : '';
   const resultReason = result?.removed ? 'You missed a ruling.' :
     resultLost ? (result.lossSeats === owned.length ? 'You ruled against the final result.' : 'Some of your seats ruled against the final result.') :
     ownChoice || outcome;
-  const rulingCard = settled ? `<p>${e(resultReason)}</p>${resultFacts}${actionPanel}` :
-    ready ? `<p>Anyone can settle to release all ${e(jury.totalSeats)} seats and distribute rewards.</p>${facts}${actionPanel}` :
+  // A resolved, settled case read by someone without a seat: the brief already states the result.
+  const bareResult = Boolean(settled) && !owned.length && ['Accepted', 'Rejected', 'Voided'].includes(d.court.challengeState);
+  const standingLink = settled && owned.length && isPrivateHoneyDev() ? '<p class="note"><a class="textlink" href="#/disputes#keeper-standing" data-keeper-standing-link>View Keeper standing</a></p>' : '';
+  const rulingCard = settled ? `${bareResult ? '' : `<p>${e(resultReason)}</p>`}${resultFacts}${standingLink}${actionPanel}` :
+    ready ? `<p>Anyone can settle Keeper rewards. Each seat's held stake is released or penalized by its ruling, and it can take more than one step.</p>${settleHere}${facts}${actionPanel}` :
     phase === 'appeal' ? `${votes}${reasons}${facts}${actionPanel}` :
     unavailable ? facts :
     canRule ? ballot + actionPanel : `${reasons}${facts}${votes}${actionPanel}`;
   const panelData = { caseNumber, held, seats: jury.totalSeats, outcome };
   const discussion = await linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied);
-  const caseStatus = disputeStatusLine(phase, settled ? 'Resolved' : d.court.state);
-  const side = statusCard(caseStatus + `<span class="note">${e(caseNumber)} · Round ${(BigInt(jury.roundId) + 1n).toString()}</span><a class="textlink" href="${caseHref}/evidence">Evidence</a>`) +
-    `<div class="keeper-journey keeper-case" data-keeper-case="${e(JSON.stringify(panelData))}"><section class="keeper-roster keeper-ruling"><h2>${e(cardTitle)}</h2>${canRule ? '' : caseFacts}${rulingCard}${!canRule && !settled && !ready ? callout : ''}</section></div>`;
-  return itemView('disputes', {title:heading, body:request, author:d.court.challenger, createdAt:d.challengeOpenedAt && Date.parse(d.challengeOpenedAt)}, discussion, {side});
+  const side = statusCard(`<span class="note">${e(caseNumber)} · Round ${(BigInt(jury.roundId) + 1n).toString()}</span><a class="textlink" href="${caseHref}/evidence">Evidence</a>`) +
+    `<div class="keeper-journey keeper-case" data-keeper-case="${e(JSON.stringify(panelData))}"><section class="keeper-roster keeper-ruling${bareResult ? ' keeper-ruling-bare' : ''}">${bareResult ? '' : `<h2>${e(cardTitle)}</h2>`}${canRule ? '' : caseFacts}${rulingCard}${!canRule && !settled && !ready ? callout : ''}</section></div>`;
+  const brief = caseBrief({ e, id, kind, label, d, j, connected, account: actor, proposer: d.data?.submitter || decisionRow?.creator || null,
+    amount: amount && amount !== 'Unavailable' ? amount : null, canRule, unavailable: unavailable || offHere, caseNumber, date: utcSecondsDate,
+    day: iso => iso && friendlyDate(new Date(iso)), short: walletShort, ruling: choice => keeperRuling(choice, kind), link: proposalLink });
+  return itemView('disputes', {title:heading, body:'', author:d.court.challenger, createdAt:d.challengeOpenedAt && Date.parse(d.challengeOpenedAt)}, discussion, {status:caseKicker(caseNumber, phase, d.court.state), side, body:brief.html});
 }
 
 function keeperLedger(output, tx, review, rows, prose) {
@@ -2805,11 +3375,7 @@ function keeperLedger(output, tx, review, rows, prose) {
   output.replaceChildren();
   if (rows.some(([, value]) => value != null)) {
     const ledger = document.createElement('div'); ledger.className = 'support-preview';
-    for (const [label, value] of rows) {
-      if (value == null) continue;
-      const row = document.createElement('div'), key = document.createElement('span'), amount = document.createElement('b');
-      key.textContent = label; amount.textContent = value; row.append(key, amount); ledger.append(row);
-    }
+    for (const [label, value] of rows) if (value != null) ledger.append(reviewRow(label, value).row);
     output.append(ledger);
   }
   if (prose) {
@@ -2845,7 +3411,7 @@ function wireBallot(id) {
       keeperLedger(output, result.tx, { title: choice === 'refuse' ? label : `Rule that ${label.toLowerCase()}`,
         heading: `${terms.caseNumber} · ${document.querySelector('.forum-opener h1')?.textContent || ''}`, caption: 'What you confirm', confirm: 'Cast ruling' },
         [['Your ruling', label], ['Seats you rule for', `${terms.seats} of ${terms.totalSeats}`],
-          ['Held for your seats', terms.held ? `${terms.held}, stays held` : null], ['Voting can close by', terms.deadline]],
+          ['Held for your seats', terms.held ? `${terms.held}, stays held` : null], ['Voting can be closed after', terms.deadline ? `${terms.deadline}, or sooner once every seat has voted` : null]],
         `Your reason is public: “${justification}” A ruling cannot be changed once it is cast.`);
       attachSigning(output, result.tx, `Cast your ruling on ${terms.caseNumber}`, () => form.requestSubmit(), async () => {
         if (version !== revision) throw Error('Your ruling changed. Review it again.');
@@ -2871,11 +3437,22 @@ function wireKeeperPage() {
         const group = await api(`keeper?account=${encodeURIComponent(actor)}`);
         if (!button.isConnected || account !== actor) return;
         const fmt = raw => formatExactAmount(String(raw), group.token).text;
+        if (action === 'reopen-staking') {
+          if (group.stakingOpen !== false || group.reopen?.available !== true) { await refreshTransactionCards(); return; }
+          if (result.simulation !== 'success' || result.submitted !== false || result.intent?.kind !== 'court.passPhase' || result.phase?.from !== '2' || result.phase?.to !== '0' || String(result.tx?.from).toLowerCase() !== actor.toLowerCase())
+            throw Error('The court details changed. Review reopening again.');
+          const title = 'Reopen staking for the court';
+          keeperLedger(output, result.tx, { title, heading: 'Keeper court', caption: 'What you confirm', confirm: 'Reopen staking' },
+            [['Staking for the court', 'Closed → Open'], ['Your Keeper stake', `${fmt(group.standing?.stakeRaw || '0')}, no change`], ['Waiting stake changes', 'Not applied in this step']],
+            'This reopens staking for every Keeper in the court, not only for you. No stake changes in this step. Applying a waiting change is a separate action afterwards.');
+          attachSigning(output, result.tx, title, () => button.click());
+          return;
+        }
         const collect = action === 'collect';
         const label = collect ? `Collect ${fmt(result.collectRaw)}` : 'Make the change now';
         const wallet = BigInt(group.standing.balanceRaw);
         const rows = collect
-          ? [['In your wallet', `${fmt(wallet)} → ${fmt(wallet + BigInt(result.collectRaw))}`], ['Available to collect', `${fmt(result.collectRaw)} → ${fmt(0n)}`]]
+          ? [['In your wallet', `${fmt(wallet)} → ${fmt(wallet + BigInt(result.collectRaw))}`], ['Available to collect', `${fmt(result.collectRaw)} → ${fmt(0n)}`], ...(isPrivateHoneyDev() && validAddress(result.tx?.from) ? [['Receiving wallet', result.tx.from]] : [])]
           : [['Waiting changes in this step', result.iterations]];
         keeperLedger(output, result.tx, { title: label, heading: 'Your Keeper stake', confirm: collect ? 'Collect' : label }, rows,
           collect ? 'The released tokens go to your wallet.' : 'Anyone can apply the waiting changes. Increases may fail if the wallet balance or allowance has changed.');
@@ -2897,6 +3474,7 @@ function wireKeeperStake() {
     const version = ++revision, actor = account, target = form.elements.target.value, raw = keeperRaw(target);
     if (raw === null || !walletConnected) return;
     const live = () => form.isConnected && version === revision && actor === account;
+    const walletTurn = walletGeneration, stakeRoute = location.hash, privateDev = isPrivateHoneyDev();
     output.textContent = 'Checking stake…';
     try {
       const path = `stake?account=${encodeURIComponent(actor)}`;
@@ -2910,7 +3488,14 @@ function wireKeeperStake() {
       const allowance = BigInt(current.allowanceRaw);
       const approval = change > allowance, clear = approval && allowance !== 0n;
       const result = approval ? await api('preview/stake-allowance', { account: actor, mode: clear ? 'clear' : 'increase', target })
-        : await api('preview/stake', { account: actor, target });
+        : await api('preview/stake', { account: actor, target }).catch(err => {
+          if (err?.previewPath !== 'preview/stake' || err.code !== 'simulation' || !privateDev || !isPrivateHoneyDev()
+            || change <= 0n || !live() || !walletConnected || walletGeneration !== walletTurn || location.hash !== stakeRoute
+            || current.token?.decimals !== 18 || !/^[a-zA-Z0-9._-]{1,16}$/.test(current.token.symbol || '')) throw err;
+          // The approved limit can exceed this increase. Keep all 18 decimals when needed.
+          const permitted = `${keeperInput(allowance)} ${current.token.symbol}`;
+          throw Error(`Honey couldn’t preview this increase. No stake request was sent. At the last check, Disputes had permission to take up to ${permitted}. Reload to check your stake before trying again.`);
+        });
       if (!live()) return;
       const context = result.tx._signingContext;
       if (!context) throw Error('Could not verify this action. Review it again.');
@@ -2936,7 +3521,8 @@ function wireKeeperStake() {
         [immediate ? 'In your wallet' : 'In your wallet when applied', `${number(wallet)} → ${number(wallet + (increase ? -change : refund))}`],
         ...(increase ? [['Held for each seat you are drawn for', number(group.heldPerSeatRaw)], ['Minimum stake', number(current.minimumStakeRaw)]]
           : [[form.dataset.case ? 'Held on ' + form.dataset.case : 'Held on cases', held > 0n ? `${number(held)}, stays held` : null]])];
-      const note = increase ? `Amounts are in ${current.token.symbol}. Staked ${current.token.symbol} leaves your wallet until you withdraw it. If a draw is under way, your stake is added when the draw ends.` :
+      const note = increase && isPrivateHoneyDev() ? `Amounts are in ${current.token.symbol}. ${approval ? 'Changing the allowance does not stake any tokens.' : `Staked ${current.token.symbol} leaves your wallet until you withdraw it.`}${immediate ? '' : ' A draw is under way. After it ends, someone must apply the increase before it counts. This can fail if your balance or allowance is too low.'}` :
+        increase ? `Amounts are in ${current.token.symbol}. Staked ${current.token.symbol} leaves your wallet until you withdraw it. If a draw is under way, your stake is added when the draw ends.` :
         `Amounts are in ${current.token.symbol}. If a draw is under way, the change waits. Your previous stake stays in place until the change is applied.`;
       keeperLedger(output, result.tx, review, rows, note);
       await signStep(form, output, result.tx, approval ? clear ? `Clear the existing ${current.token.symbol} allowance` : allowLabel : actionLabel,
@@ -2947,7 +3533,52 @@ function wireKeeperStake() {
 async function wireKeeperCase(id, kind = 'proposals', current = () => true) {
   if (!current()) return;
   wireBallot(id);
+  // Reload keeps keyboard focus on the control when the read fails again.
+  document.querySelector('[data-case-reload]')?.addEventListener('click', async () => { await render(); document.querySelector('[data-case-reload]')?.focus(); });
+  document.querySelector('[data-case-jump]')?.addEventListener('click', ev => {
+    const target = document.querySelector(ev.currentTarget.dataset.caseJump);
+    target?.scrollIntoView({ block: 'start' }); target?.querySelector('input, textarea, button')?.focus({ preventScroll: true });
+  });
   if (kind === 'proposals') await wireCaseActions(id);
+}
+// Evidence-period jury steps from the server quote's `draw` field. `pass-phase` is the court-wide step shared by every
+// case; `draw` and `start-voting` act on this case only. Returns null (nothing shown, nothing offered) unless the private
+// session is validated and the quote is coherent: one due step that matches its scope and the single offered action.
+const JURY_STEPS = ['pass-phase', 'draw', 'start-voting'];
+function juryProgress(quote) {
+  const d = quote?.draw, offered = (Array.isArray(quote?.actions) ? quote.actions : []).filter(action => JURY_STEPS.includes(action));
+  const privateMode = Boolean(privateSigning && signingAllowed && deploymentValidated);
+  const publicDrawMode = !privateMode && typeof quote?.account === 'string' && publicJuryDrawSubject(quote.account);
+  if (!d || typeof d !== 'object' || (!privateMode && !publicDrawMode) || quote.period !== 0) return null;
+  const when = d.until === undefined ? '' : /^[1-9]\d{0,11}$/.test(d.until) ? keeperDate(d.until) : null;
+  if (when === null) return null;
+  const view = (offer, scope, title, body, next) => ({ offer, scope, title, body, next, key: [d.step, d.scope, d.from, d.iterations, d.reason, d.until].join('|') });
+  if (JURY_STEPS.includes(d.step)) {
+    if (offered.length !== 1 || offered[0] !== d.step || d.scope !== (d.step === 'pass-phase' ? 'court' : 'case')) return null;
+    if (d.step === 'pass-phase') {
+      if (d.from === 0) return view('pass-phase', 'court', 'Prepare the jury draw', 'The court must move on before any jury can be drawn. This step is shared by every open case, not only this one. Anyone can send it.', 'After it confirms: the court waits for its randomness. Nothing is drawn for this case yet.');
+      if (d.from === 1) return view('pass-phase', 'court', 'Open jury drawing', 'The court\u2019s randomness is ready. This step opens jury drawing for every case waiting for a jury, not only this one. Anyone can send it.', 'After it confirms: the jury for this case can be drawn.');
+      return null;
+    }
+    if (d.step === 'draw') {
+      if (!/^([1-9]|1[0-6])$/.test(d.iterations || '')) return null;
+      return view('draw', 'case', 'Draw the jury', `This draws up to ${d.iterations} ${d.iterations === '1' ? 'seat' : 'seats'} from staked Keepers. Anyone can send it.`, 'After it confirms: the drawn seats are fixed. If seats remain, draw again. Voting can start once every seat is drawn and the evidence time has passed.');
+    }
+    return view('start-voting', 'case', 'Start voting', 'Every seat is drawn and the evidence time has passed. This moves the case into voting. Anyone can send it.', 'After it confirms: Keepers drawn for this case can cast their rulings.');
+  }
+  if (d.step !== 'wait' || offered.length) return null;
+  const until = when ? ` until ${when}` : '';
+  if (d.reason === 'min-staking-time' && d.scope === 'court') return view(null, 'court', 'Waiting on the court', `The court keeps stake changes open${until}. There is nothing to send now.`, 'Then the court can be moved on, a step shared by every open case.');
+  if (d.reason === 'randomness' && d.scope === 'court') return view(null, 'court', 'Waiting on the court', `The court is waiting for its randomness${until}. There is nothing to send now.`, 'Then the court can open jury drawing, a step shared by every open case.');
+  if (d.reason === 'evidence-time' && d.scope === 'case') return view(null, 'case', 'Waiting for evidence time', `The jury is drawn. Evidence stays open${until}. There is nothing to send now.`, 'Then voting can be started for this case.');
+  if (d.reason === 'paused' && d.scope === 'case') return view(null, 'case', 'Waiting after a pause', `The court was paused, and this case waits${until}. There is nothing to send now.`, 'Then voting can be started for this case.');
+  return null;
+}
+function juryProgressNode(jury) {
+  const box = document.createElement('div'); box.className = 'jury-progress'; box.dataset.juryProgress = jury.offer || 'wait'; box.dataset.juryScope = jury.scope;
+  const add = (tag, cls, text) => { const node = document.createElement(tag); node.className = cls; node.textContent = text; box.append(node); };
+  add('span', 'jury-scope', jury.scope === 'court' ? 'Whole court' : 'This case only'); add('h3', 'jury-title', jury.title); add('p', 'jury-body', jury.body); add('p', 'jury-next note', jury.next);
+  return box;
 }
 async function wireCaseActions(id) {
   const controls = document.querySelector('#case-actions-controls'), output = document.querySelector('#case-actions-result'), wrapper = document.querySelector('#case-actions-panel');
@@ -2958,31 +3589,64 @@ async function wireCaseActions(id) {
     const quote = await api(`case-actions/${encodeURIComponent(id)}?account=${encodeURIComponent(actor)}`);
     if (!controls.isConnected || actor !== account) return;
     const labels = { 'open-appeal':'Open appeal period', 'close-appeal':'Close appeal period',
-      'settle-rewards':'Settle case', 'deliver-ruling':'Deliver Disputes ruling', 'resolve':'Resolve Agreement challenge' };
+      'settle-rewards':'Settle case', 'deliver-ruling':'Deliver Disputes ruling', 'resolve':'Resolve Agreement challenge',
+      'pass-phase':'Advance the whole court', 'draw':'Draw the jury for this case', 'start-voting':'Start voting on this case' };
     controls.replaceChildren();
-    if (!quote.actions.length) return;
+    // Jury steps are shown only from a coherent server quote in the validated private session; anything else offers nothing.
+    const jury = juryProgress(quote);
+    quote.actions = quote.actions.filter(action => labels[action] && (!JURY_STEPS.includes(action) || jury?.offer === action));
+    wrapper.querySelector('[data-jury-progress]')?.remove();
+    if (jury) controls.before(juryProgressNode(jury));
+    // Guidance names only the actions this quote enables, and drops any stale jump.
+    const note = document.querySelector('[data-case-actions-note]');
+    document.querySelectorAll('[data-case-actions-jump]').forEach(node => node.remove());
+    // The quote lists open-appeal by period alone; only the preview check proves it can open. Never call it available.
+    // on public chain-100 test-dao, case.draw is also unsimulated in the quote (preview proves staked Keepers and pin).
+    const checkFirst = { 'open-appeal':'Check if the appeal period can open', ...(!privateSigning ? { draw:'Check and draw the jury for this case' } : {}) }, sure = quote.actions.filter(action => !checkFirst[action]);
+    if (note) { note.hidden = !quote.actions.length; note.textContent = [sure.length ? `Available now in case actions: ${sure.map(action => labels[action]).join(', ')}.` : '', quote.actions.includes('open-appeal') ? 'In case actions you can check if the appeal period can open. It can open once every seat has voted or the voting time has ended.' : '', !privateSigning && quote.actions.includes('draw') ? 'In case actions you can check and prepare drawing the jury for this case.' : ''].filter(Boolean).join(' '); }
+    if (!quote.actions.length) { wrapper.hidden = !jury; if (!jury) output.replaceChildren(); return; }
     wrapper.hidden = false;
+    // On phones the case actions sit below the brief; offer the same jump the ballot has.
+    const role = document.querySelector('.case-role');
+    if (role && !role.querySelector('[data-case-actions-jump]')) {
+      const jump = document.createElement('button'); jump.type = 'button'; jump.className = 'btn btn-quiet case-jump'; jump.dataset.caseActionsJump = '';
+      jump.textContent = 'Go to case actions';
+      jump.addEventListener('click', () => { wrapper.scrollIntoView({ block: 'start' }); controls.querySelector('button')?.focus({ preventScroll: true }); });
+      role.append(jump);
+    }
     const heading = wrapper.querySelector('h2');
-    if (heading) heading.textContent = quote.actions.length === 1 ? labels[quote.actions[0]] : 'Disputes actions';
+    if (heading) heading.textContent = quote.actions.length === 1 ? checkFirst[quote.actions[0]] || labels[quote.actions[0]] : 'Disputes actions';
     for (const action of quote.actions) {
-      const button = document.createElement('button'); button.type = 'button'; button.className = action === 'settle-rewards' ? 'btn btn-primary' : 'btn btn-quiet'; button.textContent = labels[action];
+      const button = document.createElement('button'); button.type = 'button'; button.className = action === 'settle-rewards' ? 'btn btn-primary' : 'btn btn-quiet'; button.textContent = checkFirst[action] || labels[action];
       button.onclick = async () => {
         button.disabled = true; output.textContent = 'Checking the case…';
         try {
           const current = await api(`case-actions/${encodeURIComponent(id)}?account=${encodeURIComponent(actor)}`);
+          if (controls.isConnected && actor === account && JURY_STEPS.includes(action) && (!current.actions.includes(action) || juryProgress(current)?.key !== jury?.key)) { await wireCaseActions(id); if (output.isConnected) output.textContent = 'The court or the case changed. Nothing was sent. The current step is shown above.'; return; }
           if (!controls.isConnected || actor !== account || !current.actions.includes(action)) throw Error('The case changed. Refresh and try again.');
           const result = await api('preview/case-action', {id,account:actor,action});
           if (!controls.isConnected || actor !== account) return;
           const settle = action === 'settle-rewards';
           const terms = JSON.parse(wrapper.closest('[data-keeper-case]').dataset.keeperCase);
           if (settle) keeperLedger(output, result.tx, { title: `Settle ${terms.caseNumber}`, heading: terms.outcome ? `${terms.caseNumber} · ${terms.outcome.toLowerCase()}` : terms.caseNumber, confirm: 'Settle case' },
-            [['Held for your seats before settling', terms.held], ['Seats settled in this step', terms.seats ? `All ${terms.seats}` : null]],
-            'Settling releases what is held for the seats. Anyone can settle. If someone else settles first, you still receive your share.');
+            [['Held for your seats before settling', terms.held], ['Seats on this case', terms.seats ? String(terms.seats) : null]],
+            'Settling processes Keeper rewards: what is held for each seat is released or penalized by its ruling, and it can take more than one step. Anyone can settle. It does not deliver the ruling or resolve the Agreement challenge.');
           else output.replaceChildren();
+          if (JURY_STEPS.includes(action)) {
+            // Both court transitions use pass-phase. Match the preview itself before describing its consequences.
+            const step = juryProgress(result), context = result.tx?._signingContext;
+            if (!context || result.action !== action || step?.offer !== action || step.key !== jury.key ||
+                result.coreId !== current.coreId || result.localId !== current.localId) throw Error('The case changed. Refresh and try again.');
+            const consequence = step.offer === 'pass-phase' && result.draw.from === 0
+              ? 'This step is shared by every open case. The court then waits for randomness. No Keeper is drawn yet.'
+              : `${step.body} ${step.next}`;
+            context.panelTitle = step.title;
+            context.consentRows = [['Scope', step.scope === 'court' ? 'Whole court' : 'This case only', consequence]];
+          }
           attachSigning(output,result.tx,settle ? `Settle ${terms.caseNumber}` : labels[result.action],() => button.click(), async () => {
             await validateAppealPreview(hash => api(`case-actions/${encodeURIComponent(id)}?account=${encodeURIComponent(actor)}&blockHash=${encodeURIComponent(hash)}`), result, provider);
-          });
-        } catch (err) { if (output.isConnected) output.textContent = displayError(err); }
+          }, JURY_STEPS.includes(action) ? () => { if (controls.isConnected && actor === account) wireCaseActions(id); } : undefined);
+        } catch (err) { if (output.isConnected) output.textContent = action === 'open-appeal' && err?.code === 'simulation' ? 'Honey couldn’t verify that the appeal period can open. Nothing was sent.' : displayError(err); }
         finally { if (button.isConnected) button.disabled = false; }
       };
       controls.append(button);
@@ -2990,12 +3654,237 @@ async function wireCaseActions(id) {
   } catch (err) { if (controls.isConnected) { wrapper.hidden = false; controls.textContent = displayError(err); } }
 }
 const identityDrafts = new Map();
+// The owner's name and bio editor, beside the account they describe. Nothing typed is kept anywhere
+// but the form, so a changed session cannot carry one account's words to another.
+let profileSavedFor = null;
+function insertProfileAbout(root, content = '') {
+  const anchor = root.querySelector('.membership') || root.querySelector('.social-profile');
+  anchor.insertAdjacentHTML('afterend', `<div class="identity-about">${content}</div>`);
+  return root.querySelector('.identity-about');
+}
 
-async function wireIdentityFlow(address) {
+function ownProfileEditor(root, address, saved, state) {
+  root.querySelector('#agent-profile-form')?.closest('details')?.remove();
+  const about = root.querySelector('.identity-about') || insertProfileAbout(root);
+  const who = address.toLowerCase();
+  const signedIn = () => walletConnected && deploymentValidated && account?.toLowerCase() === who && sessionAccount?.toLowerCase() === who;
+  if (!signedIn()) { about.insertAdjacentHTML('beforeend', '<p class="identity-can">Sign in with this account to edit its display name and bio.</p>'); return; }
+  if (!root.querySelector('.membership')) about.insertAdjacentHTML('beforeend', `<p class="identity-can">Signed in with this account, you can post, reply, and edit the display name and bio shown here.${state === 'verified' ? '' : state === 'unavailable' ? ' That does not make this account a verified member. Verification is a separate application, and its status could not be loaded just now.' : ' That does not make this account a verified member. Verification is a separate application, and its status is below.'}</p>`);
+  about.insertAdjacentHTML('beforeend', `${profileSavedFor === who ? '<p class="identity-saved" role="status">Profile saved.</p>' : ''}<details class="identity-edit"><summary>${saved?.displayName ? 'Edit name and bio' : 'Add a name and bio'}</summary><form id="own-profile-form" class="form"><label>Display name <input name="displayName" maxlength="80" required autocomplete="off" value="${e(saved?.displayName || '')}"></label><label>Bio <textarea name="bio" maxlength="1000" rows="4">${e(saved?.bio || '')}</textarea></label><p class="note">Your account address always shows with this name. A name is not verified, and other accounts can use the same one.</p><div class="identity-edit-actions"><button class="btn btn-primary" type="submit">Save</button><button class="btn btn-quiet" type="button" data-edit-cancel>Cancel</button></div><p class="identity-edit-status" role="status"></p></form></details>`);
+  profileSavedFor = null;
+  const form = about.querySelector('#own-profile-form'), status = form.querySelector('.identity-edit-status'), save = form.querySelector('[type=submit]');
+  form.querySelector('[data-edit-cancel]').addEventListener('click', () => { form.reset(); status.textContent = ''; const details = form.closest('details'); details.open = false; details.querySelector('summary').focus(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    // A different or ended session must not save, or keep, what was typed for this account.
+    if (!signedIn()) { form.elements.displayName.value = ''; form.elements.bio.value = ''; writeEnded = {path:'write/profile', route:location.hash}; void render(); return; }
+    save.disabled = true; status.textContent = 'Saving…';
+    try {
+      await api('write/profile', { topic:'community', displayName:form.elements.displayName.value, bio:form.elements.bio.value }, form);
+      if (!form.isConnected) return;
+      profileSavedFor = who; void render();
+    } catch (error) {
+      if (!form.isConnected) return;
+      if (!signedIn()) { form.elements.displayName.value = ''; form.elements.bio.value = ''; return; }
+      save.disabled = false; status.textContent = `${displayError(error)} Nothing was saved. Your text is still here, so you can try again.`;
+    }
+  });
+}
+// The whole account, readable and selectable. The first six and last four characters are the
+// short form shown next to posts, so they are marked to match by eye.
+const fullAccount = address => `<span class="mono identity-account" data-account-address="${e(address)}"><b>${e(address.slice(0, 6))}</b>${e(address.slice(6, -4))}<b>${e(address.slice(-4))}</b></span>`;
+// An empty list means "nothing" only when the reads behind it succeeded.
+function fillActivityEmpty(empty) {
+  const tracked = empty.closest('#activity-tracked'), unread = tracked?.dataset.unread === 'true', other = tracked?.dataset.readOnly === 'true';
+  empty.innerHTML = activityFilter !== 'All' ? emptyState('No matching activity', 'Choose another activity filter.')
+    : unread ? emptyState('Activity could not be loaded', `Nothing is listed because some records for ${other ? 'this account' : 'your account'} could not be read. That is not the same as no activity.`, '<button class="btn btn-quiet" type="button" data-activity-reload>Try again</button>')
+    : other ? emptyState('No tracked activity', 'No proposals, support or challenges are recorded for this account.')
+    : emptyState('No tracked activity yet', 'Proposals, support and challenges you take part in will appear here.', '<a class="btn btn-quiet" href="#/">Explore proposals</a>');
+  empty.querySelector('[data-activity-reload]')?.addEventListener('click', () => void render());
+}
+
+// Private profiles have a narrower set of actions than the public application flow.
+function privateMemberProfile(address) {
+  return isPrivateHoneyDev() && !fullSigning() && signedInParticipation && communityWrites &&
+    deploymentValidated && walletConnected && account?.toLowerCase() === address.toLowerCase() &&
+    sessionAccount?.toLowerCase() === address.toLowerCase();
+}
+
+function membershipJourney(address, record) {
+  const identity = typeof record?.account === 'string' && record.account.toLowerCase() === address.toLowerCase() ? record : null;
+  const { state } = identityPresentation(identity);
+  const ready = state === 'ready-to-finalize';
+  const readyId = readyFinalizeId(identity, address);
+  const available = Boolean(readyId && canFinalizeIdentity(address));
+  // a signed-in owner with no application on record may start their own here. The flow re-checks all of it.
+  const applyHere = Boolean(noApplicationFor(identity, address) && canApplyPrivately(address));
+  const deadline = value => Number(value) > 0 ? identityDate(value)?.replaceAll('-', '\u2011').replace(' UTC', '\u00a0UTC') : null;
+  const date = deadline(identity?.challengeDeadline);
+  const response = deadline(identity?.responseDeadline);
+  const chainTime = 'Honey Dev chain time';
+  const benefit = 'You can already post and reply. Verified members in good standing can also create and edit Wiki pages.';
+  // form first: an application the owner can start shows its fields first. What it replaces in the lead stays here, closed.
+  const details = `<details><summary>How verification works</summary>${applyHere ? `
+    <p>${benefit}</p>` : ''}
+    <p>Applicants say how other members will recognize them. If a bond is required, tokens stay locked while the application is open.</p>
+    <p>Anyone can challenge an application during review. A challenge can lead to a dispute or rejection. If the window closes without a challenge, the applicant still needs to confirm in their wallet.</p>
+    <p>${applyHere ? 'On Honey Dev you can start your own application and, later, make the final confirmation. ' : ''}Verification applies to the account. It doesn’t confirm a display name or who uses it.</p>
+  </details>`;
+  if (state === 'verified') return `<section class="membership t-green" aria-labelledby="membership-title">
+    <div class="member-lead"><div class="member-receipt">${icon('badge-check')}<div>
+      <h2 id="membership-title" class="identity-pill">You’re a verified member</h2>
+      <p>Your badge appears beside your posts. As a member in good standing, you can create and edit Wiki pages.</p>
+    </div></div><a class="btn btn-primary" href="#/wiki">Explore the Wiki</a></div>
+    ${details}</section>`;
+
+  const unknown = state === 'unavailable' || (state === 'pending' && !date) ||
+    (ready && !readyId);
+  // This journey renders only on private Honey Dev (privateMemberProfile). Unless the owner may start their own (applyHere),
+  // a known account without one gets the process for reference, with no current step and no action.
+  const closed = state === 'none' && !applyHere;
+  const [title, message] = {
+    unavailable: ['We couldn’t check your membership', 'Try again to load the status for this account.'],
+    none: applyHere
+      ? ['Start your application', 'You can join Discord and post on the Forum before becoming a member. Apply once people know you from Discord voice calls and Forum contributions made with this account.']
+      : ['New applications are closed on Honey Dev', 'This account has no application to complete.'],
+    // the deadline is a chain timestamp. Honey Dev block time can trail wall time, so name the clock; the server's block time alone decides readiness.
+    pending: ['Your application is in review', `Anyone can challenge it until ${date}, ${chainTime}. That clock advances only as new blocks are added, so review can end later than your own clock suggests.`],
+    'ready-to-finalize': available
+      ? ['One confirmation left', 'Review and confirm in your wallet to become a verified member. No new deposit needed.']
+      : ['Verification is unfinished', 'The challenge window has closed. Final confirmation is unavailable here.'],
+    challenged: ['Your application was challenged', `The outcome is still open. ${response ? `If you haven’t responded, your defense is due by ${response}. ` : ''}You can’t respond here.`],
+    rejected: ['Your application was rejected', 'This account is unverified. You can’t apply again here.'],
+  }[unknown ? 'unavailable' : state];
+  const current = ready ? 2 : closed ? -1 : applyHere ? 0 : 1;
+  const stopped = ['challenged','rejected'].includes(state);
+  const steps = [
+    ['Application', closed ? 'A statement, plus a bond if one is required' : applyHere ? 'Your next step' : 'Submitted'],
+    ['Community review', ready ? (date ? `Challenge window closed ${date}, ${chainTime}` : 'Challenge window closed') :
+      ({pending:'Open to challenges',challenged:'Challenged',rejected:'Rejected'})[state] || 'Time for challenges'],
+    ['Wallet confirmation', ready ? (available ? 'Your next step' : 'Unavailable here') : stopped ? 'Unavailable' : 'Required if unchallenged'],
+  ];
+  const path = unknown || applyHere ? '' : `${closed ? '<h3 id="membership-outline">How it works, for reference</h3>' : ''}<ol aria-label="Verification steps">${steps.map(([label, note], i) => {
+    const done = i < current, active = i === current;
+    const mark = closed ? `<i>${i + 1}</i>` : icon(done ? 'check' : ['shield', 'clock', 'badge-check'][i]);
+    return `<li class="${done ? 'passed t-green' : active ? 'present' : 'future'}"${active ? ' aria-current="step"' : ''}>
+      <span class="member-cell" aria-hidden="true"><svg viewBox="0 0 40 44"><path d="M20 2 38 12V32L20 42 2 32V12Z"/></svg>${mark}</span>
+      <div><b>${label}</b><span>${e(note)}</span></div></li>`;
+  }).join('')}</ol>`;
+  const action = available ? '<div id="identity-flow">Checking available actions…</div>' :
+    unknown ? '<button class="btn btn-primary" id="identity-retry" type="button">Retry</button>' :
+    state === 'pending' ? '<button class="btn btn-quiet" data-identity-recheck type="button">Check status</button>' :
+    !signingChecked && !closed ? '<button class="btn btn-quiet" data-identity-recheck type="button">Check again</button>' : '';
+  return `<section class="membership ${closed ? 'member-closed t-neutral' : applyHere ? 'member-form t-neutral' : stopped ? 't-rose' : 't-amber'}" aria-labelledby="membership-title">
+    <div class="member-lead"><div>${applyHere ? '' : `
+      <div class="member-label">Membership${closed ? ' · Honey Dev' : unknown || stopped ? '' : ` · Step ${current + 1} of 3`}</div>`}
+      <h2 id="membership-title">${e(title)}</h2>
+      <p>${e(message)}</p>
+    </div>${action}</div>
+    ${closed ? `<div class="member-why t-blue">${icon('badge-check')}<div><h3>Why membership matters</h3>
+      <p>Verified members get a badge beside their posts and, while in good standing, can create and edit Wiki pages. You can already post and reply without it.</p></div></div>`
+      : applyHere ? '' : `<p class="member-benefit">${benefit}</p>`}
+    ${path}${applyHere ? '<div class="member-apply" id="identity-flow">Checking available actions…</div>' : ''}${details}</section>`;
+}
+
+// The one thing this viewer can do next, above the record. The connected wallet decides the wording.
+function identityNextHtml(identity, address, quoted) {
+  const own = walletConnected && account?.toLowerCase() === address.toLowerCase();
+  const finalizeAvailable = canFinalizeIdentity(address) && (quoted ? quoted.key === 'ready-to-finalize' : Boolean(readyFinalizeId(identity, address)));
+  const canAct = fullSigning() || finalizeAvailable;
+  // Without signing there is no step to offer: say what is on record and why nothing can be done here.
+  const view = quoted || (canAct ? identityNext(identity, { own, connected:walletConnected, canAct:true }) : identityReadOnlyNext(identity, { own, reason:signingChecked ? 'disabled' : 'unknown' }));
+  if (!view) return '';
+  const control = view.recheck ? '<button class="btn btn-quiet" type="button" data-identity-recheck>Check again</button>' : view.action === 'flow' && canAct ? `<button class="btn ${view.primary ? 'btn-primary' : 'btn-quiet'}" type="button" data-identity-jump>${e(view.button)}</button>` : view.action === 'keeper' ? `<a class="btn btn-quiet" href="#/disputes#keeper-standing">${e(view.button)}</a>` : '';
+  return `<div class="identity-next t-${view.tone}" data-next="${e(view.key)}"${view.readOnly ? ` data-read-only="${e(view.readOnly)}"` : ''}><span class="identity-next-label">${e(view.label)}</span><b>${e(view.title)}</b><p>${e(view.detail)}</p>${view.asOf ? `<small class="identity-next-asof">As of ${e(view.asOf)}</small>` : ''}${control}</div>`;
+}
+function wireIdentityNext(root) {
+  // The availability of on-chain actions is read once at start, so checking again starts over.
+  root.querySelector('[data-identity-recheck]')?.addEventListener('click', () => location.reload());
+  root.querySelector('[data-identity-jump]')?.addEventListener('click', () => {
+    const flow = document.querySelector('#identity-flow');
+    if (!flow) return;
+    flow.closest('.card')?.scrollIntoView({block:'start', behavior:'smooth'});
+    if (!walletConnected) document.querySelector('#wallet-connect')?.focus();
+  });
+}
+
+async function wireIdentityFlow(address, initialStatus) {
   const mount = document.querySelector('#identity-flow');
-  if (!mount || !signingAllowed) return;
+  const narrowMode = !fullSigning() && canFinalizeIdentity(address);
+  if (!mount || (!fullSigning() && !narrowMode)) return;
   if (!walletConnected) { mount.textContent = 'Connect a wallet to see available identity actions.'; return; }
-  const actor = account, draftKey = `${actor.toLowerCase()}:${address.toLowerCase()}`;
+  const actor = account;
+  const statusPath = `identity?account=${encodeURIComponent(address)}`;
+  // the private self-application is chosen only from a fresh status read for this account, never from a cached one.
+  // Any other answer, or no answer, leaves the finalize-only path below exactly as it was.
+  let privateApply = false;
+  if (narrowMode && canApplyPrivately(address) && (!initialStatus || typeof initialStatus !== 'object' || noApplicationFor(initialStatus.identity, address))) {
+    const fresh = await api(statusPath).catch(() => null);
+    if (!mount.isConnected || actor !== account) return;
+    if (fresh && noApplicationFor(fresh.identity, address) && canApplyPrivately(address)) privateApply = true;
+    else if (fresh && typeof fresh === 'object') initialStatus = fresh;
+  }
+  if (narrowMode && !privateApply) {
+    try {
+      const status = initialStatus && typeof initialStatus === 'object' ? initialStatus : await api(statusPath);
+      if (!mount.isConnected || actor !== account) return;
+      const appId = readyFinalizeId(status?.identity, address);
+      if (!appId || !canFinalizeIdentity(address)) {
+        if (mount.closest('.membership')) {
+          mount.textContent = status?.identity?.applicationStatus === 'pending' && status.identity.verified === false
+            ? 'Your application is on record and in review. Refresh the profile to see when the challenge window closes.'
+            : 'The verification record changed. Refresh the profile to check it.';
+        } else mount.closest('.card')?.remove();
+        return status;
+      }
+      mount.innerHTML = `<form class="form" id="identity-action"><div class="actions"><button class="btn btn-primary" type="submit" data-action="finalize">Complete verification</button></div></form><div id="identity-result" role="status"></div>`;
+      const form = mount.querySelector('form'), output = mount.querySelector('#identity-result');
+      let revision = 0;
+      form.onsubmit = async ev => {
+        ev.preventDefault(); const version = ++revision;
+        if (ev.submitter?.dataset.action !== 'finalize') return;
+        if (ev.submitter.dataset.expectedId !== undefined && ev.submitter.dataset.expectedId !== appId) { output.textContent = 'The verification record changed. Refresh the profile and try again.'; return; }
+        output.textContent = 'Checking verification status…';
+        try {
+          if (!canFinalizeIdentity(address)) throw Error('Verification finalization is unavailable on this deployment.');
+          const fresh = await api(statusPath);
+          if (!mount.isConnected || revision !== version || actor !== account) return;
+          const freshId = readyFinalizeId(fresh?.identity, address);
+          if (!freshId) throw Error('Your verification status changed and is no longer ready to complete. Refresh the profile.');
+          if (freshId !== appId) throw Error('Your verification application changed. Refresh the profile and try again.');
+          const result = await api('preview/identity', { account: actor, action: 'finalize', id: appId });
+          if (!mount.isConnected || revision !== version || actor !== account) return;
+          const select = record => ({
+            eligible: readyFinalizeId(record?.identity, address) === appId,
+            applicationId: String(record?.identity?.applicationId ?? ''),
+          });
+          result.tx._signingContext.observation = { path: statusPath, value: select(fresh), select };
+          output.replaceChildren();
+          await signStep(mount, output, result.tx, 'Complete verification', async () => {
+            const current = await wireIdentityFlow(address);
+            if (!current || readyFinalizeId(current.identity, address) !== appId) {
+              const out = mount.querySelector('#identity-result');
+              if (out) out.textContent = 'The verification record changed. Refresh the profile and try again.';
+              return;
+            }
+            const next = mount.querySelector('[data-action="finalize"]');
+            if (next) { next.dataset.expectedId = appId; next.form.requestSubmit(next); }
+          }, []);
+        } catch (err) {
+          if (!mount.isConnected || revision !== version) return;
+          output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare verification completion. Try again.' : displayError(err);
+        }
+      };
+      return status;
+    } catch (err) {
+      if (mount.isConnected) {
+        mount.replaceChildren(); const result = document.createElement('div'); result.id = 'identity-result'; result.textContent = `Could not check verification status. ${displayError(err)} `;
+        const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = () => wireIdentityFlow(address); result.append(retry); mount.append(result);
+      }
+      return;
+    }
+  }
+  const draftKey = `${actor.toLowerCase()}:${address.toLowerCase()}`;
   const draft = identityDrafts.get(draftKey) || {statement:'', link:''};
   identityDrafts.set(draftKey, draft);
   const quotePath = `identity-flow?account=${encodeURIComponent(actor)}&member=${encodeURIComponent(address)}`;
@@ -3003,30 +3892,124 @@ async function wireIdentityFlow(address) {
     const quote = await api(quotePath);
     if (!mount.isConnected || actor !== account) return;
     if (!quote || !/^0x[0-9a-f]{40}$/i.test(quote.account || '') || !/^0x[0-9a-f]{40}$/i.test(quote.member || '') || !/^\d+$/.test(String(quote.timestamp ?? ''))) throw Error('Could not check identity details');
-    const actions = identityActions(quote), fmt = raw => formatExactAmount(raw, quote.token).text;
+    const rawActions = identityActions(quote);
+    const actions = fullSigning() ? rawActions
+      : privateApply ? (canApplyPrivately(address) && privateApplyQuote(quote, address) ? rawActions.filter(item => item.action === 'apply') : [])
+      : canFinalizeIdentity(address) ? rawActions.filter(item => item.action === 'finalize') : [];
+    if (privateApply && !actions.length) {
+      // when funds are the only thing missing, say how much and offer the same re-check the waiting states use.
+      const missing = canApplyPrivately(address) ? privateApplyState(quote, address) : false;
+      if (typeof missing !== 'bigint') { mount.textContent = 'Applying is unavailable for this account right now. Refresh the profile to check it.'; return quote; }
+      const amount = formatExactAmount(missing, quote.token).text;
+      mount.replaceChildren(); const result = document.createElement('div'); result.id = 'identity-result';
+      result.textContent = `You need ${amount.slice(0, amount.lastIndexOf(' '))} more ${quote.token.symbol} to apply. Ask the test organizer for test tokens, then check again. `;
+      const again = document.createElement('button'); again.type = 'button'; again.id = 'identity-recheck'; again.className = 'text-action'; again.textContent = 'Check again';
+      again.addEventListener('click', ev => { ev.currentTarget.disabled = true; void wireIdentityFlow(address); }); result.append(again); mount.append(result);
+      return quote;
+    }
+    const journey = identityJourney(quote);
+    // Both cards read this one quote, so a refresh or a passed deadline changes them together.
+    const upper = document.querySelector('.identity-next');
+    if (upper && quote.member.toLowerCase() === address.toLowerCase()) {
+      const quotedNext = fullSigning() || actions.length
+        ? identityNextFromQuote(quote, { canAct: fullSigning() || actions.length > 0 })
+        : identityReadOnlyNext({ applicationStatus: quote.verified ? 'verified' : ({ apply:'none', window:'pending', complete:'ready-to-finalize', challenged:'challenged', rejected:'rejected' }[journey.stage] || 'none'), verified: quote.verified === true, challengeDeadline: quote.application?.challengeDeadline ?? null }, { own: journey.own, reason: 'disabled' });
+      const html = identityNextHtml(null, address, quotedNext);
+      if (html) { upper.insertAdjacentHTML('beforebegin', html); const fresh = upper.previousElementSibling; upper.remove(); wireIdentityNext(fresh.parentElement); }
+      // The record row reads the same quote, so a recorded or missed defense shows its deadline as past.
+      const record = document.querySelector('.identity-record'), defense = identityDefenseRow(quote);
+      record?.querySelector('[data-record=defense]')?.remove();
+      if (record && defense) record.insertAdjacentHTML('beforeend', `<div data-record="defense"><span>${e(defense[0])}</span><b>${e(defense[1])}</b></div>`);
+    }
+    if (!fullSigning() && !actions.length) { mount.closest('.card')?.remove(); return quote; }
+    const fmt = raw => formatExactAmount(raw, quote.token).text;
     const evidenceNeeded = actions.some(action => action.evidence);
     const feeAction = actions.some(item => ['challenge-application','defend-member'].includes(item.action));
     const shortfall = BigInt(quote.feeCost) > BigInt(quote.feeBalance) ? BigInt(quote.feeCost) - BigInt(quote.feeBalance) : 0n;
     const responseDate = identityDate(quote.memberChallenge?.responseDeadline);
-    const memberNotice = quote.memberChallenge ? `<p class="notice">Membership challenge${quote.memberChallenge.status === 1 ? (responseDate ? ` · Response due ${e(responseDate)}` : '') : ' · In Disputes'}</p>` : '';
-    const actionButtons = actions.map(item => `<button class="btn btn-primary" type="submit" data-action="${e(item.action)}">${e(item.label)}</button>${item.deadline ? `<p class="note">Respond by ${e(identityDate(item.deadline) || 'the deadline')}.</p>` : ''}`).join('');
+    const memberDefense = quote.memberChallenge && quote.verified ? identityDefenseRow(quote) : null;
+    const memberNotice = quote.memberChallenge ? `<p class="notice">Membership challenge${quote.memberChallenge.status === 1 ? (memberDefense ? ` · ${e(memberDefense[0])} ${e(memberDefense[1])}` : responseDate ? ` · Response due ${e(responseDate)}` : '') : ' · In Disputes'}</p>` : '';
     const paymentAction = actions.find(item => item.action === 'apply' || /^(challenge|defend)-/.test(item.action));
     const deposit = paymentAction?.action === 'apply' ? quote.applicationBond : paymentAction?.action.startsWith('challenge-') ? quote.challengeBond : quote.responseBond;
     const due = BigInt(deposit) > BigInt(quote.available) ? BigInt(deposit) - BigInt(quote.available) : 0n;
-    const quoteRows = [['Your available deposit', fmt(quote.available)], ...(paymentAction ? [['Required deposit', fmt(deposit)], ['You will pay', fmt(String(due + (feeAction ? shortfall : 0n)))]] : [])].filter(([, value]) => value !== 'Unavailable');
+    const amountText = raw => { const text = fmt(raw); return text === 'Unavailable' ? 'the required amount' : text; };
+    const primary = paymentAction || actions[0];
+    const path = primary ? identityPath(primary.action, quote) : null;
+    const blocked = path?.blocked === true;
+    const actionButtons = actions.map(item => `<button class="btn btn-primary" type="submit" data-action="${e(item.action)}"${item.action === 'apply' && blocked ? ' disabled' : ''}>${e(item.label)}</button>${item.deadline ? `<p class="note">Respond before ${e(identityDate(item.deadline) || 'the deadline')}.</p>` : ''}`).join('');
+    // Steps needed earlier in this visit and no longer needed were completed here.
+    const pathKey = primary ? `${primary.action}:${primary.id ?? ''}` : '';
+    if (draft.pathKey !== pathKey) { draft.pathKey = pathKey; draft.needed = new Set(); }
+    const pathSteps = (path?.steps || []).map(step => ({...step, done:step.state === 'skipped' && draft.needed.has(step.key), copy:identityStepCopy(step, path, amountText, primary.label)}));
+    for (const step of pathSteps) if (step.state === 'needed') draft.needed.add(step.key);
+    const nextStep = pathSteps.find(step => step.state === 'needed');
+    const skipped = pathSteps.filter(step => step.state === 'skipped' && !step.done).length, finished = pathSteps.filter(step => step.done).length;
+    let number = 0;
+    const pathHtml = path && pathSteps.length > 1 ? `<section class="identity-path" aria-labelledby="identity-path-title"><div class="identity-path-head"><h3 id="identity-path-title">Your steps to ${e(primary.label.toLowerCase())}</h3><p><b>${path.remaining} ${path.remaining === 1 ? 'step' : 'steps'} left</b>${finished ? ` · ${finished} done` : ''}${skipped ? ` · ${skipped} skipped for this wallet` : ''}</p></div><ol class="identity-steps">${pathSteps.map(step => { const state = step.done ? 'done' : step.state === 'skipped' ? 'skipped' : step.state === 'unavailable' ? 'unavailable' : step === nextStep && !blocked ? 'next' : 'upcoming'; if (step.state === 'needed') number++; return `<li data-state="${state}" data-step="${e(step.key)}"${state === 'next' ? ' aria-current="step"' : ''}><span class="identity-step-mark" aria-hidden="true">${state === 'done' ? icon('check') : state === 'skipped' ? '–' : state === 'unavailable' ? '!' : number}</span><div><p class="identity-step-title"><b>${e(step.copy.title)}</b><span class="identity-step-kind" data-kind="${e(step.kind)}">${e(state === 'done' ? 'Done' : state === 'skipped' ? 'Not needed' : state === 'unavailable' ? 'Unavailable' : step.copy.kind)}</span></p><p>${e(state === 'done' ? 'Completed. It stays done if you leave and come back.' : step.copy.detail)}</p></div></li>`; }).join('')}</ol><p class="note" data-identity-path-note>Each step left is a separate transaction. Your wallet decides how and when it asks you to approve them, and some wallets group several. You can stop after any step. Finished steps stay finished, and this page picks up where you left off.</p></section>` : '';
+    const money = identityMoney(path, primary?.action === 'apply');
+    // Guidance only, from the same quote as the application steps. Never changes signing eligibility.
+    let fundingHint = '';
+    if (publicTestDao && fullSigning() && primary?.action === 'apply' && address.toLowerCase() === actor.toLowerCase() &&
+        quote.account.toLowerCase() === actor.toLowerCase() && quote.member.toLowerCase() === actor.toLowerCase()) {
+      fundingHint = 'You pay real network fees in xDAI on Gnosis. The deposit uses test tokens.';
+      if (/^\d+$/.test(quote.balance) && due > BigInt(quote.balance)) {
+        const missing = fmt(String(due - BigInt(quote.balance)));
+        if (missing !== 'Unavailable') fundingHint += ` You need ${missing} more to apply. Ask the test organizer for test tokens, then check again.`;
+      }
+    }
+    const moneyRows = money ? money.map(row => [row.label, row.raw === null ? 'Shown by your wallet' : row.raw === '0' ? 'Nothing' : fmt(row.raw), row.detail, row.key]).filter(([, value]) => value !== 'Unavailable') : [['Your available deposit', fmt(quote.available)]].filter(([, value]) => value !== 'Unavailable');
+    const moneyHtml = moneyRows.length ? `<div class="rec identity-money">${moneyRows.map(([label,value,detail,key]) => `<div${key ? ` data-money="${e(key)}"` : ''}><span>${e(label)}${detail ? `<small>${e(detail)}</small>` : ''}</span><b>${e(value)}</b></div>`).join('')}</div>` : '';
+    const stageNames = { apply:'Apply', window:'Open to challenge', complete:'Complete', verified:'Verified' };
+    const stagesHtml = journey.own || quote.application || quote.verified ? `<ol class="identity-stages" aria-label="Verification progress">${journey.steps.map(step => `<li data-state="${step.state}"${step.state === 'current' ? ' aria-current="step"' : ''}><i aria-hidden="true">${step.state === 'done' ? icon('check') : ''}</i><span>${stageNames[step.key]}</span></li>`).join('')}</ol>` : '';
+    const wait = journey.wait, waitDate = identityDate(wait?.deadline), checked = identityDate(quote.timestamp);
+    const left = '';
+    const waitCopy = journey.stage === 'window' ? (journey.own
+        ? ['amber', 'Waiting for the challenge window', `Closes ${waitDate || 'soon'}${left}`, 'Nothing to confirm in your wallet now. Your application is recorded, so you can close this page. Come back to this profile after the window closes and complete verification in one step.']
+        : ['amber', 'Open to challenge', `Until ${waitDate || 'the deadline'}${left}`, 'Anyone who doubts this application can challenge it before the window closes. After that the applicant can complete verification.'])
+      : journey.stage === 'complete' ? (journey.own
+        ? ['blue', 'Ready to complete', 'The challenge window has closed', 'One step left. Complete verification below. No new deposit is needed.']
+        : ['blue', 'Ready to complete', 'The challenge window has closed', 'The applicant can now complete verification.'])
+      : wait?.kind === 'defend' ? (journey.own
+        ? ['rose', journey.stage === 'challenged' ? 'Your application was challenged' : 'Your membership was challenged', `Defend before ${waitDate || 'the deadline'}${left}`, 'Add a statement or link below and defend before the deadline. If no defense is given by then, only the challenger can claim the default.']
+        : ['rose', journey.stage === 'challenged' ? 'Application challenged' : 'Membership challenged', `Defense due before ${waitDate || 'the deadline'}${left}`, 'Only this account can defend. After the deadline only the challenger can claim the default.'])
+      : wait?.kind === 'default' ? ['rose', 'Defense deadline passed', `Closed ${waitDate || ''}`.trim(), [quote.application, quote.memberChallenge].some(item => item?.challenger?.toLowerCase() === quote.account.toLowerCase()) ? 'No defense was given in time. Only you, the challenger, can claim the default. Keepers are not deciding this.' : 'No defense was given in time. Only the challenger can claim the default. Keepers are not deciding this.']
+      : wait?.kind === 'keepers' ? ['rose', 'Keepers are deciding', 'In Disputes', journey.own ? 'Nothing to confirm in your wallet now. You can close this page and come back to this profile for the ruling.' : 'Keepers are deciding this in Disputes.']
+      : wait?.kind === 'resolve' ? ['blue', 'Keepers have ruled', 'Ready to resolve', 'Anyone can resolve this to apply the ruling.']
+      : journey.stage === 'verified' && journey.own ? ['green', 'You are verified', 'Nothing left to do here', 'Your account is verified. You can stake to serve as a Keeper.']
+      : journey.stage === 'rejected' && journey.own ? ['neutral', 'Your application was rejected', 'You can apply again', 'Start a new application below when you are ready.']
+      : null;
+    const waiting = ['window','keepers'].includes(wait?.kind);
+    const doneLinks = journey.stage === 'verified' && journey.own ? `<div class="actions"><a class="btn btn-primary" href="#/disputes#keeper-standing">Become a Keeper</a>${agentLinksAvailable() ? `<a class="btn btn-quiet" href="#/u/${e(address)}" data-identity-agents>Link an agent</a>` : ''}<a class="btn btn-quiet" href="#/forum">Go to the Forum</a></div>` : '';
+    const waitHtml = waitCopy ? `<section class="identity-wait t-${waitCopy[0]}" data-wait="${e(wait?.kind || journey.stage)}"><p class="identity-wait-when"><span class="pill">${e(waitCopy[1])}</span><b>${e(waitCopy[2])}</b></p><p>${e(waitCopy[3])}</p>${doneLinks}${waiting || wait?.deadline ? `<p class="identity-wait-foot">${checked ? `<span>As of ${e(checked)}</span>` : ''}<button class="text-action" type="button" id="identity-recheck">Check again</button></p>` : ''}</section>` : '';
+    const startHint = nextStep && !blocked && path.remaining > 1 ? `<p class="note identity-start">Starts with step 1 of ${path.remaining}: ${e(nextStep.copy.title)}.</p>` : '';
     const rules = fields([['Challenge deposit', fmt(quote.challengeBond)], ['Defense deposit', fmt(quote.responseBond)], ['Challenge period', formatDuration(quote.challengeDuration)], ['Response period', formatDuration(quote.responseDuration)]]);
-    mount.innerHTML = `${memberNotice}<div class="rec">${quoteRows.map(([label,value]) => `<div><span>${e(label)}</span><b>${e(value)}</b></div>`).join('')}</div><details><summary>How verification works</summary>${rules}</details>${feeAction ? `<p class="note">Shared Disputes fee pool: ${e(fmt(quote.feeBalance))} of ${e(fmt(quote.feeCost))} needed. Funding is shared and non-refundable.</p>${shortfall ? `<p class="notice">Your payment includes ${e(fmt(String(shortfall)))} for the shared fee.</p>` : ''}` : ''}${actions.length ? `<form class="form" id="identity-action">${evidenceNeeded ? `<label>Statement <textarea name="statement" maxlength="500" rows="3" placeholder="Explain your application or challenge"></textarea></label><label>Evidence link <input name="link" type="url" maxlength="512" placeholder="https://…"></label><p class="note">Provide a statement or link. Save a copy of your evidence. The public record identifies the evidence you provided.</p><span id="identity-evidence-hash" hidden></span>` : ''}<div class="actions">${actionButtons}</div></form>` : '<p class="note">No identity action is available for this wallet right now.</p>'}<div id="identity-result" role="status"></div>`;
+    // form first: the private self-application leads with its two fields, then one summary of what applying takes.
+    // The step list, the full breakdown, the rules and the exact fingerprint stay available in closed disclosures below the action.
+    const applyTerms = privateApply ? [
+      ...(money ? [
+        ['Locked while your application is open', fmt(path.locks), 'A challenge can lead to a dispute or rejection. Whether a ruling can take this amount is not shown here.', 'locked'],
+        ['From your wallet', path.total === '0' ? 'Nothing' : fmt(path.total), path.total === '0' ? 'Your deposit already covers it. Network fees are extra and shown by your wallet.' : 'Network fees are extra and shown by your wallet.', 'wallet'],
+        ...money.filter(row => row.key === 'fee' && row.raw !== '0').map(row => [row.label, fmt(row.raw), row.detail, 'fee']),
+      ] : moneyRows),
+      ...(path ? [['Wallet steps left', String(path.remaining), 'Your wallet may group steps.', 'steps']] : []),
+      ['Open to challenge', formatDuration(quote.challengeDuration), 'If unchallenged, confirm once more in your wallet.', 'window'],
+    ].filter(([, value]) => value !== 'Unavailable') : [];
+    const applyHtml = privateApply ? `${waitHtml}${memberNotice}<form class="form" id="identity-action"><label>How will other members recognize you? <textarea name="statement" maxlength="500" rows="3" placeholder="Your Discord name and something you contributed"></textarea></label><p class="note" data-identity-evidence>Save a copy to share yourself if asked. Honey sends only a public, permanent fingerprint. Anyone who guesses your statement can match it.</p>${applyTerms.length ? `<div class="rec identity-money" data-identity-terms>${applyTerms.map(([label,value,detail,key]) => `<div${key ? ` data-term="${e(key)}"` : ''}><span>${e(label)}${detail ? `<small>${e(detail)}</small>` : ''}</span><b>${e(value)}</b></div>`).join('')}</div>` : ''}${blocked ? '<p class="notice" data-identity-blocked>Applying is unavailable here. Honey cannot read whether the identity registry may lock your deposit on this network.</p>' : ''}<div class="actions">${actionButtons}</div>${startHint}</form><div id="identity-result" role="status"></div><details><summary>Steps and amounts</summary>${pathHtml}${moneyHtml}${rules}</details><details><summary>Statement fingerprint</summary><p class="note">Honey sends only a SHA-256 digest of your statement, not the statement itself, so save a copy you can share yourself if asked.</p><p class="note" data-identity-fingerprint>Statement fingerprint recorded with your application: <span id="identity-evidence-hash" class="mono"></span>. It is public and permanent. Anyone who has or guesses the same statement can match it, so a short statement is not private. Honey cannot show the statement from the fingerprint, and other members only see it if you share it.</p></details>` : '';
+    mount.innerHTML = privateApply ? applyHtml : `${stagesHtml}${waitHtml}${memberNotice}${pathHtml}${moneyHtml}${fundingHint ? `<p class="note" data-apply-funds>${e(fundingHint)}</p>` : ''}<details><summary>How verification works</summary>${rules}</details>${feeAction ? `<p class="note">Shared Disputes fee pool: ${e(fmt(quote.feeBalance))} of ${e(fmt(quote.feeCost))} needed. Funding is shared. Honey shows no way to get it back.</p>${shortfall ? `<p class="notice">Your payment includes ${e(fmt(String(shortfall)))} for the shared fee.</p>` : ''}` : ''}${actions.length ? `<form class="form" id="identity-action">${evidenceNeeded ? `<label>Statement <textarea name="statement" maxlength="500" rows="3" placeholder="Explain your application or challenge"></textarea></label><label>Evidence link <input name="link" type="url" maxlength="512" placeholder="https://…"></label><p class="note">Provide a statement or link. Honey sends only a SHA-256 digest of them, not the statement or link itself, so save a copy you can share.</p>${blocked ? '<p class="notice" data-identity-blocked>Applying is unavailable here. Honey cannot read whether the identity registry may lock your deposit on this network.</p>' : ''}<span id="identity-evidence-hash" hidden></span>` : ''}<div class="actions">${actionButtons}</div>${startHint}</form>` : waitCopy ? '' : '<p class="note">No identity action is available for this wallet right now.</p>'}<div id="identity-result" role="status"></div>`;
+    mount.querySelector('#identity-recheck')?.addEventListener('click', ev => { ev.currentTarget.disabled = true; void wireIdentityFlow(address); });
+    mount.querySelector('[data-identity-agents]')?.addEventListener('click', () => { const editor = document.querySelector('#agent-link-editor'); if (editor) { editor.open = true; editor.scrollIntoView({block:'nearest'}); } });
     const form = mount.querySelector('form'), output = mount.querySelector('#identity-result');
     if (!form) return quote;
     let revision = 0;
     if (evidenceNeeded) {
-      form.elements.statement.value = draft.statement; form.elements.link.value = draft.link;
+      // single statement: the private self-application has no link field. Its link is always empty, never a draft left by another flow.
+      form.elements.statement.value = draft.statement; if (!privateApply) form.elements.link.value = draft.link;
       const updateEvidence = async () => {
-        draft.statement = form.elements.statement.value; draft.link = form.elements.link.value;
+        draft.statement = form.elements.statement.value; if (!privateApply) draft.link = form.elements.link.value;
         const hash = mount.querySelector('#identity-evidence-hash');
         const version = ++revision; output.replaceChildren();
-        if (!draft.statement.trim() && !draft.link.trim()) { hash.textContent = 'Enter a statement or link'; return; }
-        const digest = await evidenceDigest(draft.statement.trim(), draft.link.trim());
+        if (privateApply ? !draft.statement.trim() : !draft.statement.trim() && !draft.link.trim()) { hash.textContent = privateApply ? 'Enter your statement' : 'Enter a statement or link'; return; }
+        const digest = await evidenceDigest(draft.statement.trim(), privateApply ? '' : draft.link.trim());
         if (mount.isConnected && version === revision) hash.textContent = digest;
       };
       form.addEventListener('input', updateEvidence); await updateEvidence();
@@ -3038,10 +4021,16 @@ async function wireIdentityFlow(address) {
       if (ev.submitter.dataset.expectedId !== undefined && ev.submitter.dataset.expectedId !== String(chosen.id ?? '')) { output.textContent = 'The verification record changed. Choose the action again.'; return; }
       output.textContent = 'Checking the chain…';
       try {
-        const statement = draft.statement.trim(), link = draft.link.trim();
-        const evidenceError = chosen.evidence && identityEvidenceRefusal(statement, link);
+        const statement = draft.statement.trim(), link = privateApply ? '' : draft.link.trim();
+        const evidenceError = privateApply ? !statement && 'Say how other members will recognize you before applying.' : chosen.evidence && identityEvidenceRefusal(statement, link);
         if (evidenceError) throw Error(evidenceError);
         const q = await api(quotePath);
+        if (!fullSigning() && privateApply) {
+          // Fresh status and a fresh quote before every prepared step; both must still say "own account, nothing on record".
+          const record = await api(statusPath);
+          if (!mount.isConnected || revision !== version || actor !== account) return;
+          if (chosen.action !== 'apply' || chosen.id !== undefined || !canApplyPrivately(address) || !noApplicationFor(record?.identity, address) || !privateApplyQuote(q, address)) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
+        } else if (!fullSigning() && (!canFinalizeIdentity(address) || chosen.action !== 'finalize' || !q.application || String(q.application.id) !== String(chosen.id))) throw Error('Verification finalization is unavailable on this deployment.');
         if (!identityActions(q).some(item => item.action === chosen.action && item.id === chosen.id)) throw Error('The identity state changed. Refresh the profile before preparing this action.');
         const bond = chosen.action === 'apply' ? BigInt(q.applicationBond) : chosen.action.startsWith('challenge-') ? BigInt(q.challengeBond) : chosen.action.startsWith('defend-') ? BigInt(q.responseBond) : 0n;
         const need = bond > BigInt(q.available) ? bond - BigInt(q.available) : 0n;
@@ -3049,7 +4038,7 @@ async function wireIdentityFlow(address) {
         const input = {account:actor, action:chosen.action};
         let label = chosen.label;
         if (need > 0n) {
-          if (BigInt(q.allowance) < need) { input.action = 'approve'; input.amount = BigInt(q.allowance) ? '0' : String(need); input.fundingAmount = String(need); label = input.amount === '0' ? 'Clear the existing identity deposit allowance' : `Approve ${fmt(String(need))}`; }
+          if (BigInt(q.allowance) < need) { input.action = 'approve'; input.amount = BigInt(q.allowance) ? '0' : String(need); input.fundingAmount = String(need); label = input.amount === '0' ? 'Clear an earlier token permission' : `Allow a transfer of ${fmt(String(need))}`; }
           else { input.action = 'deposit'; input.amount = String(need); label = `Deposit ${fmt(String(need))}`; }
         } else if (lock) {
           input.action = 'approve-manager'; input.amount = lock; label = lockLabel;
@@ -3061,8 +4050,13 @@ async function wireIdentityFlow(address) {
           if (chosen.action === 'challenge-member') input.member = address;
           if (chosen.evidence) input.evidenceHash = await evidenceDigest(statement, link);
         }
+        // privately, only the four steps of a self-application are ever prepared, each for this account with quote amounts.
+        if (privateApply && !fullSigning() && (input.account !== actor || !['approve','deposit','approve-manager','apply'].includes(input.action) || (input.action === 'approve-manager' && input.amount !== q.applicationBond) || (input.action === 'apply' && !/^0x[0-9a-f]{64}$/.test(input.evidenceHash || '')))) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
         const result = await api('preview/identity', input);
         if (!mount.isConnected || revision !== version || actor !== account) return;
+        if (privateApply && !fullSigning() && (!canApplyPrivately(address) || result.tx?.deployment !== 'test-dao-fork' || result.tx?.chainId !== 31337 || String(result.tx?.from || '').toLowerCase() !== actor.toLowerCase())) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
+        const actionDeadline = chosen.deadline ?? (chosen.action === 'challenge-application' ? q.application?.challengeDeadline : undefined);
+        if (result.tx?.display) { if (actionDeadline) result.tx.display.deadline = String(actionDeadline); else delete result.tx.display.deadline; }
         const select = record => ({
           eligible: identityActions(record).some(item => item.action === chosen.action && item.id === chosen.id),
           token:record.token, available:record.available, balance:record.balance, allowance:record.allowance,
@@ -3072,9 +4066,34 @@ async function wireIdentityFlow(address) {
           ...(feeAction ? {feeCost:record.feeCost,feeBalance:record.feeBalance} : {})
         });
         result.tx._signingContext.observation = {path:quotePath,value:select(q),select};
+        // consent: for a private self-application only. Each review must show who is permitted and what is recorded, bound to the SDK-checked preview:
+        // exact submitted action, intent, amounts and funding; ledger and registry equal in quote and preview; exact destination; the spender or manager as the
+        // exact argument word at its ABI position with exact calldata length; the previewed evidenceHash equal to the submitted one. If any required detail
+        // cannot be verified the review is refused before it opens. Display only: nothing here is sent or signed.
+        if (privateApply && !fullSigning()) {
+          const t = result.tx, intent = t.intent || {}, data = typeof t.data === 'string' ? t.data.toLowerCase() : '', rows = [];
+          const addr = (a, b) => typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a) && typeof b === 'string' && a.toLowerCase() === b.toLowerCase() ? a : '';
+          const ledger = addr(q.ledger, result.ledger), registry = addr(q.registry, result.registry);
+          const dest = a => Boolean(a) && typeof t.to === 'string' && t.to.toLowerCase() === a.toLowerCase();
+          const word = (n, a, words) => Boolean(a) && /^0x[0-9a-f]+$/.test(data) && data.length === 10 + 64 * words && data.slice(10 + 64 * (n - 1), 10 + 64 * n) === '000000000000000000000000' + a.slice(2).toLowerCase();
+          const amount = typeof input.amount === 'string' && /^\d+$/.test(input.amount) && String(intent.amount) === input.amount;
+          if (input.action === 'approve' && intent.kind === 'token.approve' && t.contract === 'Honey' && amount && word(1, ledger, 2) && (input.fundingAmount === undefined ? t.fundingIntent === undefined : intent.funding === 'identity.deposit' && t.fundingIntent?.kind === 'identity.deposit' && String(t.fundingIntent.amount) === input.fundingAmount)) {
+            if (input.amount === '0') rows.push(['Permission cleared for', 'Identity stake registry', 'Clears an earlier permission. Grants nothing and moves no tokens.', ['Identity stake registry contract', ledger]]);
+            else rows.push(['May transfer', 'Identity stake registry', 'It may move up to this exact amount from your wallet into your deposit. Nothing moves yet. If you stop here, the permission stays in place unused.', ['Identity stake registry contract', ledger]]);
+          } else if (input.action === 'deposit' && intent.kind === 'identity.deposit' && t.contract === 'IdentityStakeRegistry' && amount && dest(ledger)) {
+            rows.push(['Deposit held by', 'Identity stake registry', 'Moves this amount from your wallet into your deposit. Nothing is locked until you apply.', ['Identity stake registry contract', ledger]]);
+          } else if (input.action === 'approve-manager' && intent.kind === 'identity.approveManager' && t.contract === 'IdentityStakeRegistry' && amount && input.amount === q.applicationBond && dest(ledger) && word(2, registry, 3)) {
+            rows.push(['May lock', 'Identity registry', 'It may lock up to this exact amount of your deposit for verification. Nothing is locked yet. If you stop here, the permission stays in place unused.', ['Identity registry contract', registry]]);
+          } else if (input.action === 'apply' && intent.kind === 'identity.apply' && t.contract === 'IdentityRegistry' && dest(registry) && typeof intent.evidenceHash === 'string' && /^0x[0-9a-f]{64}$/.test(intent.evidenceHash) && intent.evidenceHash === input.evidenceHash) {
+            rows.push(['Locked by', 'Identity registry', 'Locks this amount of your deposit while your application is open.', ['Identity registry contract', registry]]);
+            rows.push(['Recorded publicly', 'Statement fingerprint', 'A fingerprint of your statement is recorded with your application. It is public and permanent. Anyone who has or guesses the same statement can match it. Honey sends only the fingerprint.', ['Statement fingerprint (SHA-256)', intent.evidenceHash]]);
+          }
+          if (!rows.length) throw Error('Could not verify this action. Review it again.');
+          t._signingContext.consentRows = rows;
+        }
         // A checked plan names the permission step from its own calls. Elsewhere it is listed as an upcoming step.
         output.replaceChildren();
-        if (lock) { const note = document.createElement('p'); note.className = 'note'; note.textContent = identityLockNote; output.append(note); }
+        if (lock && need === 0n) { const note = document.createElement('p'); note.className = 'note'; note.textContent = identityLockNote; output.append(note); }
         await signStep(mount, output, result.tx, label, async () => {
           const current = await wireIdentityFlow(address);
           if (!current) return;
@@ -3085,7 +4104,7 @@ async function wireIdentityFlow(address) {
           }
           const next = mount.querySelector(`[data-action="${chosen.action}"]`);
           if (next) { next.dataset.expectedId = String(chosen.id ?? ''); next.form.requestSubmit(next); }
-        }, input.action === chosen.action ? [] : [...(input.action === 'approve' ? [...(input.amount === '0' ? ['Approve deposit'] : []), 'Deposit tokens'] : []), ...(lock && input.action !== 'approve-manager' && result.tx.deployment !== 'test-dao' ? [lockLabel] : []), chosen.label], chosen.action === 'apply' && input.action !== 'apply' ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
+        }, identityFollowing({chosen, input, need, lockLabel, quote:q, fmt, testDao:result.tx.deployment === 'test-dao'}), chosen.action === 'apply' && input.action !== 'apply' ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
       } catch (err) {
         if (!mount.isConnected || revision !== version) return;
         output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare this identity action. Try again.' : displayError(err);
@@ -3114,8 +4133,8 @@ async function mySupport() {
     const id = encodeURIComponent(row.proposalId);
     const d = await api(`proposals/${id}`).catch(() => null);
     const title = row.proposalId === '1' ? 'Support without backing a proposal' : d?.metadata?.title || titleFor(row.proposalId);
-    const type = row.proposalId === '1' ? 'Conviction' : signaling(d?.data) ? 'Signaling proposal' : 'Funding proposal';
-    const author = row.proposalId === '1' || !d ? '' : postAuthor(await namedAuthor(d.creator || d.data?.submitter), forumActor(), e, {link:true});
+    const type = row.proposalId === '1' ? 'Conviction' : !d?.data ? 'Proposal' : signaling(d.data) ? 'Signaling proposal' : 'Funding proposal';
+    const author = row.proposalId === '1' || !d ? '' : postAuthor(await namedAuthor(d.creator || d.data?.submitter), forumActor(), e, {link:true, address:true});
     return `<article class="account-support-row"><div><p class="forum-type">${type}</p><h2><a href="#/proposal/${id}">${e(title)}</a></h2>${author}</div><strong>${e(amount(row.stakeRaw))}</strong></article>`;
   }));
   return `${intro}<div class="account-support-total"><strong>${e(amount(summary.totalStakeRaw))}</strong><p>Supporting proposals</p></div>
@@ -3127,7 +4146,10 @@ async function activity(viewedAddress = null) {
   const subject = viewedAddress || (walletConnected ? account : null);
   const readOnly = !!viewedAddress && (!walletConnected || viewedAddress.toLowerCase() !== account.toLowerCase());
   const canAct = signingAllowed && !readOnly;
-  const head = heading(readOnly ? 'Participation' : 'My activity', readOnly ? `Read-only activity for ${subject}` : 'What needs you, what you hold, and everything you are part of.');
+  // A visitor needs to see whose record this is and a way back to the profile, at every width.
+  const head = readOnly
+    ? `<nav class="crumbs"><a href="#/u/${e(subject)}">Profile</a> › Participation</nav><div class="head activity-subject"><div><h1>Participation</h1><p>Read-only public activity recorded for account <a class="activity-subject-account" href="#/u/${e(subject)}" title="View this account's profile">${fullAccount(subject)}</a></p></div></div>`
+    : heading('My activity', 'What needs you, what you hold, and everything you are part of.');
   if (!subject) return head + `<div class="d-grid activity-grid"><div class="col">${card('Connect your wallet', '<p>Use the wallet menu to see your activity.</p>')}</div></div>`;
   const key = `${network}:${subject.toLowerCase()}`;
   if (key !== activityKey) {activityKey = key; activityPageLimit = 1; activityFilter = 'All'; activityRowLimit = 6;}
@@ -3176,16 +4198,23 @@ async function activity(viewedAddress = null) {
   const labels = { 'vote-needed': 'Vote needed', voted: 'Vote submitted', waiting: 'Waiting', appeal: 'Appeal', unsupported: 'In progress' };
   const actions = cases.map((row, i) => ({row, detail: details[i]})).filter(({row}) => row.status === 'vote-needed');
   const decisionActions = (decisionPage?.rows || []).filter(row => row.status === 'Open' && row.data.voter?.canVote && row.data.voter.state === 'Absent');
-  const decisionRows = decisionActions.map(row => `<div class="activity-action"><span class="activity-icon decision" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"></rect><path d="m8 12 3 3 5-6"></path></svg></span><div><b>${row.title ? `Decision #${e(row.id)} · ${e(row.title)}` : `Decision #${e(row.id)}`}</b><p>Your vote is needed</p></div><div class="activity-status"><b>Vote needed</b></div><a class="btn btn-primary" href="#/decisions/${e(row.id)}">Vote</a></div>`).join('');
+  // Same condition the Decision and case pages use to withhold wallet actions. A refusal that was verified and a check that failed are different facts.
+  const hereRefused = network === 'deployment' && !signingAllowed && signingChecked, hereUnknown = network === 'deployment' && !signingAllowed && !signingChecked;
+  const decisionRows = decisionActions.map(row => `<div class="activity-action"><span class="activity-icon decision" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"></rect><path d="m8 12 3 3 5-6"></path></svg></span><div><b>${row.title ? `Decision #${e(row.id)} · ${e(row.title)}` : `Decision #${e(row.id)}`}</b><p>You are eligible to vote</p></div><div class="activity-status"><b>Voting open</b>${hereRefused ? '<p>You can’t vote here</p>' : hereUnknown ? '<p>Whether you can vote here could not be checked</p>' : ''}</div><a class="btn btn-primary" href="#/decisions/${e(row.id)}">${hereRefused || hereUnknown ? 'View decision' : 'Vote'}</a></div>`).join('');
   const actionRows = actions.map(({row, detail}) => {
     const caseId = detail?.court?.coreDispute;
     const round = /^\d+$/.test(String(row.roundId ?? '')) ? (BigInt(row.roundId) + 1n).toString() : null;
     const title = `Review ${/^\d+$/.test(String(caseId ?? '')) ? `case #${caseId}` : 'case'}${round ? ` · Round ${round}` : ''}`;
-    return `<div class="activity-action"><span class="activity-icon case" aria-hidden="true"><svg class="icon"><use href="#i-scale"></use></svg></span><div><b>${e(title)}</b><p>You were drafted as a Keeper</p></div><div class="activity-status"><b>Vote needed</b><p>Cast your vote</p></div><a class="btn btn-primary" href="${e(caseHref(row))}">Review case</a></div>`;
+    return `<div class="activity-action"><span class="activity-icon case" aria-hidden="true"><svg class="icon"><use href="#i-scale"></use></svg></span><div><b>${e(title)}</b><p>You were drafted as a Keeper</p></div><div class="activity-status">${hereRefused ? '<b>Ruling due</b><p>You can’t rule here</p>' : hereUnknown ? '<b>Ruling due</b><p>Whether you can rule here could not be checked</p>' : '<b>Ruling needed</b>'}</div><a class="btn btn-primary" href="${e(caseHref(row))}">Review case</a></div>`;
   }).join('');
   const proposed = (Array.isArray(proposalPage?.rows) ? proposalPage.rows : []).filter(row => /^\d+$/.test(String(row.id)));
   const proposalDetails = await Promise.all(proposed.map(row => optional(`proposals/${encodeURIComponent(row.id)}`)));
   const ownProposals = proposed.map((row, i) => ({row, detail: proposalDetails[i]})).filter(({detail}) => detail?.data?.submitter?.toLowerCase() === subject.toLowerCase());
+  const waitingOwn = readOnly ? [] : ownProposals.filter(({detail}) => detail.court?.challengeState === 'Waiting' && /^\d+$/.test(String(detail.court.actionId ?? '')));
+  const respondable = canAct ? waitingOwn : [];
+  const respondIds = new Set(respondable.map(({row}) => String(row.id)));
+  // An own proposal that could not be read might be challenged; that is unknown, not zero.
+  const respondUnknown = !readOnly && (!proposalPage || proposalPage.hasNext || proposalPage.unreadable > 0 || proposalDetails.some(detail => !detail));
   const proposalDeposits = await Promise.all(ownProposals.map(({row}) => optional(`action-deposit/proposals/${encodeURIComponent(row.id)}?account=${address}`)));
   const proposalTitle = (id, title) => !title || title === `Proposal #${id}` ? `Proposal #${id}` : title.startsWith(`#${id} `) ? title : `#${id} ${title}`;
   const knownTitle = id => proposed.find(row => String(row.id) === String(id))?.title || titlePage?.rows?.find(row => String(row.id) === String(id))?.title || list.find(row => String(row.id) === String(id))?.title;
@@ -3196,7 +4225,7 @@ async function activity(viewedAddress = null) {
     return ratio === null ? '' : `<span class="activity-progress"><span>${e(ratio.toFixed(0))}% of threshold${days === null ? '' : ` · May pass in about ${days} ${days === 1 ? 'day' : 'days'} at current support`}</span><progress aria-label="${e(ratio.toFixed(0))}% of threshold" max="100" value="${Math.min(100,ratio)}"></progress></span>`;
   };
   const supportForId = id => support?.proposals?.find(item => String(item.proposalId) === String(id) && /^\d+$/.test(String(item.stakeRaw)) && BigInt(item.stakeRaw) > 0n);
-  const proposedRows = ownProposals.map(({row, detail}, index) => `<div class="activity-item" data-category="Proposed${supportForId(row.id) ? ' Supporting' : ''}"><a class="activity-tracked" href="#/proposal/${e(row.id)}"><span class="t-blue"><span class="pill">Proposed</span></span><div><b>${e(proposalTitle(row.id,row.title || knownTitle(row.id)))}</b><p>${amount(detail.data.requestedAmount,detail.tokens?.requested) ? `${e(amount(detail.data.requestedAmount,detail.tokens?.requested))} · Common pool` : 'Your proposal'}</p>${supportForId(row.id) ? `<p>${e(amount(supportForId(row.id).stakeRaw,support.token) || '')} of your support</p>${activityProgress(detail)}` : ''}</div><span>${e(detail.data.status || 'Open')}</span><span aria-hidden="true">›</span></a>${canAct && ['Waiting','Disputed'].includes(detail.court?.challengeState) && /^\d+$/.test(String(detail.court.actionId ?? '')) ? `<div class="challenge-actions" data-challenge-kind="proposals" data-challenge-id="${e(row.id)}" data-action-id="${e(detail.court.actionId)}">${detail.court.challengeState === 'Waiting' ? '<button class="btn btn-quiet btn-sm" type="button" data-settle>Settle challenge</button> <button class="btn btn-quiet btn-sm" type="button" data-dispute>Open Dispute</button>' : '<details class="activity-evidence"><summary>Add evidence</summary><form class="form" data-evidence><label>IPFS evidence link<input name="reference" type="url" placeholder="ipfs://…" required></label><button class="btn btn-quiet btn-sm">Add evidence</button></form></details>'}<div role="status" data-challenge-result></div></div>` : ''}</div>`);
+  const proposedRows = ownProposals.map(({row, detail}, index) => `<div class="activity-item" data-category="Proposed${supportForId(row.id) ? ' Supporting' : ''}"${respondIds.has(String(row.id)) ? ` tabindex="-1" data-respond-target="${e(row.id)}" aria-label="${e(`Proposal #${row.id}: challenge waiting for your response`)}"` : ''}><a class="activity-tracked" href="#/proposal/${e(row.id)}"><span class="t-blue"><span class="pill">Proposed</span></span><div><b>${e(proposalTitle(row.id,row.title || knownTitle(row.id)))}</b><p>${amount(detail.data.requestedAmount,detail.tokens?.requested) ? `${e(amount(detail.data.requestedAmount,detail.tokens?.requested))} · Common pool` : readOnly ? 'Proposal by this account' : 'Your proposal'}</p>${supportForId(row.id) ? `<p>${e(amount(supportForId(row.id).stakeRaw,support.token) || '')} ${readOnly ? 'of support from this account' : 'of your support'}</p>${activityProgress(detail)}` : ''}</div><span>${e(detail.data.status || 'Open')}</span><span aria-hidden="true">›</span></a>${canAct && ['Waiting','Disputed'].includes(detail.court?.challengeState) && /^\d+$/.test(String(detail.court.actionId ?? '')) ? `<div class="challenge-actions" data-challenge-kind="proposals" data-challenge-id="${e(row.id)}" data-action-id="${e(detail.court.actionId)}">${detail.court.challengeState === 'Waiting' ? '<button class="btn btn-quiet btn-sm" type="button" data-settle>Settle challenge</button> <button class="btn btn-quiet btn-sm" type="button" data-dispute>Open Dispute</button>' : '<details class="activity-evidence"><summary>Add evidence</summary><form class="form" data-evidence><label>IPFS evidence link<input name="reference" type="url" placeholder="ipfs://…" required aria-describedby="evidence-format-proposed-' + e(row.id) + '"></label><p class="note evidence-format" id="evidence-format-proposed-' + e(row.id) + '">Paste ipfs:// followed by the content ID only, with no gateway address or path. Honey records the link; it does not upload or store the file.</p><button class="btn btn-quiet btn-sm">Add evidence</button></form></details>'}<div role="status" data-challenge-result></div></div>` : ''}</div>`);
   const caseRows = cases.map((row, i) => ({row, detail: details[i]})).filter(({row}) => row.status !== 'vote-needed').map(({row, detail}) => {
     const id = detail?.court?.coreDispute;
     return `<div class="activity-item" data-category="Disputes"><a class="activity-tracked" href="${e(caseHref(row))}"><span class="t-rose"><span class="pill">Disputes</span></span><div><b>${/^\d+$/.test(String(id ?? '')) ? `Case #${e(id)}` : 'Disputes case'}</b><p>Keeper assignment</p></div><span>${e(labels[row.status] || 'In progress')}</span><span aria-hidden="true">›</span></a></div>`;
@@ -3208,15 +4237,17 @@ async function activity(viewedAddress = null) {
     const row = proposed.find(proposal => String(proposal.id) === String(item.proposalId));
     const value = amount(item.stakeRaw, support.token);
     const progress = supportDetails[index]?.data?.reservedAbstain ? '' : activityProgress(supportDetails[index]);
-    return `<div class="activity-item" data-category="Supporting"><a class="activity-tracked" href="#/proposal/${e(item.proposalId)}"><span class="t-blue"><span class="pill">Supporting</span></span><div><b>${e(supportDetails[index]?.data?.reservedAbstain ? 'Abstain' : proposalTitle(item.proposalId,row?.title || knownTitle(item.proposalId)))}</b><p>${value ? `${e(value)} of your support` : 'Your support'}</p>${supportDetails[index]?.data?.reservedAbstain ? `<p>${e(abstainTransferCopy)}</p>` : ''}</div>${progress || '<span></span>'}<span aria-hidden="true">›</span></a></div>`;
+    return `<div class="activity-item" data-category="Supporting"><a class="activity-tracked" href="#/proposal/${e(item.proposalId)}"><span class="t-blue"><span class="pill">Supporting</span></span><div><b>${e(supportDetails[index]?.data?.reservedAbstain ? 'Abstain' : proposalTitle(item.proposalId,row?.title || knownTitle(item.proposalId)))}</b><p>${readOnly ? (value ? `${e(value)} of support from this account` : 'Support from this account') : value ? `${e(value)} of your support` : 'Your support'}</p>${supportDetails[index]?.data?.reservedAbstain ? `<p>${e(abstainTransferCopy)}</p>` : ''}</div>${progress || '<span></span>'}<span aria-hidden="true">›</span></a></div>`;
   }).filter(Boolean);
   const challengeItems = (Array.isArray(challenges?.rows) ? challenges.rows : []).filter(row => ['proposals','votes'].includes(row.kind) && /^\d+$/.test(String(row.appId)));
-  const challengeRows = challengeItems.map(row => `<div class="activity-item" data-category="Challenged"><a class="activity-tracked" href="#/${row.state === 'Disputed' ? (row.kind === 'votes' ? 'decision-case' : 'case') : (row.kind === 'votes' ? 'decisions' : 'proposal')}/${e(row.appId)}"><span class="t-rose"><span class="pill">Challenged</span></span><div><b>${row.kind === 'votes' ? `Decision #${e(row.appId)}` : e(proposalTitle(row.appId,knownTitle(row.appId)))}</b><p>Your challenge</p></div><span>${e(row.state)}</span><span aria-hidden="true">›</span></a>${row.active && canAct ? `<div class="challenge-actions" data-challenge-kind="${e(row.kind)}" data-challenge-id="${e(row.appId)}" data-action-id="${e(row.actionId)}">${row.state === 'Waiting' ? '<button class="btn btn-quiet btn-sm" type="button" data-settle>Settle challenge</button>' : row.state === 'Disputed' ? '<details class="activity-evidence"><summary>Add evidence</summary><form class="form" data-evidence><label>IPFS evidence link<input name="reference" type="url" placeholder="ipfs://…" required></label><button class="btn btn-quiet btn-sm">Add evidence</button></form></details>' : ''}<div role="status" data-challenge-result></div></div>` : ''}</div>`);
+  const challengeRows = challengeItems.map(row => `<div class="activity-item" data-category="Challenged"><a class="activity-tracked" href="#/${row.state === 'Disputed' ? (row.kind === 'votes' ? 'decision-case' : 'case') : (row.kind === 'votes' ? 'decisions' : 'proposal')}/${e(row.appId)}"><span class="t-rose"><span class="pill">Challenged</span></span><div><b>${row.kind === 'votes' ? `Decision #${e(row.appId)}` : e(proposalTitle(row.appId,knownTitle(row.appId)))}</b><p>${readOnly ? 'Challenge by this account' : 'Your challenge'}</p></div><span>${e(row.state)}</span><span aria-hidden="true">›</span></a>${row.active && canAct ? `<div class="challenge-actions" data-challenge-kind="${e(row.kind)}" data-challenge-id="${e(row.appId)}" data-action-id="${e(row.actionId)}">${row.state === 'Waiting' ? '<button class="btn btn-quiet btn-sm" type="button" data-settle>Settle challenge</button>' : row.state === 'Disputed' ? '<details class="activity-evidence"><summary>Add evidence</summary><form class="form" data-evidence><label>IPFS evidence link<input name="reference" type="url" placeholder="ipfs://…" required aria-describedby="evidence-format-challenged-' + e(row.kind) + '-' + e(row.appId) + '"></label><p class="note evidence-format" id="evidence-format-challenged-' + e(row.kind) + '-' + e(row.appId) + '">Paste ipfs:// followed by the content ID only, with no gateway address or path. Honey records the link; it does not upload or store the file.</p><button class="btn btn-quiet btn-sm">Add evidence</button></form></details>' : ''}<div role="status" data-challenge-result></div></div>` : ''}</div>`);
   const groups = [proposedRows, challengeRows, supportRows, caseRows];
   const trackedRows = Array.from({length:Math.max(0,...groups.map(group => group.length))}, (_, index) => groups.map(group => group[index] || '').join('')).join('');
   const counts = { All: ownProposals.length + cases.length - actions.length + supportRows.length + challengeItems.length, ...(proposalPage ? { Proposed: ownProposals.length } : {}), ...(challenges ? { Challenged: challengeItems.length } : {}), ...(support ? { Supporting: allocations.length } : {}) };
   const incompleteTracked = !proposalPage || !support || !challenges || !inbox || proposalPage.hasNext || proposalPage.unreadable > 0 || inbox.hasNext || inbox.coverage === 'partial' || inbox.scope === 'configured-records' || challenges.complete === false;
-  const tracked = `<section class="activity-section"><div class="activity-heading"><h2>Tracked</h2><span>Proposals, challenges and support</span></div><div class="card"><div class="activity-tabs" role="group" aria-label="Filter tracked activity">${Object.entries(counts).map(([name,count]) => `<button type="button" data-activity-filter="${name}" aria-pressed="${name === 'All'}">${name} <span>${count}</span></button>`).join('')}</div><div class="card-b" id="activity-tracked" data-incomplete="${incompleteTracked ? 'true' : 'false'}">${proposalPage?.unreadable ? '<p class="note">Some proposals could not be read on this DAO and were skipped.</p>' : ''}${trackedRows}<button class="btn btn-quiet" id="activity-more" type="button" data-proposal-more="${proposalPage?.hasNext ? 'true' : 'false'}" data-case-more="${inbox?.hasNext ? 'true' : 'false'}" hidden>Show more</button><div id="activity-empty" ${trackedRows || incompleteTracked ? 'hidden' : ''}></div></div></div></section>`;
+  // A read that failed leaves its part of the list unknown, which is different from empty.
+  const unreadTracked = !proposalPage || !support || !challenges || !inbox;
+  const tracked = `<section class="activity-section"><div class="activity-heading"><h2>Tracked</h2><span>Proposals, challenges and support</span></div><div class="card"><div class="activity-tabs" role="group" aria-label="Filter tracked activity">${Object.entries(counts).map(([name,count]) => `<button type="button" data-activity-filter="${name}" aria-pressed="${name === 'All'}">${name}${name === 'All' && unreadTracked ? '' : ` <span>${count}</span>`}</button>`).join('')}</div><div class="card-b" id="activity-tracked" data-incomplete="${incompleteTracked ? 'true' : 'false'}" data-unread="${unreadTracked ? 'true' : 'false'}" data-read-only="${readOnly ? 'true' : 'false'}">${unreadTracked && trackedRows ? '<p class="note activity-unread">Some activity could not be read, so this list may be incomplete.</p>' : ''}${proposalPage?.unreadable ? '<p class="note">Some proposals could not be read on this DAO and were skipped.</p>' : ''}${trackedRows}<button class="btn btn-quiet" id="activity-more" type="button" data-proposal-more="${proposalPage?.hasNext ? 'true' : 'false'}" data-case-more="${inbox?.hasNext ? 'true' : 'false'}" hidden>Show more</button><div id="activity-empty" ${trackedRows || incompleteTracked ? 'hidden' : ''}></div></div></div></section>`;
   const validRaw = value => /^\d+$/.test(String(value ?? ''));
   const availableRaw = validRaw(stake?.balanceRaw) ? BigInt(stake.balanceRaw) : null;
   const claimableRaw = validRaw(agreementDeposits?.claimableRaw) ? BigInt(agreementDeposits.claimableRaw) : null;
@@ -3236,13 +4267,13 @@ async function activity(viewedAddress = null) {
   const retrieveValue = claimableRaw === null ? '' : depositInput(claimableRaw);
   const retrieve = !readOnly && claimableRaw !== null && claimableRaw > 0n ? `<form class="form activity-retrieve" id="retrieve-form" data-token="${e(honeyToken?.symbol || 'tokens')}"><input type="hidden" name="amount" value="${e(retrieveValue)}"><button class="btn btn-quiet" ${canAct ? '' : 'disabled'}>Retrieve ${e(claimable || '')}</button></form><div id="retrieve-result" role="status"></div>` : '';
   const walletRows = [['Available',available],['Collateral held',locked],['Claimable',claimable]].filter(([,value]) => value !== null);
-  const wallet = walletRows.length || stake?.eligible === true ? card('Wallet', `${total ? `<p class="activity-wallet-total">${e(total)}</p>` : ''}${segment}<div class="rec">${walletRows.map(([label,value]) => `<div><span>${e(label)}</span><b>${e(value)}</b></div>`).join('')}</div>${retrieve}${stake?.eligible === true ? '<p class="t-green"><span class="pill">Keeper eligible</span></p>' : ''}<p class="activity-wallet-note">Your wallet confirms every transaction. Check the amounts before signing.</p>`) : '';
+  const wallet = walletRows.length || stake?.eligible === true ? card('Wallet', `${total ? `<p class="activity-wallet-total">${e(total)}</p>` : ''}${segment}<div class="rec">${walletRows.map(([label,value]) => `<div><span>${e(label)}</span><b>${e(value)}</b></div>`).join('')}</div>${retrieve}${stake?.eligible === true ? '<p class="t-green"><span class="pill">Keeper eligible</span></p>' : ''}${readOnly ? '' : '<p class="activity-wallet-note">Your wallet confirms every transaction. Check the amounts before signing.</p>'}`) : '';
   const collateralRows = [];
   for (const row of challengeLocks) { const value = amount(row.collateralRaw,honeyToken); if (value) collateralRows.push([`Challenge on #${row.appId}`,value,'After settlement or ruling']); }
   for (let i=0; i<ownProposals.length; i++) { const raw = proposalDeposits[i]?.lockedRaw; if (validRaw(raw) && BigInt(raw)>0n && (network === 'offline' || String(proposalDeposits[i].block) === String(agreementDeposits?.block))) {const value=amount(raw,honeyToken); if (value) collateralRows.push([`Proposal #${ownProposals[i].row.id} deposit`,value,'Returned if it passes · On close']);} }
   if (stake && validRaw(stake.totalStakeRaw) && BigInt(stake.totalStakeRaw)>0n) {const value=amount(stake.totalStakeRaw,honeyToken), risk=validRaw(stake.totalLockedRaw) && BigInt(stake.totalLockedRaw)>0n ? amount(stake.totalLockedRaw,honeyToken) : null; if(value) collateralRows.push(['Keeper stake',value,risk ? `${risk} held for Disputes` : '']);}
   if (identityBond && validRaw(identityBond.lockedRaw) && BigInt(identityBond.lockedRaw)>0n) {const value=amount(identityBond.lockedRaw,honeyToken); if(value) collateralRows.push(['Identity deposit',value,'']);}
-  const collateral = card('Collateral held', collateralRows.length ? `<div class="activity-collateral-list">${collateralRows.map(([label,value,release]) => `<div><span><b>${e(label)}</b>${release ? `<small>${e(release)}</small>` : ''}</span><strong>${e(value)}</strong></div>`).join('')}</div>` : '<p class="note">No attributed collateral.</p>');
+  const collateral = card('Collateral held', collateralRows.length ? `<div class="activity-collateral-list">${collateralRows.map(([label,value,release]) => `<div><span><b>${e(label)}</b>${release ? `<small>${e(release)}</small>` : ''}</span><strong>${e(value)}</strong></div>`).join('')}</div>` : !stake || !agreementDeposits || !identityBond || !challenges ? '<p class="note">Collateral could not be read.</p>' : '<p class="note">No attributed collateral.</p>');
   const state = identity ? identityPresentation(identity.identity) : null;
   const fixtureName = social?.fixtureAccounts?.[subject.toLowerCase()];
   const human = fixtureName && social?.humans?.[fixtureName];
@@ -3250,8 +4281,14 @@ async function activity(viewedAddress = null) {
   const identityRows = [...(state && state.state !== 'unavailable' ? [['Status', state.copy]] : human ? [['Status', human.attested ? 'Verified member' : 'Not verified']] : []), ...(deposit !== null ? [[deposits ? 'Available identity deposit' : 'Humanity deposit', deposit]] : [])];
   const identityCard = identityRows.length ? card('Human identity', `<div class="rec">${identityRows.map(([label,value]) => `<div><span>${e(label)}</span><b>${e(value)}</b></div>`).join('')}</div><p><a class="textlink" href="#/u/${e(fixtureName || subject)}">View profile →</a></p>`) : '';
   const retrieveAction = !readOnly && claimableRaw !== null && claimableRaw > 0n ? `<div class="activity-action"><span class="activity-icon deposit" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"></circle><path d="M12 7v9m-3-3 3 3 3-3"></path></svg></span><div><b>Deposit ready to retrieve</b><p>${e(claimable || '')}</p></div><div class="activity-status"><b>Ready now</b></div><button class="btn btn-quiet" type="button" data-retrieve-focus ${canAct ? '' : 'disabled'}>Retrieve</button></div>` : '';
-  const actionSection = !readOnly && (decisionPage || (inbox && ['page', 'partial'].includes(inbox.coverage)) || retrieveAction) ? `<section class="activity-section"><div class="activity-heading"><h2>Needs your action</h2><span>${actions.length + decisionActions.length + (retrieveAction ? 1 : 0)} ${actions.length + decisionActions.length + (retrieveAction ? 1 : 0) === 1 ? 'item' : 'items'}</span></div><div class="card"><div class="card-b">${actionRows || decisionRows || retrieveAction ? actionRows + decisionRows + retrieveAction : '<p class="note">Nothing needs you right now.</p>'}${decisionPage?.hasNext ? '<p class="note">Showing recent decisions only.</p>' : ''}</div></div></section>` : '';
-  return head + `<div class="d-grid activity-grid"><div class="activity-col"><div class="activity-needs">${actionSection}</div><div class="activity-tracked-area">${tracked}</div></div><div class="activity-col"><div class="activity-wallet">${wallet}</div><div class="activity-collateral">${collateral}</div><div class="activity-identity">${identityCard}</div></div></div>`;
+  const respondRows = respondable.map(({row, detail}) => `<div class="activity-action" data-respond-action="${e(row.id)}"><span class="activity-icon case" aria-hidden="true"><svg class="icon"><use href="#i-scale"></use></svg></span><div><b>${e(proposalTitle(row.id,row.title || knownTitle(row.id)))}</b><p>${validAddress(detail.court.challenger) ? `Challenged by <span title="${e(detail.court.challenger)}">${e(walletShort(detail.court.challenger))}</span>` : 'Your proposal was challenged'}</p></div><div class="activity-status"><b>Waiting for your response</b></div><button class="btn btn-quiet" type="button" data-respond-row="${e(row.id)}">Show in Tracked</button></div>`).join('');
+  // Waiting challenges the proposer can see but cannot answer here still count. A verified refusal and a signing check that failed are different facts.
+  const waitingNotice = !canAct && waitingOwn.length ? `<p class="note" data-waiting-readonly="${signingChecked ? 'refused' : 'unchecked'}">${waitingOwn.length === 1 ? `A challenge on your proposal #${e(waitingOwn[0].row.id)} is waiting.` : `Challenges on ${waitingOwn.length} of your proposals are waiting.`} ${signingChecked ? 'You can’t respond here.' : 'Whether you can respond here could not be checked.'}</p>` : '';
+  const needCount = actions.length + decisionActions.length + waitingOwn.length + (retrieveAction ? 1 : 0);
+  const respondNote = respondUnknown ? '<p class="note" data-respond-unknown>Some of your proposals could not be read, so a challenge waiting for you may be missing here.</p>' : '';
+  const nothing = waitingNotice || respondUnknown ? '' : '<p class="note">Nothing needs you right now.</p>';
+  const actionSection = !readOnly && (decisionPage || (inbox && ['page', 'partial'].includes(inbox.coverage)) || retrieveAction || respondRows || waitingNotice || respondUnknown) ? `<section class="activity-section"><div class="activity-heading"><h2>Needs your action</h2><span>${needCount === 0 && respondUnknown ? 'Not fully read' : `${needCount} ${needCount === 1 ? 'item' : 'items'}`}</span></div><div class="card"><div class="card-b">${actionRows || decisionRows || respondRows || retrieveAction ? actionRows + decisionRows + respondRows + retrieveAction : nothing}${waitingNotice}${respondNote}<p class="note" role="status" data-respond-limit></p>${decisionPage?.hasNext ? '<p class="note">Showing recent decisions only.</p>' : ''}</div></div></section>` : '';
+  return head + `<div class="d-grid activity-grid${readOnly ? ' activity-readonly' : ''}"><div class="activity-col"><div class="activity-needs">${actionSection}</div><div class="activity-tracked-area">${tracked}</div></div><div class="activity-col"><div class="activity-wallet">${wallet}</div><div class="activity-collateral">${collateral}</div><div class="activity-identity">${identityCard}</div></div></div>`;
 }
 
 function wireActivityFilters() {
@@ -3264,7 +4301,7 @@ function wireActivityFilters() {
     items.forEach(row => { row.hidden = !matches.slice(0, activityRowLimit).includes(row); });
     const hasMore = activityPageLimit < 100 && (activityFilter === 'All' ? more.dataset.proposalMore === 'true' || more.dataset.caseMore === 'true' : activityFilter === 'Proposed' && more.dataset.proposalMore === 'true');
     more.hidden = matches.length <= activityRowLimit && !hasMore;
-    empty.innerHTML = activityFilter === 'All' ? emptyState('No tracked activity yet', 'Proposals, support and challenges you take part in will appear here.', '<a class="btn btn-quiet" href="#/">Explore proposals</a>') : emptyState('No matching activity', 'Choose another activity filter.');
+    fillActivityEmpty(empty);
     empty.hidden = matches.length > 0;
     main.querySelectorAll('[data-activity-filter]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.activityFilter === activityFilter)));
   };
@@ -3276,6 +4313,7 @@ function wireActivityFilters() {
     else if (hasMore) { activityPageLimit++; activityRowLimit += 6; void render(); }
   });
   apply();
+  wireRespondGuide(apply);
 }
 const forumActor = () => walletConnected && (network === 'offline' || deploymentValidated) ? account : null;
 const governanceRoute = post => /^#\/(proposal|decisions|case|decision-case)\/\d+$/.test(post?.link?.href || '') ? post.link.href : null;
@@ -3298,36 +4336,72 @@ function fundingMeter(m, emphasize = false) {
   return `<span class="feed-status t-blue">${bar}${figures}</span>`;
 }
 const overPoolLimit = d => d.creationOnly || d.display?.outcome === 'overLimit';
+// A feed row already holds the proposal read, so it uses the same test as the proposal page and shows no progress toward passing.
+const recordsDisagree = '<span class="feed-phase t-amber">Records disagree</span>';
 const poolLimitStatus = '<span class="feed-phase t-rose">Over pool limit</span>';
 
 function fundingStatus(detail) {
   const p = detail?.data;
   if (!p) return '<span>Support unavailable</span>';
+  if (recordsConflict(detail)) return recordsDisagree;
   const [label, state] = proposalStatus(p, detail, p.status);
   if (state !== 'Cancelled' && overPoolLimit(detail)) return poolLimitStatus;
   if (state && state !== 'Active') return `<span class="feed-phase ${statusTone(state)}">${e(label)}</span>`;
   return fundingMeter(detail.display);
 }
 
-function proposalStatusCard(d, signal, state, requested, disputeOutcome) {
-  const rows = [['Support', formatAmount(d.data.stakedTokens, d.tokens?.support).text]];
-  let summary = disputeOutcome || {
-    Cancelled: 'Cancelled by the proposer',
-    Executed: 'Carried out',
-    Challenged: 'Support is paused.',
-    Paused: 'Support is paused.',
-  }[state];
-  if (summary) summary = `<p>${e(summary)}</p>`;
-  else if (!signal) {
-    rows.unshift(['Requested', requested]);
-    if (overPoolLimit(d)) summary = poolLimitStatus;
-    else if (state === 'Active') {
+// Proposal status for a reader: the state in plain words, what that state means, the figures, then any challenge or dispute as a separate matter.
+// Each sentence restates a field of the proposal read. A field that is missing removes its sentence; nothing is inferred, and nothing says funds were or will be paid.
+const validAddress = value => typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value);
+// The proposer's response controls live on their own My activity row. This is an ordinary link there, shown only under the conditions that row uses.
+const challengeResponseLink = d => walletConnected && signingAllowed && typeof d.data?.submitter === 'string' && d.data.submitter.toLowerCase() === account.toLowerCase() && /^\d+$/.test(String(d.court?.actionId ?? ''))
+  ? '<a class="textlink" href="#/activity" data-respond-link>Respond in My activity</a>' : '';
+// "Respond" in Needs your action shows the proposer's own loaded row through the tracked list's own filter and row limit, then focuses the row
+// itself. It chooses nothing: the row's existing controls follow it in tab order. A row that is not loaded is said, not fetched.
+function wireRespondGuide(apply) {
+  main.querySelectorAll('[data-respond-row]').forEach(button => button.addEventListener('click', () => {
+    const id = button.dataset.respondRow, status = main.querySelector('[data-respond-limit]');
+    const row = [...main.querySelectorAll('.activity-item[data-respond-target]')].find(item => item.dataset.respondTarget === id);
+    if (!row) { if (status) status.textContent = `The row for proposal #${id} is not in the loaded list. Use Show more under Tracked.`; return; }
+    const matching = () => [...main.querySelectorAll('.activity-item')].filter(item => activityFilter === 'All' || item.dataset.category.split(' ').includes(activityFilter));
+    if (!matching().includes(row)) activityFilter = 'Proposed';
+    activityRowLimit = Math.max(activityRowLimit, matching().indexOf(row) + 1);
+    apply();
+    if (status) status.textContent = '';
+    row.scrollIntoView({block:'center'});
+    row.focus();
+  }));
+}
+function proposalStatusCard(d, signal, state, requested, matter = {}) {
+  const p = d.data, paused = p.status === 'Paused' ? ' Support is paused.' : '';
+  const kind = signal ? 'This is a signaling proposal. It asks for support, not funds.' : `This is a funding proposal.${requested === 'Unavailable' ? '' : ` It asks for ${requested}.`}`;
+  let headline = state, meaning = '', figures = '';
+  if (!state) [headline, meaning] = ['Status unavailable', "This proposal's status couldn't be read, so nothing is shown about where it stands."];
+  // The two records are shown side by side and neither is preferred: an open proposal next to a dispute that ended against it.
+  else if (matter.conflict) [headline, meaning] = ['Records disagree', "The proposal record shows this proposal as open. The Agreement challenge record shows its dispute resolved with the proposal rejected. The dispute's case page shows what happened."];
+  else if (state === 'Cancelled') [headline, meaning] = ['Cancelled', 'This proposal was cancelled and is closed.'];
+  else if (state === 'Executed') [headline, meaning] = ['Carried out', 'This proposal was carried out and is closed.'];
+  else if (state === 'Challenged' || state === 'Paused') {
+    headline = matter.open ? 'In dispute' : 'Challenged';
+    meaning = (matter.open ? `This proposal was challenged and the challenge went to a dispute.${paused}` : matter.waiting ? `This proposal has been challenged.${paused}` : paused).trim();
+  } else if (!signal && overPoolLimit(d)) [headline, meaning] = ['Over pool limit', d.display?.outcome === 'overLimit' ? "It can't pass as it stands: the request is above the pool limit." : ''];
+  else if (state === 'Passed') [headline, meaning] = ['Passed', 'It has the support it needed and has not been carried out yet.'];
+  else if (state === 'Active') {
+    headline = 'Open for support'; meaning = kind;
+    if (!signal) {
       const eta = d.display?.outcome === 'mayPass' && passEstimate(d.display.blocksToPass);
-      summary = fundingMeter(d.display, true) + (eta ? `<p class="note">May pass in ${e(eta)}</p>` : '');
+      figures = Number.isFinite(d.display?.currentShare) ? fundingMeter(d.display, true) + (eta ? `<p class="note">May pass in ${e(eta)}</p>` : '')
+        : '<p class="note">How close it is to passing is unavailable right now.</p>';
     }
   }
-  return statusCard(summary || '', journeyRows(rows));
+  const rows = [...(signal ? [] : [['Requested', requested]]), ['Support', formatAmount(p.stakedTokens, d.tokens?.support).text]];
+  const note = matter.waiting ? 'Waiting for the proposer to respond.' : matter.open ? 'Keepers rule on whether the proposal stands.' : matter.outcome;
+  // Who challenged comes only from the Agreement challenge record. A missing or malformed address is said, never guessed.
+  const who = matter.challenger === undefined ? '' : validAddress(matter.challenger) ? `<p data-challenger>Challenged by <span class="case-party-address" title="${e(matter.challenger)}">${e(walletShort(matter.challenger))}</span>.</p>` : '<p data-challenger="unknown">Who challenged it could not be read.</p>';
+  const aside = note || matter.link ? `<div class="proposal-matter"><h3>${matter.waiting ? 'Challenge' : 'Dispute'}</h3>${who}${note ? `<p>${e(note)}</p>` : ''}${matter.link || ''}</div>` : '';
+  return `<section class="panel forum-status-card proposal-reading" aria-label="Status"><h2 class="proposal-state">${e(headline)}</h2>${figures}${meaning ? `<p class="proposal-meaning">${e(meaning)}</p>` : ''}${journeyRows(rows)}${aside}</section>`;
 }
+
 
 function rankSignals(details) {
   const signals = details.filter(d => signaling(d?.data) && !d.data.reservedAbstain && d.data.status === 'Active' && wholeAmount(d.data.stakedTokens))
@@ -3335,6 +4409,7 @@ function rankSignals(details) {
   return new Map(signals.map((d, index) => [String(d.id), `#${index + 1} of ${signals.length}`]));
 }
 function signalStatus(d, ranks) {
+  if (recordsConflict(d)) return recordsDisagree;
   const [label, state] = proposalStatus(d.data, d, d.data?.status);
   if (state && state !== 'Active') return `<span class="feed-phase ${statusTone(state)}">${e(label)}</span>`;
   const rank = ranks.get(String(d.id));
@@ -3353,6 +4428,16 @@ function disputeStatusLine(period, state) {
 }
 
 const recentFeed = new Map();
+// What each Active feed page last returned in this visit. Search uses it to know which page it has not read in full yet,
+// and reads that one page only when asked (or, as before, when nothing has been loaded at all).
+const feedPagesRead = new Map();
+async function searchFeed(more) {
+  const unread = () => { let page = 1; for (let read; (read = feedPagesRead.get(page)) && !read.unavailable; page++) if (!read.hasNext) return 0; return page; };
+  const page = unread();
+  if (page && (more || !recentFeed.size)) await loadForumFeed(page, 'active', page > 1);
+  const next = unread();
+  return {posts:[...recentFeed.values()], next, failed:Boolean(feedPagesRead.get(next)?.unavailable), partial:[...feedPagesRead.values()].some(read => read.partial)};
+}
 const readAvailable = path => api(path).catch(() => null);
 
 async function namedAuthor(author) {
@@ -3368,12 +4453,12 @@ async function observedAuthor(post, author) {
   return {...post, ...await namedAuthor(author), walletAddress:null, agent:false, verified:false};
 }
 
-async function observeDispute(row, related) {
+async function observeDispute(row, related, read = readAvailable) {
   if (!['votes','proposals'].includes(row.kind) || !/^\d+$/.test(String(row.id)) || row.state === 'Unknown') return null;
   const isDecision = row.kind === 'votes';
   const href = `#/${isDecision ? 'decision-case' : 'case'}/${row.id}`;
-  const detail = related?.detail || await readAvailable(`${row.kind}/${row.id}`);
-  const decision = isDecision && !related?.title && !row.title ? await readAvailable(`decisions/${row.id}`) : null;
+  const detail = related?.detail || await read(`${row.kind}/${row.id}`);
+  const decision = isDecision && !related?.title && !row.title ? await read(`decisions/${row.id}`) : null;
   const title = related?.title || row.title || detail?.metadata?.title || decision?.title;
   const court = row.court || detail?.court;
   const state = court?.state || row.state;
@@ -3387,23 +4472,30 @@ async function observeDispute(row, related) {
 
 function forumRow(post, weights, {showType = true} = {}) {
   const count = post.replyCount ?? post.replies?.length ?? 0;
-  const body = showType && !post.deleted && !post.moderation?.hidden ? post.body?.trim() : '';
+  const body = showType && !post.deleted && !post.moderation?.hidden ? post.body?.trim().replace(/\s+/g, ' ') : '';
   const excerpt = body?.length > 240 ? body.slice(0, 240).trimEnd() + '…' : body;
+  const kind = showType && post.type !== 'discussions' ? postTypeNames(post.type)[1] : '';
+  // The age beside the author is when the post was made. A later reply is stated separately, from the same activity time the Active sort uses.
+  const repliedAt = count > 0 && (post.activityAt || post.replies?.at(-1)?.createdAt) || 0;
+  const lastReply = repliedAt > (post.createdAt || 0) ? relativeTime(repliedAt, '', fixtureTime) : '';
   return `<article class="community-post forum-row">
-    ${showType || post.pinned ? `<p class="forum-type">${showType ? postTypes[post.type][1] : ''}${post.pinned ? `${showType ? ' · ' : ''}<span>Pinned</span>` : ''}</p>` : ''}
-    <h2><a href="${e(post.href)}">${e(post.title)}</a></h2>
-    ${excerpt ? `<p class="forum-row-excerpt">${e(excerpt)}</p>` : ''}
+    <div class="forum-row-open">
+      <h2><a href="${e(post.href)}">${e(post.title)}</a></h2>
+      ${excerpt ? `<p class="forum-row-excerpt">${e(excerpt)}</p>` : ''}
+    </div>
     <div class="post-byline">
       <div class="forum-row-author">
-        ${postAuthor(post, forumActor(), e)}
+        ${postAuthor(post, forumActor(), e, {address:true})}
+        ${post.pinned ? '<span class="forum-row-pinned">Pinned</span>' : ''}
         <span class="forum-row-time">${e(relativeTime(post.createdAt,post.when || '',fixtureTime))}</span>
       </div>
       <div class="forum-row-engagement">
         ${forumVote(post, forumActor(), e, weights)}
         <span class="reply-count" aria-label="${e(count)} ${count === 1 ? 'reply' : 'replies'}">${icon('message-square')}${e(count)}</span>
+        ${lastReply ? `<span class="forum-row-last">last reply ${e(lastReply.toLowerCase())}</span>` : ''}
       </div>
     </div>
-    ${post.status ? `<div class="forum-row-status">${post.status}</div>` : ''}
+    ${kind || post.status ? `<div class="forum-row-status">${kind ? `<span class="forum-row-kind">${kind}</span>` : ''}${post.status || ''}</div>` : ''}
   </article>`;
 }
 
@@ -3456,14 +4548,20 @@ async function disputesPage() {
     </section>${await standing}</div>
   </section>`;
 }
-async function loadForumFeed(page, sort) {
+async function loadForumFeed(page, sort, forSearch) {
   const read = readAvailable;
+  // A detail read that fails leaves a post without its title, opening text, author or date. The feed still shows what it has; search must not call that page complete.
+  let missed = false;
+  const detail = path => read(path).then(result => { if (!result) missed = true; return result; });
+  // One profile read per person in a page, however many of its posts are theirs.
+  const names = new Map();
+  const named = author => names.get(author) || names.set(author, namedAuthor(author)).get(author);
   const [proposalsPage, decisionsPage, casesPage] = await Promise.all([
     read(page === 1 ? 'proposals' : `proposals?page=${page}`),
     read(page === 1 ? 'decisions' : `decisions?page=${page}`),
     read(`cases?include=resolved&page=${page}`),
   ]);
-  if (proposalsPage?.rows) list = proposalsPage.rows;
+  if (proposalsPage?.rows && !forSearch) list = proposalsPage.rows;
   const observations = new Map();
   const decisions = new Map();
   for (const row of decisionsPage?.rows || []) {
@@ -3472,27 +4570,30 @@ async function loadForumFeed(page, sort) {
     observations.set(href, {type:'decisions', title:row.title || `Decision #${row.id}`, author:row.creator, createdAt:postDate(row.data?.startDate), status:decisionStatusLine(row)});
   }
   const proposalDetails = [];
+  // A proposal that was not read could be a signaling proposal, so no rank is stated for the others.
+  let unreadProposal = false;
   for (let index = 0; index < (proposalsPage?.rows?.length || 0); index += 2) {
     const pair = proposalsPage.rows.slice(index,index + 2);
-    const details = await Promise.all(pair.map(row => read(`proposals/${encodeURIComponent(row.id)}`)));
+    const details = await Promise.all(pair.map(row => detail(`proposals/${encodeURIComponent(row.id)}`)));
     pair.forEach((row, offset) => {
       const d = details[offset];
       if (d?.data?.reservedAbstain || String(row.id) === '1') return;
       if (d) proposalDetails.push({...d,id:String(row.id)});
+      if (!d?.data) unreadProposal = true;
       observations.set(`#/proposal/${row.id}`, {
-        type:signaling(d?.data) ? 'signaling' : 'funding', title:d?.metadata?.title || row.title || `Proposal #${row.id}${d ? '' : ': details unavailable'}`,
+        type:!d?.data ? 'proposal' : signaling(d.data) ? 'signaling' : 'funding', title:d?.metadata?.title || row.title || `Proposal #${row.id}${d ? '' : ': details unavailable'}`,
         author:d?.creator || d?.data?.submitter, createdAt:postDate(d?.metadata?.createdAt), postId:linkedPostId(d?.metadata?.link || row.link), detail:d,
       });
     });
   }
   const ranks = rankSignals(proposalDetails);
   for (const item of observations.values()) {
-    if (item.type === 'funding') item.status = fundingStatus(item.detail);
-    if (item.type === 'signaling') item.status = signalStatus(item.detail, proposalsPage?.hasNext || page > 1 ? new Map() : ranks);
+    if (item.type === 'funding' || item.type === 'proposal') item.status = fundingStatus(item.detail);
+    if (item.type === 'signaling') item.status = signalStatus(item.detail, proposalsPage?.hasNext || page > 1 || unreadProposal ? new Map() : ranks);
   }
   for (const row of casesPage?.rows || []) {
     const related = row.kind === 'votes' ? decisions.get(`#/decisions/${row.id}`) : observations.get(`#/proposal/${row.id}`);
-    const dispute = await observeDispute(row, related);
+    const dispute = await observeDispute(row, related, detail);
     if (dispute) observations.set(dispute.href, dispute);
   }
   const forum = network === 'deployment'
@@ -3504,36 +4605,74 @@ async function loadForumFeed(page, sort) {
   for (const post of forum?.rows || []) {
     const href = governanceRoute(post) || byPostId.get(post.id) || forumIdHref(post.id);
     const observed = observations.get(href);
-    const type = observed?.type || ({decision:'decisions', dispute:'disputes', proposal:'funding'})[post.link?.type] || 'discussions';
+    const type = observed?.type || ({decision:'decisions', dispute:'disputes', proposal:'proposal'})[post.link?.type] || 'discussions';
     matched.add(href);
-    posts.push({...await observedAuthor(post, observed?.author), href, type, status:observed?.status, createdAt:post.createdAt || observed?.createdAt,
+    posts.push({...await observedAuthor(withoutFiller(post), observed?.author), href, type, status:observed?.status, createdAt:post.createdAt || observed?.createdAt,
       title:post.protocol && observed && !post.deleted && !post.moderation?.hidden ? observed.title : post.title});
   }
   for (const [href, observation] of observations) {
     if (matched.has(href)) continue;
     const [, kind, id] = href.split('/');
-    const discussion = await linkedDiscussion(kind === 'decisions' ? 'decision' : kind, id, null, observation.postId);
+    const discussion = await linkedDiscussion(kind === 'decisions' ? 'decision' : kind, id, null, observation.postId, () => { missed = true; });
     const stored = discussion?.rows?.[0];
     posts.push(stored
-      ? {...observation, ...await observedAuthor(stored, observation.author), href, title:stored.protocol && !stored.deleted && !stored.moderation?.hidden ? observation.title : stored.title}
-      : {...observation, ...await namedAuthor(observation.author), href, replyCount:0});
+      ? {...observation, ...await observedAuthor(withoutFiller(stored), observation.author), href, title:stored.protocol && !stored.deleted && !stored.moderation?.hidden ? observation.title : stored.title}
+      : {...observation, ...await named(observation.author), href, replyCount:0});
   }
   const recency = post => (sort === 'new' ? post.createdAt : post.activityAt || post.replies?.at(-1)?.createdAt || post.createdAt) || 0;
   posts.sort((a,b) => (sort === 'active' ? Number(!!b.pinned) - Number(!!a.pinned) : 0) || recency(b) - recency(a));
   registerPosts(posts);
-  return {posts, weights:forum?.voteWeights, hasNext:[forum, proposalsPage, decisionsPage, casesPage].some(result => result?.hasNext),
+  const model = {posts, weights:forum?.voteWeights, hasNext:[forum, proposalsPage, decisionsPage, casesPage].some(result => result?.hasNext),
     unavailable:!forum || !proposalsPage || network === 'deployment' && (!decisionsPage || !casesPage)};
+  if (sort === 'active') feedPagesRead.set(page, {hasNext:model.hasNext, unavailable:model.unavailable, partial:missed});
+  return model;
 }
 
 function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page}) {
   const visible = type === 'all' ? posts : posts.filter(post => post.type === type);
-  const empty = `<h1 class="feed-empty">${unavailable ? 'Posts unavailable' : `No ${(postTypes[type]?.[0] || 'proposals').toLowerCase().replace(/^all$/, 'posts')} yet`}</h1>`;
+  // Proposals of unread type could belong under Funding or Signaling, so neither filter says it has none.
+  const untyped = ['funding','signaling'].includes(type) ? posts.filter(post => post.type === 'proposal').length : 0;
+  const empty = `<h1 class="feed-empty">${unavailable ? 'Posts unavailable' : untyped ? 'No confirmed matches' : `No ${(postTypes[type]?.[0] || 'proposals').toLowerCase().replace(/^all$/, 'posts')} yet`}</h1>`;
   main.innerHTML = `<section class="social-feed forum-feed" aria-label="Feed">${visible.map(post => forumRow(post, weights)).join('') || empty}</section>
   ${visible.length && unavailable ? '<p class="note">Some posts could not be loaded.</p>' : ''}
+  ${untyped ? `<p class="note">${untyped === 1 ? 'One proposal is hidden because its type is unknown.' : `${untyped} proposals are hidden because their types are unknown.`} <a href="${feedHref('all', sort, page)}">Show all posts</a></p>` : ''}
   ${page > 1 || hasNext ? `<nav class="feed-pages" aria-label="Feed pages">${page > 1 ? `<a href="${feedHref(type,sort,page - 1)}">Previous</a>` : ''}${hasNext ? `<a href="${feedHref(type,sort,page + 1)}">Next</a>` : ''}</nav>` : ''}`;
   wireForumVotes(main, api);
-  void showAuthorIdentities(main, api);
+  const identities = showAuthorIdentities(main, api);
+  // Back to this feed entry: the post that was at the top returns to where it was, and focus to the link that was followed.
+  const feed = main.querySelector('.forum-feed'), entry = feedEntry(), place = feedPlaces.get(entry), hash = location.hash;
+  feedReading = {entry, hash, feed};
+  if (place && feedReturning === entry && place.hash === hash && place.y > 0) {
+    feedPlaces.delete(entry); feedReturning = null;
+    const row = [...feed.children].find(item => feedRowKey(item) === place.row);
+    if (row) {
+      const settle = () => { if (row.isConnected && location.hash === hash) window.scrollBy(0, row.getBoundingClientRect().top - place.top); };
+      settle();
+      const link = place.href && [...feed.querySelectorAll('a[href]')].find(a => a.getAttribute('href') === place.href);
+      // Nothing to hand focus back to: it rests on the first post that starts below the header, so Tab carries on from what is in view.
+      const bar = document.querySelector('.shell-bar')?.getBoundingClientRect().bottom || 0;
+      const seat = [...feed.children].find(item => item.getBoundingClientRect().top >= bar) || row;
+      if (link) link.focus({preventScroll:true}); else { seat.tabIndex = -1; seat.focus({preventScroll:true}); }
+      const y = window.scrollY; void Promise.resolve(identities).then(() => { if (Math.abs(window.scrollY - y) < 2) settle(); }, () => {});
+    }
+  }
 }
+// Where the reader was in the feed, so Back after a detour picks it up there. Memory only, per history entry, post links only.
+// Noted as the navigation starts, before the app moves the page. Without the Navigation API nothing is noted and a return starts at the top, as before.
+const feedEntry = () => globalThis.navigation?.currentEntry?.key || null;
+const feedRowKey = row => row.querySelector('a[href]')?.getAttribute('href') || null;
+const feedPlaces = new Map();
+let feedReading = null, feedReturning = null;
+globalThis.navigation?.addEventListener('navigate', event => {
+  feedReturning = event.navigationType === 'traverse' ? event.destination?.key || null : null;
+  const {entry, hash, feed} = feedReading || {};
+  if (!feed?.isConnected || !entry || entry !== feedEntry()) return;
+  const row = [...feed.children].find(item => item.getBoundingClientRect().bottom > 0);
+  const link = document.activeElement?.closest?.('.forum-feed a[href]');
+  feedPlaces.delete(entry);
+  if (row && feedRowKey(row)) feedPlaces.set(entry, {hash, row:feedRowKey(row), top:row.getBoundingClientRect().top, y:window.scrollY, href:link?.getAttribute('href') || null});
+  if (feedPlaces.size > 40) feedPlaces.delete(feedPlaces.keys().next().value);
+});
 
 function offlinePost(post, social) {
   const byName = new Map(Object.entries(social.fixtureAccounts || {}).map(([address, name]) => [name, address]));
@@ -3558,23 +4697,30 @@ async function readForumPost(id, page = 1) {
   const post = social.posts.find(row => row.id === id);
   return {rows:post ? [offlinePost(post,social)] : []};
 }
-async function linkedDiscussion(kind, id, supplied, preferred) {
+async function linkedDiscussion(kind, id, supplied, preferred, missed) {
   if (supplied?.rows?.[0]) return supplied;
   if (network === 'offline') return preferred ? readForumPost(preferred).catch(() => null) : null;
   const result = await api(`forum-links?kind=${kind}&id=${encodeURIComponent(id)}`).catch(() => null);
+  if (!result) missed?.();
   const candidates = [...new Set([preferred, ...(result?.rows || []).map(row => row.id)])].filter(id => /^[a-f0-9-]{36}$/i.test(id));
   for (const candidate of candidates) {
     const discussion = await readForumPost(candidate);
+    if (!discussion) missed?.();
     if (discussion?.rows?.[0]) return discussion;
   }
   return null;
 }
+// Kicker under "Dispute": the Disputes case number (distinct from the proposal number) and its state.
+const caseKicker = (caseNumber, period, state) => ({ label: `${caseNumber && caseNumber !== 'Disputes case' ? caseNumber + ' · ' : ''}${state === 'Resolved' ? 'Resolved' : ({evidence:'Evidence open', vote:'Keepers voting', commit:'Keepers voting', appeal:'Appeal window', execution:'Ruling ready'})[period] || (state === 'Awaiting Agreement resolution' ? 'Ruling ready' : 'Disputed')}`, tone: state === 'Resolved' ? 't-green' : 't-amber' });
+// Openers the server writes for chain items say nothing the page does not; drop them at render.
+const protocolFiller = new Set(['A member challenged this item. See the evidence in the dispute record.', 'This proposal was submitted on-chain.', 'Voting opened on this decision.']);
+const withoutFiller = post => post?.protocol && protocolFiller.has(post.body) ? {...post, body:''} : post;
 const statusCard = (status, facts = '') => `<section class="panel forum-status-card" aria-label="Status">${status}${facts}</section>`;
 async function itemView(type, fallback, discussion, options) {
   const stored = discussion?.rows?.[0];
   const post = stored ? await observedAuthor(stored, fallback.author) : {...fallback, ...await namedAuthor(fallback.author)};
-  const opener = stored?.protocol && !stored.deleted && !stored.moderation?.hidden ? {...post,title:fallback.title} : post;
-  return {data:discussion, html:forumPostPage({data:discussion, post:opener, type, actor:forumActor(), e, now:fixtureTime, ...options})};
+  const opener = stored?.protocol && !stored.deleted && !stored.moderation?.hidden ? {...withoutFiller(post),title:fallback.title} : post;
+  return {data:discussion, html:forumPostPage({data:discussion, post:opener, type, actor:forumActor(), e, now:fixtureTime, writes:communityWrites, ...options})};
 }
 
 function loadingView() {
@@ -3595,10 +4741,9 @@ let requestConfirmation;
 const requestRoute = ({action, params}) => action === 'proposal.create' ? '#/proposal/new'
   : action === 'decision.vote' ? `#/decisions/${params.voteId}` : `#/proposal/${params.proposalId}`;
 const proposalKind = ({amount}) => /[1-9]/.test(amount) ? 'funding' : 'signaling';
-const requestNotice = 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.';
 let renderedRoute, renderedRequest;
 
-function requestContext(route, payload, request, { requestExpired, requestRefusal, requestWalletMismatch }) {
+function requestContext(route, payload, request, { requestExpired, requestRefusal, requestWalletMismatch, requestReview, requestDone }) {
   const { action, params } = request;
   const proposal = action === 'proposal.create';
   const decision = action === 'decision.vote';
@@ -3613,7 +4758,7 @@ function requestContext(route, payload, request, { requestExpired, requestRefusa
     if (requestExpired(request)) return requestRefusal.expired;
     if (boundChainId !== null && request.chainId !== boundChainId) return requestRefusal.chain;
     if (network !== 'deployment' || !signingAllowed) return requestRefusal.deployment;
-    if (!walletConnected) return connectCopy;
+    if (!walletConnected) return connectNetworkRefused ? requestRefusal.connectNetwork : connectCopy;
     if (requestWalletMismatch(request, account)) return requestRefusal.account;
     if (walletChain && BigInt(walletChain) !== BigInt(request.chainId)) return switchCopy;
     if (!deploymentValidated) return 'This wallet could not verify the configured network.';
@@ -3627,22 +4772,26 @@ function requestContext(route, payload, request, { requestExpired, requestRefusa
   const showNotice = target => {
     const note = document.createElement('div');
     note.className = 'request-notice';
-    const rows = [['Account', {text:request.account, title:request.account}]];
-    if (proposal) rows.push(['Proposal type', proposalKind(params) === 'funding' ? 'Funding' : 'Signaling'], ['Proposal source', params.link]);
-    note.innerHTML = `<p class="notice">${e(requestNotice)}</p>${fields(rows)}<button type="button" class="btn btn-quiet" data-edit-request>Edit</button>`;
+    const state = refusal();
+    note.dataset.requestState = state ? 'held' : 'ready';
+    note.innerHTML = `${requestReview(request, {state, symbol:context.symbol, connected:walletConnected ? account : undefined, boundChainId})}<button type="button" class="btn btn-quiet" data-edit-request>Edit</button>`;
     note.querySelector('[data-edit-request]').onclick = () => {
       if (!current() || signingPending()) return;
       history.replaceState(null, '', route);
-      void render({editedProposal:proposal ? params : undefined});
+      // The review and its Edit button are gone after this render. Hand focus to the page, as a route change does.
+      void render({editedProposal:proposal ? params : undefined}).then(() => { if (document.activeElement === document.body) main.focus({preventScroll:true}); });
     };
     target.querySelector('.signing-panel-heading').after(note);
+    // Keep the change up front (before the long facts), so a phone shows it without scrolling past Confirm.
+    const delta = state ? null : target.querySelector('.request-unknown') ?? target.querySelector('.support-preview');
+    if (delta) note.querySelector('.request-facts')?.before(delta);
   };
   const show = (output, message, retry) => {
     source = output;
     if (!current() || signingPending()) return;
     const reason = refusal();
     const status = reason || message;
-    const connect = status === connectCopy || status === requestRefusal.account;
+    const connect = status === connectCopy || status === requestRefusal.connectNetwork || status === requestRefusal.account;
     output.innerHTML = `<h2 class="signing-title">${e(summary)}</h2><p role="status">${e(status)}</p>${
       connect ? '<button type="button" class="btn btn-primary" data-connect-wallet>Connect wallet</button>'
         : status === switchCopy ? '<button type="button" class="btn btn-primary" data-request-switch>Switch network</button>'
@@ -3699,10 +4848,11 @@ function requestContext(route, payload, request, { requestExpired, requestRefusa
       'conviction.cancel':'Proposal cancelled',
       'decision.vote':'Vote recorded',
     };
-    showActionConfirmation(destination, labels[action], hash, request.chainId, true);
+    showActionConfirmation(destination, labels[action], hash, request.chainId, requestDone);
   };
 
-  return { action, params, expectedAccount:request.account, refusal, guard, preview, complete, show };
+  const context = { action, params, expectedAccount:request.account, refusal, guard, preview, complete, show, symbol:undefined };
+  return context;
 }
 
 function showActionConfirmation(destination, description, hash, chainId, agentRequest = false) {
@@ -3719,10 +4869,12 @@ function showActionConfirmation(destination, description, hash, chainId, agentRe
     transaction.target = '_blank'; transaction.rel = 'noopener noreferrer';
   }
   notice.append(label, ' · ', transaction);
-  if (agentRequest) {
-    const message = document.createElement('span');
-    message.textContent = "You can tell your agent it's done.";
-    notice.append(document.createElement('br'), message);
+  // One instruction, shown only after Honey verified the receipt. Honey does not tell BB.
+  if (typeof agentRequest === 'string') {
+    const back = document.createElement('span');
+    back.className = 'request-return';
+    back.textContent = agentRequest;
+    notice.append(document.createElement('br'), back);
   }
   requestConfirmation = { destination, notice };
   const route = location.hash;
@@ -3773,7 +4925,9 @@ function wireCancelProposal(id, request) {
     output.replaceChildren();
     for (const action of actionPanels) action.hidden = false;
     if (request) history.replaceState(null, '', location.hash);
-    if (request || !walletConnected) void render();
+    const route = location.hash;
+    if (request) void render().then(() => { if (route === location.hash && !history.state?.requestPayload) main.querySelector('.forum-opener details > summary')?.focus(); });
+    else if (!walletConnected) void render();
     else menu?.querySelector('summary').focus();
   };
   keep.onclick = restore;
@@ -3824,7 +4978,7 @@ function wireCancelProposal(id, request) {
           showActionConfirmation(route, 'Proposal cancelled', receipt.hash, tx.chainId);
         }
       });
-      if (moveFocus) transactionPanel.querySelector('[data-confirm-action]').focus();
+      if (moveFocus && !modalReviewBody()) transactionPanel.querySelector('[data-confirm-action]').focus();
     } catch (error) {
       if (current() && walletGeneration === version) show(displayError(error), prepare);
     } finally { if (turn === revision) preparing = false; }
@@ -3867,7 +5021,12 @@ function wireRequestAction(request) {
         output.replaceChildren();
         const support = result.support;
         const token = support?.token;
-        if (support) {
+        const readable = support && token && ['accountBeforeRaw','accountAfterRaw','totalBeforeRaw','totalAfterRaw'].every(key => /^\d+$/.test(String(support[key] ?? '')));
+        if (!readable) {
+          const unknown = document.createElement('p'); unknown.className = 'note request-unknown';
+          unknown.textContent = 'Honey could not read the support before and after this change. Check the amount your wallet shows before you approve.';
+          output.append(unknown);
+        } else {
           appendReviewRows(output, [
             [id === '1' ? 'Your Abstain' : 'Your support for this proposal',
               formatExactAmount(support.accountBeforeRaw, token).text, formatExactAmount(support.accountAfterRaw, token).text],
@@ -3906,8 +5065,12 @@ async function render({editedProposal} = {}) {
   renderedRoute = route;
   renderedRequest = history.state?.requestPayload;
   const turn = ++generation;
+  const ended = writeEnded?.route === route ? writeEnded.path : null;
+  writeEnded = null;
   // Keep any in-flight cancellation available when its proposal page is replaced.
-  if (transactionPanel.closest('#cancel-result')) transactionProgress.append(transactionPanel);
+  // An open review holds that page's "Keep proposal"; hand it back so it is replaced with the page that owns it.
+  const cancelHome = transactionPanel.closest('#cancel-result');
+  if (cancelHome) { const exit = transactionPanel.querySelector(`:scope > ${reviewExit}`); if (exit) cancelHome.append(exit); transactionProgress.append(transactionPanel); }
   if (activeSigningPanel?.hasAttribute('data-request-review') && !signingPending()) {
     const panel = activeSigningPanel;
     dismissSigningPanel(panel);
@@ -3931,7 +5094,7 @@ async function render({editedProposal} = {}) {
       if (turn !== generation) return;
       let parsed;
       try { parsed = requestLink.parseRequestLink(payload); }
-      catch (error) { main.innerHTML = heading('Request link', error.message); return; }
+      catch (error) { main.innerHTML = `<div class="head"><div><h1>Request link</h1></div></div><section class="panel request-refused"><p role="alert"><strong>${e(error.message)}</strong></p><p>${e(requestLink.requestInvalid)}</p><a class="textlink" href="#/forum">Open Honey without this request</a></section>`; return; }
       const destination = requestRoute(parsed);
       if (publicRequest) {
         history.replaceState({requestPayload:payload}, '', destination);
@@ -3963,8 +5126,8 @@ async function render({editedProposal} = {}) {
         if (matches.length) linked = `#/proposal/${matches[0].id}`;
       }
       if (!linked) {
-        main.innerHTML = forumPostPage({data:discussion, post, type:'discussions', actor:forumActor(), e, now:fixtureTime});
-        wireForumPost(main, discussion, api, e, render);
+        main.innerHTML = forumPostPage({data:discussion, post, type:'discussions', actor:forumActor(), e, now:fixtureTime, writes:communityWrites});
+        wireForumPost(main, discussion, api, e, render, {actor:forumActor(), audience:network});
         return;
       }
       itemRoute = linked;
@@ -3992,28 +5155,86 @@ async function render({editedProposal} = {}) {
         const title = actor ? labels[actor[0]] : shortAccount;
         const block = status && /^\d+$/.test(String(status.block)) ? String(status.block) : null;
         const identity = status?.identity;
-        const statusLabel = { none: 'Not verified', pending: 'Pending', 'ready-to-finalize': 'Ready to complete verification', challenged: 'Challenged', verified: 'Verified member', rejected: 'Rejected' }[state];
+        // "Ready to complete" is an offer. Where it cannot be completed, show the record: it is unfinished.
+        const narrowFinalizeHere = Boolean(canFinalizeIdentity(address) && readyFinalizeId(identity, address));
+        const chip = state === 'ready-to-finalize' && !fullSigning() && !narrowFinalizeHere ? 'Verification unfinished' : copy;
+        const statusLabel = { none: 'Not verified', pending: 'Pending', 'ready-to-finalize': chip, challenged: 'Challenged', verified: 'Verified member', rejected: 'Rejected' }[state];
         const rows = [
           ...(statusLabel && state !== 'unavailable' ? [['Status', e(statusLabel)]] : []),
           ...(date && state === 'pending' ? [['Challenge window', `Closes ${e(date)}`]] : date && ['ready-to-finalize', 'verified'].includes(state) ? [['Challenge window', `Closed ${e(date)}`]] : []),
-          ...(state === 'challenged' && identityDate(identity?.responseDeadline) ? [['Response deadline', e(identityDate(identity.responseDeadline))]] : []),
+          ...(state === 'challenged' && identityDate(identity?.responseDeadline) ? [['Defense deadline', e(`${identityDate(identity.responseDeadline)} (applies only if no defense is recorded)`), 'defense']] : []),
         ];
-        const summary = state === 'unavailable' ? '<p>Could not load the verification status. <button class="text-action" type="button" id="identity-retry">Retry</button></p>' : `<div class="rec identity-record">${rows.map(([label,value]) => `<div><span>${label}</span><b>${value}</b></div>`).join('')}</div><p class="social-muted">${e(next)}</p>`;
-        main.innerHTML = `<nav class="crumbs">${match[2] ? `<a href="#/u/${e(address)}">Profile</a> › Verification` : 'Profile'}</nav><div class="social-profile identity-profile"><div class="identity-heading">${state === 'unavailable' ? '' : `<span class="t-${tone}"><span class="pill identity-pill">${e(copy)}</span></span>`}<h1>${username({author:address,authorName:title},forumActor(),e)}</h1><p class="social-muted" title="${e(address)}" tabindex="0">Account ${e(shortAccount)} · 1Hive on Gnosis</p></div><div class="actions"><a class="btn btn-quiet" href="#/u/${e(address)}${match[2] ? '' : '/attest'}">${match[2] ? 'View profile' : 'View identity'}</a></div></div><div class="social-grid"><div class="col">${card('Identity verification', summary)}${signingAllowed ? card('Verify your identity', '<p>A Keeper helps resolve Disputes. Apply with a deposit and a statement or link so other members can check that you are a real person. Once verified, you can stake tokens to become a Keeper.</p><div id="identity-flow">Checking available actions…</div>') : ''}</div></div>`;
+        const meaning = `<p class="note identity-meaning">${e(identityMeaning(state))}</p>`;
+        const summary = state === 'unavailable' ? `<p>Could not load the verification status. <button class="text-action" type="button" id="identity-retry">Retry</button></p>${meaning}` : `${identityNextHtml(identity, address)}<div class="rec identity-record">${rows.map(([label,value,key]) => `<div${key ? ` data-record="${key}"` : ''}><span>${label}</span><b>${value}</b></div>`).join('')}</div>${meaning}`;
+        const networkLabel = isPrivateHoneyDev() ? 'Honey Dev (private 31337)' : '1Hive on Gnosis';
+        const flowCard = fullSigning()
+          ? card(walletConnected && account?.toLowerCase() === address.toLowerCase() ? 'Verify your identity' : 'Verification actions', '<p>A Keeper helps resolve Disputes. Apply with a deposit and a statement or link. Only a digest of your statement or link is recorded, so share them yourself if reviewers need them. Once verified, you can stake tokens to become a Keeper.</p><div id="identity-flow">Checking available actions…</div>')
+          : narrowFinalizeHere
+            ? card('Complete your verification', '<p>Complete your ready verification on private Honey Dev (31337). No other on-chain actions are available on this deployment.</p><div id="identity-flow">Checking available actions…</div>')
+            : '';
+        const personal = privateMemberProfile(address);
+        const header = `<h1>${username({author:address,authorName:title},forumActor(),e)}</h1><p class="social-muted identity-account-line" title="${e(address)}"><span>Account</span> ${fullAccount(address)} <span>${e(networkLabel)}</span></p><div class="identity-roles"></div>`;
+        const profile = personal
+          ? `<div class="social-profile identity-profile member-profile"><div class="identity-heading">${header}</div></div>${membershipJourney(address, identity)}`
+          : `<div class="social-profile identity-profile"><div class="identity-heading">${state === 'unavailable' ? '' : `<span class="t-${tone}"><span class="pill identity-pill">${e(chip)}</span></span>`}${header}</div><div class="actions"><a class="btn btn-quiet" href="#/u/${e(address)}${match[2] ? '' : '/attest'}">${match[2] ? 'View profile' : 'View identity'}</a></div></div>`;
+        main.innerHTML = `<nav class="crumbs">${match[2] ? `<a href="#/u/${e(address)}">Profile</a> › Verification` : 'Profile'}</nav>${profile}<div class="social-grid"><div class="col">${personal ? '' : card('Identity verification', summary) + flowCard}</div></div>`;
         main.querySelector('#identity-retry')?.addEventListener('click', render);
+        wireIdentityNext(main);
         const community = await api(`community-profile?address=${encodeURIComponent(address)}`).catch(() => null);
         if (turn !== generation) return;
-        if (community && Array.isArray(community.posts) && Array.isArray(community.links) && community.profiles && community.fixtureAccounts) {
+        const ownProfile = walletConnected && account?.toLowerCase() === address.toLowerCase();
+        // Visitors read what the account has contributed straight after its status. The owner's own steps stay first.
+        const placeContributions = html => ownProfile ? main.querySelector('.col').insertAdjacentHTML('beforeend', html) : main.querySelector('.col > .card').insertAdjacentHTML('afterend', html);
+        const contributions = posts => `<section class="card identity-contributions"><div class="card-h"><h2>Contributions</h2><span class="src">Public activity by this account</span></div><div class="card-b"><h3>Discussion posts</h3>${posts}<h3>Proposals, support and challenges</h3><p class="note">What this account has proposed, supported or challenged, as recorded for the DAO.</p><p><a class="btn btn-quiet" href="#/activity/${e(address)}">View participation</a></p></div></section>`;
+        if (!community || !Array.isArray(community.posts) || !Array.isArray(community.links) || !community.profiles || !community.fixtureAccounts) {
+          // Failing to load is not the same as having nothing, and the way to participation does not depend on it.
+          placeContributions(contributions('<p>Posts, display name and linked agents for this account could not be loaded. That is not the same as none. <button class="text-action" type="button" id="community-retry">Retry</button></p>'));
+          main.querySelector('#community-retry')?.addEventListener('click', render);
+        } else {
           const displayName = community.profiles[address.toLowerCase()]?.displayName;
-          if (displayName) main.querySelector('.identity-heading h1').innerHTML = username({author:address,authorName:displayName},forumActor(),e);
+          if (displayName) {
+            const name = main.querySelector('.identity-heading h1');
+            if (personal && displayName.length > 20) name.classList.add('member-long-name');
+            name.innerHTML = username({author:address,authorName:displayName},forumActor(),e);
+          }
           community.moderator = community.moderator && community.account?.toLowerCase() === account?.toLowerCase();
           community.account = walletConnected && deploymentValidated ? account : null;
           community.currentParticipant = community.account;
           const recent = community.posts.filter(p => !p.deleted && !p.moderation?.hidden && p.author.toLowerCase() === address.toLowerCase()).slice(0,10);
-          main.querySelector('.col').insertAdjacentHTML('beforeend', card('Community profile', `<p><a href="#/activity/${e(address)}">View participation</a></p>`) + `<section class="card"><div class="card-h"><h2>Linked agent accounts</h2></div><div class="agents"></div></section>` + card('Recent posts', recent.length ? recent.map(p => `<p><a href="#/forum/post/${e(p.id)}">${e(p.title)}</a>${p.agent ? ' · Agent' : ''}</p>`).join('') : '<p>No posts yet.</p>'));
-          linkControls(main, community, api, e, address, () => provider);
+          // The read returns at most ten posts, so ten shown may not be all of them.
+          placeContributions(contributions(recent.length ? `<ul class="identity-posts">${recent.map(p => `<li><a href="#/forum/post/${e(p.id)}">${e(p.title)}</a>${p.agent ? '<span>Posted by a linked agent</span>' : ''}</li>`).join('')}</ul><p class="note">${community.posts.length >= 10 ? `Showing ${recent.length} posts. This list stops at 10, so there may be more.` : `${recent.length} ${recent.length === 1 ? 'post' : 'posts'} by this account.`}</p>` : '<p>No posts yet.</p>'));
+          main.querySelector('.col').insertAdjacentHTML('beforeend', `<section class="card identity-agents"><div class="card-h"><h2>Linked agent accounts</h2><span class="src">Links this account signed</span></div><p class="note identity-agents-note">This account signed a scoped link for each address below. A link lets that address act for this account with only the permissions listed, until it expires or is revoked. It does not show who operates the address, and the address is not a verified member itself.</p><div class="agents"></div></section>`);
+          // Forward grants only: what this wallet signed. A link does not show who operates the linked address.
+          const roles = main.querySelector('.identity-roles');
+          const showRoles = () => {
+            const live = link => !link.revoked && link.expiry * 1000 > Date.now();
+            const agents = new Set(community.links.filter(link => link.human.toLowerCase() === address.toLowerCase() && live(link)).map(link => link.agent.toLowerCase()));
+            if (roles) roles.innerHTML = agents.size ? `<span class="identity-role" data-role="sponsor"><svg class="icon" aria-hidden="true"><use href="#i-person"></use></svg>Linked ${agents.size} agent ${agents.size === 1 ? 'account' : 'accounts'}</span>` : '';
+          };
+          linkControls(main, community, api, e, address, () => provider, showRoles);
+          showRoles();
+          // The name and bio are the account's own words, so they sit with the account and say so.
+          const bio = main.querySelector('.identity-agents .profile-note:not(#agent-link-result)');
+          if (displayName || bio) {
+            insertProfileAbout(main, displayName ? '<p class="identity-name-note">Display name chosen by this account. Names are not verified and not unique. The address above identifies the account.</p>' : '');
+            // The name already leads the page, so only the bio is repeated here.
+            if (bio) { const words = community.profiles[address.toLowerCase()]?.bio; bio.classList.add('identity-bio'); bio.textContent = words || ''; bio.hidden = !words; main.querySelector('.identity-about').append(bio); }
+          }
+          if (signedInParticipation && communityWrites && ownProfile) ownProfileEditor(main, address, community.profiles[address.toLowerCase()], state);
+          // Save was stopped because the sign-in ended or changed: say so once, where the editor was.
+          if (ended === 'write/profile' && !main.querySelector('#own-profile-form')) {
+            if (!main.querySelector('.identity-about')) insertProfileAbout(main);
+            main.querySelector('.identity-about').insertAdjacentHTML('afterbegin', '<p class="identity-saved" role="status" tabindex="-1" data-write-ended>Your sign-in ended or changed, so your changes were not saved. Sign in again to edit your name and bio.</p>');
+            main.querySelector('[data-write-ended]').focus();
+          }
+          const agentsCard = main.querySelector('.identity-agents');
+          if (agentsCard && !agentsCard.querySelector('.agent')) {
+            if (agentsCard.querySelector('#agent-link-editor')) agentsCard.querySelector('.identity-agents-note').textContent = 'No agents are linked. If you link one, the agent acts for you with only the permissions you choose, until the link expires or you revoke it. It is not a verified member itself.';
+            else if (agentsCard.querySelector('.profile-note strong')) { agentsCard.querySelector('.agents')?.remove(); agentsCard.querySelector('.identity-agents-note')?.remove(); agentsCard.querySelector('.card-h').innerHTML = '<h2>About this account</h2>'; }
+            else agentsCard.remove();
+          }
         }
-        await wireIdentityFlow(address);
+        await wireIdentityFlow(address, status);
         return;
       }
       const data = await api("social");
@@ -4027,9 +5248,9 @@ async function render({editedProposal} = {}) {
       return;
     }
     const activityMatch = location.hash.match(/^#\/activity(?:\/(0x[0-9a-fA-F]{40}))?$/);
-    if (activityMatch) { const viewedAddress=activityMatch[1] || null; const html = await activity(viewedAddress); if (turn === generation) { main.innerHTML = html; if (!viewedAddress || walletConnected && viewedAddress.toLowerCase() === account.toLowerCase()) { wireRetrieve(); wireActivityChallenges(); } main.querySelector("#activity-connect")?.addEventListener("click", () => walletButton.click()); const more = main.querySelector('#activity-more'); if (!more) return; const hasMorePages = () => activityPageLimit < 100 && (activityFilter === 'All' ? more.dataset.proposalMore === 'true' || more.dataset.caseMore === 'true' : activityFilter === 'Proposed' && more.dataset.proposalMore === 'true'); const updateTracked = () => { const items = [...main.querySelectorAll('.activity-item')], matches = items.filter(row => activityFilter === 'All' || row.dataset.category.split(' ').includes(activityFilter)); items.forEach(row => { row.hidden = !matches.slice(0,activityRowLimit).includes(row); }); more.hidden = matches.length <= activityRowLimit && !hasMorePages(); const empty = main.querySelector('#activity-empty'); empty.innerHTML = activityFilter === 'All' ? emptyState('No tracked activity yet', 'Proposals, support and challenges you take part in will appear here.', '<a class="btn btn-quiet" href="#/">Explore proposals</a>') : emptyState('No matching activity', 'Choose another activity filter.'); empty.hidden = matches.length > 0; main.querySelectorAll('[data-activity-filter]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.activityFilter === activityFilter))); }; main.querySelectorAll('[data-activity-filter]').forEach(button => button.addEventListener('click', () => { activityFilter = button.dataset.activityFilter; activityRowLimit = 6; updateTracked(); })); more.addEventListener('click', () => { const matches = [...main.querySelectorAll('.activity-item')].filter(row => activityFilter === 'All' || row.dataset.category.split(' ').includes(activityFilter)); if (matches.length > activityRowLimit) {activityRowLimit += 6; updateTracked();} else if (hasMorePages() && activityPageLimit < 100) {activityPageLimit++; activityRowLimit += 6; void render();} }); updateTracked(); } return; }
+    if (activityMatch) { const viewedAddress=activityMatch[1] || null; const html = await activity(viewedAddress); if (turn === generation) { main.innerHTML = html; if (!viewedAddress || walletConnected && viewedAddress.toLowerCase() === account.toLowerCase()) { wireRetrieve(); wireActivityChallenges(); } main.querySelector("#activity-connect")?.addEventListener("click", () => walletButton.click()); const more = main.querySelector('#activity-more'); if (!more) return; const hasMorePages = () => activityPageLimit < 100 && (activityFilter === 'All' ? more.dataset.proposalMore === 'true' || more.dataset.caseMore === 'true' : activityFilter === 'Proposed' && more.dataset.proposalMore === 'true'); const updateTracked = () => { const items = [...main.querySelectorAll('.activity-item')], matches = items.filter(row => activityFilter === 'All' || row.dataset.category.split(' ').includes(activityFilter)); items.forEach(row => { row.hidden = !matches.slice(0,activityRowLimit).includes(row); }); more.hidden = matches.length <= activityRowLimit && !hasMorePages(); const empty = main.querySelector('#activity-empty'); fillActivityEmpty(empty); empty.hidden = matches.length > 0; main.querySelectorAll('[data-activity-filter]').forEach(item => item.setAttribute('aria-pressed', String(item.dataset.activityFilter === activityFilter))); }; main.querySelectorAll('[data-activity-filter]').forEach(button => button.addEventListener('click', () => { activityFilter = button.dataset.activityFilter; activityRowLimit = 6; updateTracked(); })); more.addEventListener('click', () => { const matches = [...main.querySelectorAll('.activity-item')].filter(row => activityFilter === 'All' || row.dataset.category.split(' ').includes(activityFilter)); if (matches.length > activityRowLimit) {activityRowLimit += 6; updateTracked();} else if (hasMorePages() && activityPageLimit < 100) {activityPageLimit++; activityRowLimit += 6; void render();} }); updateTracked(); wireRespondGuide(updateTracked); } return; }
     if (location.hash.startsWith("#/wiki")) {
-      if (network !== 'offline') { await renderCommunityWiki(main, api, e, card, walletConnected && deploymentValidated ? account : null); return; }
+      if (network !== 'offline') { await renderCommunityWiki(main, api, e, card, walletConnected && deploymentValidated ? account : null, () => turn === generation, ended === 'write/page-edit' || ended === 'write/page-create'); return; }
       const data = await api("wiki");
       if (walletConnected) { data.account = account; data.currentParticipant = data.fixtureAccounts?.[account.toLowerCase()] || account; }
       if (turn === generation) renderWiki(main, data, api, e, card, panel);
@@ -4085,7 +5306,7 @@ async function render({editedProposal} = {}) {
     if (turn !== generation) return;
     main.dataset.itemRoute = itemRoute;
     main.innerHTML = typeof view === 'string' ? view : view.html;
-    if (view.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, view.data, api, e, render);
+    if (view.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, view.data, api, e, render, {actor:forumActor(), audience:network});
     else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api);
     if (request) wireRequestAction(request);
     else if (decision) wireDecision(id);
@@ -4117,16 +5338,31 @@ async function startApp() {
     walletConnectProjectId = data.walletConnectProjectId;
     fixtureTime = network === 'offline' && Number.isFinite(data.fixtureTime) ? data.fixtureTime : undefined;
     communityWrites = data.communityWrites === true;
+    signedInParticipation = data.signedInParticipation === true;
+    const networkFinalizeOnly = data.identityFinalizeOnly === true;
+    setAgentLinks(data.agentLinks !== false);
     document.querySelector('#deployment-verification').hidden = data.verificationPaused !== true;
     account = disconnectedAccount();
     if (network === 'deployment') {
       try {
         const binding = await api('signing-binding');
+        if (binding.allowed === true && binding.chainId === 31337 && signedInParticipation && publicOrigin === HONEY_DEV_ORIGIN && location.origin === HONEY_DEV_ORIGIN) throw Object.assign(Error('Private signing waits for wallet validation.'), {code:'wallet-actions-disabled'});
         signingAllowed = binding.allowed === true;
+        identityFinalizeOnly = false;
+        signingChecked = true;
         boundChainId = binding.chainId;
-      } catch {
+        publicTestDao = signingAllowed && binding.chainId === 100 && binding.testDao === true;
+        publicJuryDraw = hasPublicJuryDrawBinding(binding);
+      } catch (error) {
         signingAllowed = false;
-        if (communityWrites) boundChainId = await walletBinding().then(binding => binding.chainId).catch(() => null);
+        publicTestDao = false;
+        publicJuryDraw = false;
+        signingChecked = error?.code === 'wallet-actions-disabled';
+        if (communityWrites || networkFinalizeOnly) {
+          const binding = await api('wallet-binding').catch(() => null);
+          boundChainId = binding?.chainId ?? null;
+          identityFinalizeOnly = Boolean(networkFinalizeOnly && publicOrigin === HONEY_DEV_ORIGIN && isHoneyDevFinalizeBinding(binding));
+        } else identityFinalizeOnly = false;
       }
     }
     appReady = true;
@@ -4157,13 +5393,14 @@ async function restoreSession(selected) {
       }
     }
   } catch { /* A provider may be unavailable; preserve the server session for a later connection. */ }
+  if (network === selected && !connecting && privateCandidate()) await refreshPrivateSigning();
   walletHeader();
 }
 document.addEventListener('pointerdown', event => {
   if (walletMenu.open && !walletMenu.contains(event.target)) walletMenu.open = false;
   if (!document.querySelector('#wallet-control').contains(event.target)) walletConnectError.hidden = true;
 });
-const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api), loadPosts: async () => recentFeed.size ? [...recentFeed.values()] : (await loadForumFeed(1, 'active')).posts});
+const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api), loadPosts:searchFeed});
 window.addEventListener('pagehide', () => {
   requestConfirmation = undefined;
   main.querySelector('.request-confirmation')?.remove();

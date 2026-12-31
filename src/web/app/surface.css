@@ -359,6 +359,7 @@ button {
 .activity-progress { display:grid; gap:7px; min-width:0; }
 .activity-progress progress { width:100%; height:6px; accent-color:var(--blue); }
 .activity-evidence summary { color:var(--blue); cursor:pointer; margin-top:10px; }
+:root[data-theme="light"] .activity-evidence summary { color:color-mix(in oklch, var(--blue), var(--tone-mix) var(--tone-amt)); }
 .activity-evidence .form { margin-top:10px; }
 #activity-more { margin-top:18px; }
 @media (max-width:800px) {
@@ -402,9 +403,6 @@ button {
 .signing-panel .tx-h { padding:0; border:0; background:transparent; }
 .signing-panel .tx-b { padding:12px 0; }
 .signing-panel .tx-b > strong { display:block; font-size:22px; line-height:1.25; margin-bottom:20px; }
-.signing-panel .proposal-sequence { padding-left:24px; }
-.signing-panel .proposal-sequence li { padding:8px 0; }
-.signing-panel .proposal-sequence small { display:block; color:var(--muted); }
 .signing-panel .btn-primary { width:100%; margin-top:16px; }
 .signing-indicator[hidden] { display:none; }
 @media (max-width:600px) { .signing-panel { top:auto; width:100%; max-height:85vh; border-radius:18px 18px 0 0; padding:20px 18px; } }
@@ -426,11 +424,12 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
 .signing-panel .tx, .signing-panel .tx-b { display:contents; }
 .signing-panel .tx-h { display:none; }
 .signing-panel .tx-status { order:2; }
-.signing-panel .tx-b > div { order:3; padding:9px 0; border-bottom:1px solid var(--line); }
 .signing-panel .tx-b > a { order:3; }
 .signing-panel .confirmation-count { order:5; margin:24px 0 8px; font-weight:600; }
-.signing-panel .proposal-sequence { order:6; border:0; border-radius:0; padding:0; margin:0 0 20px; }
+/* Step list container, shared by every review. */
+.signing-panel .proposal-sequence { order:7; flex:none; overflow:visible; border:0; border-radius:0; padding:0; margin:0 0 20px; font-size:14px; }
 .signing-panel .proposal-sequence li { border:0; background:transparent; padding:6px 0; }
+/* The marker, state-colour and weight rules on .signing-panel .proposal-sequence now show only in the grouped new-proposal batch list; ordinary reviews use the one step list () further down. */
 .signing-panel .proposal-sequence li::before { border:1px solid var(--line-strong); background:transparent; width:25px; height:25px; }
 .signing-panel .proposal-sequence [data-state=done]::before, .signing-panel .proposal-sequence [data-state=satisfied]::before { background:color-mix(in srgb,var(--green) 18%,transparent); color:var(--green); }
 .signing-panel .tx-b > button { order:8; flex:none; }
@@ -458,14 +457,11 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
 .signing-panel .signing-caption { order:2; margin:0 0 8px; font-size:12px; color:var(--muted); }
 .signing-panel:not(:has(.tx-status[role=alert])):not(:has(.tx[data-complete])) .signing-cancel { display:none; }
 .signing-panel .support-preview { margin:0; }
-.signing-panel .support-preview > div { padding:12px 0; font-size:13px; }
-.signing-panel .support-preview b { text-align:right; font-variant-numeric:tabular-nums; }
 .signing-panel .tx-status { order:2; }
 .signing-panel .signing-caption { order:3; }
 .signing-panel > .support-preview { order:4; }
 .signing-panel > p.note { order:5; }
 .signing-panel .confirmation-count { order:6; }
-.signing-panel .proposal-sequence { order:7; }
 .signing-panel .tx-status[role=alert] { padding:12px; margin:0 0 18px; border-radius:10px; background:color-mix(in srgb,var(--rose) 12%,var(--bg)); color:var(--rose); }
 .signing-help { order:9 !important; margin:8px 0 0; color:var(--muted); text-align:center; font-size:12px; }
 .signing-help[hidden] { display:none; }
@@ -474,12 +470,18 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
 #support-form .support-input input:focus { outline:none; box-shadow:none; }
 .signing-panel .tx-status[data-confirm-change] { border:0; padding:12px; border-radius:10px; color:var(--ink); background:color-mix(in srgb,var(--amber) 17%,var(--bg)); }
 .signing-panel .support-preview[data-changed] > div:first-child { padding:12px; border-radius:10px; background:color-mix(in srgb,var(--amber) 17%,var(--bg)); }
-.signing-panel .tx-b > div { order:4; display:flex; justify-content:space-between; gap:12px; }
-.signing-panel .tx-b > div > b { margin-left:auto; text-align:right; }
-.signing-panel .support-preview b { font-weight:400; }
-.signing-panel .support-preview strong { font-weight:600; }
+.signing-panel .tx-b > div { order:4; }
+/* shared review row: the one label and value pattern for every review (app.js reviewRow). Change row spacing, weight and colour here. */
+.signing-panel .review-row { display:flex; justify-content:space-between; align-items:baseline; gap:12px; padding:5px 0; border:0; font-size:14px; }
+.signing-panel .review-row > span { color:var(--muted); }
+.signing-panel .review-row > b { margin-left:auto; text-align:right; font-variant-numeric:tabular-nums; }
+.signing-panel .review-row > b, .signing-panel .review-row > b > * { font-weight:600; color:var(--ink); }
+/* Details: exact contract addresses and fingerprints, collapsed by default and selectable in full when opened. */
+.signing-panel .review-details { order:4; flex:none; margin:4px 0 0; font-size:13px; color:var(--muted); }
+.signing-panel .review-details > summary { padding:10px 0; cursor:pointer; }
+.signing-panel .review-details .review-row { flex-direction:column; align-items:stretch; gap:2px; font-size:13px; }
+.signing-panel .review-details .review-row > b { margin-left:0; text-align:left; font-family:var(--mono); font-size:12px; font-weight:400; overflow-wrap:anywhere; word-break:break-all; user-select:text; -webkit-user-select:text; }
 .signing-panel .signing-previous, .signing-panel .signing-unit { color:var(--muted); font-weight:400; }
-.signing-panel .proposal-sequence { font-size:14px; }
 .signing-panel .proposal-sequence strong { font-weight:500; }
 [data-source-id=new-proposal-result] .proposal-sequence[data-wallet-mode=batch] { position:relative; }
 [data-source-id=new-proposal-result] .proposal-sequence[data-wallet-mode=batch]::before { content:'Accept, pay and create'; display:block; margin:0 0 6px 34px; font-weight:600; }
@@ -488,9 +490,17 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
 [data-source-id=new-proposal-result] .proposal-sequence[data-wallet-mode=batch] li { margin-left:34px; grid-template-columns:12px 1fr; padding:3px 0; }
 [data-source-id=new-proposal-result] .proposal-sequence[data-wallet-mode=batch] li::before { content:'•'; border:0; width:auto; height:auto; }
 .signing-panel .signing-risk { order:5 !important; }
-.signing-panel .proposal-sequence { flex:none; overflow:visible; }
 .signing-result-next { order:7; margin:12px 0 20px; padding:14px; border:1px solid var(--line); border-radius:12px; background:var(--raised); }
 .signing-result-next p { margin:5px 0 0; color:var(--muted); }
+/* one step list: every ordinary review (membership, stake, ruling, support, decisions) draws the showSequence list the same way: "1. name … status", with a receipt link beside the status or wrapped under it. Long names and messages wrap, and a narrow sheet moves the status under the name. A step with no status text yet (an untouched future step) shows its name only; any text written to it shows again. The grouped new-proposal batch list above keeps its own treatment. */
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) { margin-bottom:4px; }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li { display:flex; flex-wrap:wrap; justify-content:flex-end; align-items:baseline; gap:0 8px; padding:4px 0; }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li::before { content:counter(sequence) '.'; display:inline; flex:none; width:auto; height:auto; border:0; border-radius:0; background:transparent; color:var(--ink); white-space:nowrap; }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li strong { flex:1 1 auto; min-width:0; max-width:calc(100% - 2.5em); font-weight:400; }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li small { text-align:right; font-size:13px; color:var(--muted); }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li small:empty { display:none; }
+.signing-panel .proposal-sequence[data-wallet-mode=separate] li[aria-current=step][data-state=pending] > strong { font-weight:500; color:var(--ink); }
+.signing-panel .proposal-sequence:not([data-source-id=new-proposal-result] [data-wallet-mode=batch]) li a[download] { font-size:13px; white-space:nowrap; }
 .signing-panel .proposal-sequence [data-state=failed]::before { border-color:var(--rose); color:var(--rose); }
 .signing-panel .proposal-sequence [data-state=waiting-wallet]::before,
 .signing-panel .proposal-sequence [data-state=confirming]::before { border-color:var(--ink); color:var(--ink); }
@@ -529,6 +539,24 @@ main:has(.signing-panel:not(.signing-panel-closed, .cancel-panel .signing-panel)
   .signing-panel .tx-b > button[data-confirm-action]:not([hidden]) { position:sticky; bottom:60px; z-index:2; }
   .signing-panel .tx-b > .signing-cancel:not([hidden]) { position:sticky; bottom:0; z-index:2; background:var(--bg); min-height:46px; }
 }
+@media (max-width:600px) {
+  /* Identity review on a phone: its actions follow the content in normal flow, so nothing rides over the steps or the help text when the drawer scrolls. */
+  .signing-panel[data-source-id=identity-result] { max-height:calc(100dvh - 24px); padding-bottom:20px; scroll-padding-bottom:20px; }
+  .signing-panel[data-source-id=identity-result] .tx-b > :is(button[data-confirm-action],.signing-cancel):not([hidden]) { position:static; }
+  /* Case actions review on a phone: same normal flow, so the confirm button cannot ride over the step text. */
+  .signing-panel[data-source-id=case-actions-result] .tx-b > :is(button[data-confirm-action],.signing-cancel):not([hidden]) { position:static; }
+  /* Open Dispute review on a phone (): same normal flow, so Confirm cannot ride over the step list. */
+  .signing-panel:has(.escalation-note, [data-evidence-reference]) { padding-bottom:20px; scroll-padding-bottom:20px; }
+  .signing-panel:has(.escalation-note, [data-evidence-reference]) > .signing-panel-heading { position:sticky; top:-20px; margin-top:-20px; padding-top:20px; z-index:3; background:var(--bg); }
+  .signing-panel:has(.escalation-note, [data-evidence-reference]) .tx-b > :is(button[data-confirm-action],.signing-cancel):not([hidden]) { position:static; }
+}
+/* Open Dispute review (): consequence line and full selectable address under the existing preview rows. */
+.signing-panel .tx-b > p.escalation-note { order:4; margin:10px 0 0; font-size:13px; line-height:1.4; color:var(--muted); }
+.signing-panel .tx-b > div.escalation-address { flex-wrap:wrap; gap:2px 12px; }
+.signing-panel .tx-b > div.escalation-address > b { flex-basis:100%; margin-left:0; text-align:left; font-size:12px; font-weight:400; overflow-wrap:anywhere; user-select:text; -webkit-user-select:text; }
+/* Private self-application consent (): each explanation follows its own row below the title, and Done stays in normal flow so it cannot ride over the step list. The full address or fingerprint is in .review-details (). */
+.signing-panel .tx-b > p[data-consent-note] { order:4; flex:none; margin:0; padding:0 0 6px; font-size:13px; line-height:1.4; color:var(--muted); }
+.signing-panel[data-source-id=identity-result]:has([data-consent-row]) .tx[data-complete] .signing-cancel:not([hidden]) { position:static; }
 .signing-panel[data-source-id=support-result] .signing-cancel,
 .signing-panel[data-source-id=decision-result] .signing-cancel,
 .signing-panel[data-source-id=decision-execute-result] .signing-cancel,
@@ -597,7 +625,6 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 .journey-signing-body > .support-preview { order:4; }
 .journey-signing-body > p.note { order:5; }
 .journey-signing-body > .confirmation-count { order:6; }
-.journey-signing-body > .proposal-sequence { order:7; }
 .journey-signing-footer { flex:none; display:flex; flex-direction:column; gap:4px; background:var(--bg); padding:12px 0 max(16px,env(safe-area-inset-bottom)); }
 .journey-signing-footer > button { position:static !important; width:100%; min-height:46px; margin:0 !important; }
 .journey-signing-footer .signing-help { order:3 !important; }
@@ -646,9 +673,6 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 .my-support-empty { display:flex; align-items:center; justify-content:space-between; gap:16px; border:1px solid var(--line); border-radius:12px; padding:20px; }
 .my-support-empty p { margin:4px 0 0; color:var(--muted); }
 @media(max-width:700px) { .my-support-empty { align-items:flex-start; flex-direction:column; } }
-.journey-signing-body .support-preview > div, .journey-signing-body .tx-b > div { padding:7px 0; border:0; }
-.journey-signing-body .proposal-sequence li { display:flex; align-items:baseline; gap:8px; }
-.journey-signing-body .proposal-sequence li small { margin-left:auto; text-align:right; }
 .journey-signing-footer .signing-cancel { background:transparent; }
 .journey-signing-body .move-first-done { padding:12px; border-radius:10px; background:color-mix(in srgb,var(--blue) 12%,var(--bg)); color:var(--ink); }
 @media(max-width:700px) { .journey-grid > .rail > .panel:has([data-retry-proposal]) { order:1 !important; } }
@@ -668,6 +692,7 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 }
 
 .signing-panel .tx-status[role=alert]::before { content:"The change did not go through"; display:block; font-weight:600; color:var(--rose); margin-bottom:4px; }
+.signing-panel[data-unverified] .tx-status[role=alert]::before { content:"Sent, but not verified yet"; }
 .signing-panel:has(.move-first-done)[data-phase=waiting] .tx-status { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); padding:0; }
 
 /* the proposal page follows the staking journey boards. */
@@ -717,6 +742,10 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 #support-form { display:flex; flex-direction:column; gap:0; margin-top:14px; }
 #support-form .support-input { gap:10px; margin:0; padding:10px 14px; border:1px solid var(--ink); border-radius:10px; background:var(--bg); }
 #support-form .support-input input { font-size:28px; font-weight:650; letter-spacing:-.02em; color:var(--ink); field-sizing:content; flex:0 1 auto; width:auto; min-width:1ch; max-width:70%; }
+/* a long exact amount stays whole inside the card. The row sizes from the card, not the text; the text
+   shrinks with its length (down to 15px) and the unit and Max wrap below it rather than overflow. */
+#support-form .support-input { container-type:inline-size; flex-wrap:wrap; row-gap:4px; }
+#support-form .support-input input { max-width:100%; font-size:clamp(15px, calc(100cqi / (var(--chars, 8) * .62)), 28px); }
 #support-form .support-input span { font-size:14px; color:var(--muted); }
 #support-form [name=slider] { -webkit-appearance:none; appearance:none; width:100%; height:20px; margin:16px 0 0; padding:0; border:0; background:transparent; cursor:pointer; }
 #support-form [name=slider]::-webkit-slider-runnable-track { height:4px; border-radius:999px; background:linear-gradient(to right,var(--blue) var(--fill,0%),color-mix(in srgb,var(--ink) 10%,var(--raised)) var(--fill,0%)); }
@@ -835,16 +864,8 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 .signing-panel:has(.journey-signing-body) .signing-panel-heading { margin-bottom:4px; font-size:14px; }
 .signing-panel:has(.journey-signing-body) h2.signing-title { margin:0 0 20px; font-size:26px; font-weight:700; line-height:1.2; }
 .journey-signing-body .signing-caption { margin:0 0 4px; font-size:13px; font-weight:600; color:var(--ink); }
-.journey-signing-body .support-preview > div { align-items:baseline; padding:5px 0; font-size:15px; }
-.journey-signing-body .support-preview > div > span { color:var(--muted); }
-.journey-signing-body .support-preview b, .journey-signing-body .support-preview b > * { font-weight:600; color:var(--ink); white-space:nowrap; }
 .journey-signing-body > p.note:not(.move-first-done) { margin:12px 0 0; font-size:14px; line-height:1.35; color:var(--muted); }
 .journey-signing-body > .confirmation-count { margin:20px 0 6px; padding-top:20px; border-top:1px solid var(--line); font-size:13px; font-weight:600; }
-.journey-signing-body .proposal-sequence { margin:0 0 4px; font-size:15px; }
-.journey-signing-body .proposal-sequence li { padding:4px 0; background:transparent; }
-.journey-signing-body .proposal-sequence li::before { content:counter(sequence) '.'; display:inline; width:auto; height:auto; border:0; border-radius:0; background:transparent !important; color:var(--ink) !important; }
-.journey-signing-body .proposal-sequence li strong { font-weight:400; }
-.journey-signing-body .proposal-sequence li small { flex:none; font-size:13px; }
 .journey-signing-body .proposal-sequence a[download] { display:none; }
 .journey-signing-body .step-link { color:inherit; text-decoration:none; }
 .journey-signing-body .step-link:hover, .journey-signing-body .step-link:focus-visible { text-decoration:underline; }
@@ -863,7 +884,6 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 .signing-panel:has(.move-first-done)[data-phase=waiting]:not(:has(.tx-status[role=alert])) .journey-signing-footer .signing-cancel { display:block !important; }
 .signing-panel:has(.journey-signing-body) .signing-panel-heading { font-size:13px; }
 .signing-panel:has(.journey-signing-body) h2.signing-title { font-size:24px; font-weight:600; }
-.journey-signing-body .support-preview > div, .journey-signing-body .proposal-sequence { font-size:14px; }
 .journey-signing-body > p.note:not(.move-first-done), .signing-panel:has(.journey-signing-body) .tx-status, .journey-signing-body .move-first-done { font-size:13px; }
 .journey-signing-footer > .btn-primary { box-shadow:none; }
 .journey-signing-footer .signing-cancel:not(.btn-primary), .journey-signing-footer .signing-all-support { font-size:14px; }
@@ -878,7 +898,6 @@ body:has(.signing-panel[data-request-review]:not(.signing-panel-closed)) main [d
 :root:not([data-theme="light"]) .signing-panel:has(.journey-signing-body):not([data-rejected=true]) .tx-status[role=alert] { border:1px solid color-mix(in srgb,var(--rose) 28%,transparent); }
 :root:not([data-theme="light"]) .signing-panel:has(.journey-signing-body)[data-phase=done] .tx-status { border:1px solid color-mix(in srgb,var(--green) 28%,transparent); }
 :root:not([data-theme="light"]) .signing-panel:has(.journey-signing-body):is([data-phase=waiting],[data-phase=sent]) .tx-status::before, :root:not([data-theme="light"]) .journey-signing-body .move-first-done strong { color:color-mix(in srgb,var(--blue) 70%,white); }
-.journey-signing-body .proposal-sequence li::before { flex:none; white-space:nowrap; }
 .journey-signing-body:has(.support-preview[hidden]) > .confirmation-count { margin-top:0; }
 :root:not([data-theme="light"]) .signing-panel.signing-panel:has(.journey-signing-body) .tx-status[role=alert]::before { color:color-mix(in srgb,var(--rose) 70%,white); }
 
@@ -968,3 +987,53 @@ main:has(.my-support-stats) .head p, main:has(.decision-journey-row) .head p { m
 .decision-journey-row .decision-chart .chart-no { display:none; }
 .decision-journey-row .decision-chart .chart-track { fill:var(--raised-2); }
 @media(max-width:700px) { .decision-journey-row { grid-template-columns:minmax(0,1fr); gap:10px; } .decision-journey-row > strong { text-align:left; } .decision-journey-row .btn { justify-self:start; } }
+/* Request review (links opened from outside Honey) */
+.signing-panel .request-notice .request-origin { margin:0 0 12px; padding:10px 12px; border-left:3px solid var(--amber, var(--accent)); border-radius:6px; background:color-mix(in srgb,var(--amber, var(--accent)) 12%,var(--raised)); color:var(--ink); font-size:14px; line-height:1.45; }
+.signing-panel .request-notice .request-facts { margin:0 0 10px; }
+.signing-panel .request-notice .request-facts dd { overflow-wrap:anywhere; min-width:0; }
+/* Keep labels such as "From account" on one line at 390px; the value wraps instead. */
+.signing-panel .request-notice .request-facts dt { flex:0 0 auto; white-space:nowrap; }
+.signing-panel .request-notice :is(.request-effect,.request-guidance) { margin:0 0 10px; color:var(--ink); font-size:14px; line-height:1.5; }
+.signing-panel .request-notice .request-blocked { padding:10px 12px; border-radius:6px; background:color-mix(in srgb,var(--rose) 12%,var(--raised)); }
+.signing-panel .request-notice .request-return { margin:0 0 10px; font-size:13px; line-height:1.5; }
+.request-confirmation .request-return { color:var(--muted); }
+.request-refused { max-width:60ch; line-height:1.6; }
+.signing-panel[data-request-review] > * { flex-shrink:0; }
+.signing-panel:has(.request-notice[data-request-state=held]) > h2.signing-title { display:none; }
+.signing-panel:has(.request-notice[data-request-state=held]) > p[role=status] { order:1; margin:0 0 14px; font-size:18px; font-weight:600; line-height:1.3; }
+.signing-panel .request-notice[data-request-state=held] { order:2; }
+.signing-panel:has(.request-notice[data-request-state=held]) > .btn-primary { order:4; margin-top:4px; }
+/* the no-repeat warning stays with the unverified status (the panel orders its children). */
+.signing-panel .request-no-repeat { order:2; margin:0 0 18px; font-weight:600; color:var(--ink); }
+/* keep non-journey request-review facts, publication/cost warning and decline status unobstructed on 390px phones without disturbing .journey-signing-body/.journey-signing-footer layout. */
+@media (max-width:600px) {
+  .signing-panel:has(.request-notice):not(:has(.journey-signing-body)) { max-height:calc(100dvh - 24px); padding-bottom:20px; scroll-padding-bottom:20px; }
+  .signing-panel:has(.request-notice):not(:has(.journey-signing-body)) .tx-b > :is(button[data-confirm-action],.signing-cancel):not([hidden]) { position:static; }
+}
+/* The scrolling review body clips rings drawn outside it. Give it side room without moving its content, and keep control rings inside. */
+.journey-signing-body { margin-inline:-4px; padding-inline:4px; }
+.journey-signing-body:focus-visible { outline-offset:0; }
+.journey-signing-body :focus-visible { outline-offset:-2px; }
+.journey-signing-body .proposal-sequence { scroll-margin-block:4px; }
+.journey-signing-body .proposal-sequence:focus-visible { outline-offset:1px; }
+/* a request link moves the change rows up into the notice, so the body caption would head nothing; and keep the planned step and its status above Confirm on a 1440x1000 drawer. */
+.signing-panel:has(.request-notice .support-preview) .signing-caption { display:none; }
+.signing-panel:has(.request-notice) .journey-signing-body > .confirmation-count { margin-top:12px; padding-top:12px; }
+
+/* someone else's participation says whose it is and leads with what they did. */
+.activity-subject p { max-width: 760px; overflow-wrap: anywhere; }
+.activity-subject-account .identity-account { color: inherit; font-size: 13px; overflow-wrap: anywhere; word-break: break-all; }
+.activity-subject-account .identity-account b { color: var(--ink); font-weight: 600; }
+.activity-unread { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
+@media (max-width: 800px) {
+  .head.activity-subject p { display: block; font-size: 14px; }
+  .activity-subject-account { display: inline-block; padding: 12px 0; }
+  .activity-grid.activity-readonly { grid-template-areas: "needs" "tracked" "wallet" "collateral" "identity"; }
+}
+
+/* evidence: the exact previewed reference, selectable and wrapping. */
+.signing-panel .tx-b > div[data-evidence-reference] { display:flex; flex-direction:column; align-items:stretch; justify-content:flex-start; gap:4px; }
+.signing-panel .tx-b > div[data-evidence-reference] > b { margin-left:0; text-align:left; font-family:var(--mono); font-weight:400; overflow-wrap:anywhere; word-break:break-all; user-select:text; -webkit-user-select:text; }
+.tx-b .evidence-record { grid-column:1 / -1; margin:4px 0 0; text-align:left; user-select:text; -webkit-user-select:text; }
+.activity-evidence .evidence-format { margin:6px 0 10px; }
+.textlink.evidence-reference { max-width:100%; min-width:0; font-family:var(--mono); overflow-wrap:anywhere; word-break:break-all; user-select:text; -webkit-user-select:text; }

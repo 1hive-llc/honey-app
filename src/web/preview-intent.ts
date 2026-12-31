@@ -27,6 +27,11 @@ export function intentFor(q: Query, data: any): { intent: unknown; fundingIntent
     case 'stake-preview': return { intent: { kind: 'keeper.stake', courtId: data.courtId, target: data.targetStakeRaw } };
     case 'keeper-collect-preview': return { intent: { kind: 'keeper.collect', account: q.input.account, amount: data.collectRaw } };
     case 'keeper-queue-preview': return { intent: { kind: 'keeper.applyQueued', iterations: data.iterations } };
+    // Distinct court-scope reopen-staking intent (drawing -> staking), only when the reviewed preview says exactly 2 -> 0.
+    case 'keeper-reopen-preview': {
+      if (data?.intent?.kind !== 'court.passPhase' || data.intent.phase !== '2' || data.phase?.from !== '2' || data.phase?.to !== '0') throw new Error('Reopen-staking preview is not the reviewed court step.');
+      return { intent: { kind: 'court.passPhase', phase: '2' } };
+    }
     case 'stake-allowance': {
       if (!q.input.target) throw new Error('Keeper approval requires its stake target.');
       return { intent: { kind: 'token.approve', funding: 'keeper.stake', amount: data.approvalRaw }, fundingIntent: { kind: 'keeper.stake', courtId: data.courtId, target: raw(q.input.target) } };
@@ -34,6 +39,10 @@ export function intentFor(q: Query, data: any): { intent: unknown; fundingIntent
     case 'case-action-preview': {
       const x = q.input.action;
       if (x === 'resolve') return { intent: { kind: 'agreement.resolve', actionId: data.actionId, disputeId: data.localId } };
+      // Jury draw: the global SortitionModule phase step is not tied to this case; draw/start-voting carry the case linkage the signing check re-verifies.
+      if (x === 'pass-phase') { const phase = String(data.draw?.phase); if (phase !== '0' && phase !== '1') throw new Error('Case pass-phase is staking or generating only.'); return { intent: { kind: 'court.passPhase', phase } }; }
+      if (x === 'draw') return { intent: { kind: 'case.draw', actionId: data.actionId, coreId: data.coreId, iterations: data.draw?.iterations } };
+      if (x === 'start-voting') return { intent: { kind: 'case.startVoting', actionId: data.actionId, coreId: data.coreId } };
       if (x === 'settle-rewards') return { intent: { kind: 'case.settleRewards', coreId: data.coreId, round: '0', iterations: '7' } };
       return { intent: { kind: x === 'deliver-ruling' ? 'case.deliverRuling' : x === 'open-appeal' ? 'case.openAppeal' : 'case.closeAppeal', coreId: data.coreId } };
     }

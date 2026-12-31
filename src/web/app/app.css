@@ -350,3 +350,7 @@ kbd { font: 500 11px/1 var(--mono); color: var(--muted); padding: 4px 6px; borde
 .skeleton { padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
 .skeleton i { display: block; height: 12px; width: 65%; margin: 12px 0; background: currentColor; opacity: .1; border-radius: 4px; }
 .skeleton i:nth-child(2) { width: 42%; }
+.load-failed { display: grid; justify-items: start; gap: 14px; padding: 20px; border: 1px solid var(--line); border-radius: 12px; }
+.load-failed p { margin: 0; color: var(--ink); }
+.load-failed button:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+:root[data-theme="light"] .load-failed button:focus-visible { outline-color: color-mix(in oklch, var(--blue), var(--tone-mix) var(--tone-amt)); }
