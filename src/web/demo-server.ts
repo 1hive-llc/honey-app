@@ -18,7 +18,7 @@ export async function createDemoServer(binding: Demo) {
   try {
     const server = webServer(binding.profile, worker.run, 'profile', 20000, {
       ...binding, run: worker.run, reverify: true,
-    });
+    }, { standingCacheTtlMs: 30_000, indexStatusCacheTtlMs: 10_000 });
     server.once('close', () => { void worker.close(); });
     return server;
   } catch (error) {

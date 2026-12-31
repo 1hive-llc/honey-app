@@ -234,7 +234,6 @@
   .decision-tabs button { min-height: 30px; }
 }
 #proposal-readiness:not([hidden]) { padding: 10px 14px; margin: 0; border-inline-start: 2px solid var(--line-strong); background: var(--raised-2); border-radius: 4px; color: var(--ink); }
-.loading-grid .skeleton { min-height: 12rem; }
 #wallet-account .wallet-session-dot:not(.signed-in) { background: transparent; border-color: var(--muted); }
 #wallet-menu > .wallet-menu-items > :is(a.btn,button.btn):not([hidden]) { display: flex; align-items: center; justify-content: flex-start; }
 .community-surface > .social-form { max-width: 46rem; padding: clamp(16px, 3vw, 28px); background: var(--raised); border: 1px solid var(--line); border-radius: 12px; }
