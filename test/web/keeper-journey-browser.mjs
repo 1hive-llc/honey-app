@@ -192,8 +192,7 @@ async function capture(name, board, panel, width, theme) {
     const journey = page.locator('.keeper-journey');
     const owner = panel ? drawer : journey;
     assert.equal(await owner.getByText('Technical details', { exact: true }).count(), 0, name);
-    assert.doesNotMatch(await owner.innerText(), /\bUTC\b/, name);
-    if (panel === 3) await drawer.getByText('Fri 4 Dec, 22:00', { exact: true }).waitFor();
+    if (panel === 3) await drawer.getByText('2026-12-04 22:00:00 UTC, or sooner once every seat has voted', { exact: true }).waitFor();
     if (!panel) {
       if (!casePage) assert.equal(await journey.getByRole('link', { name: 'How Keepers work', exact: true }).count(), 1, name);
       assert.equal(await journey.getByText('at risk per seat', { exact: false }).count(), [1, 2, 19, 20].includes(board) ? 1 : 0, name);
@@ -205,7 +204,7 @@ async function capture(name, board, panel, width, theme) {
         await standingLinks.getByRole('link', { name: 'Change your stake' }).waitFor();
         await standingLinks.getByRole('link', { name: 'View your cases' }).waitFor();
         await journey.getByRole('heading', { name: 'Read the evidence and rule on Case #4' }).waitFor();
-        await journey.getByText('Voting can close by Fri 4 Dec, 22:00').waitFor();
+        await journey.getByText('Voting can be closed after 2026-12-04 22:00:00 UTC').waitFor();
       }
       if (board === 12) {
         await journey.getByText('Your ruling and reason are public and final.', { exact: true }).waitFor();

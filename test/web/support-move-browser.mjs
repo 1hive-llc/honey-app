@@ -20,7 +20,7 @@ try {for (const width of [1280,390]) {
   if(p==='preview/conviction-withdraw'){withdrawRequest=body;data={support:{accountBeforeRaw:String(2n*unit),accountAfterRaw:String(unit),totalBeforeRaw:String(2n*unit),totalAfterRaw:String(unit),token},tx:transaction('conviction.withdraw',body.id)};}
   if(p==='preview/conviction-stake'){stakePreviews++;const amount=BigInt(body.amount)*unit;data={support:{accountBeforeRaw:'0',accountAfterRaw:String(amount),totalBeforeRaw:'0',totalAfterRaw:String(amount),token},tx:transaction('conviction.stake','21')};}
   if(p==='signing-check'){checks.push(body.intent.kind);data={tx:transaction(body.intent.kind,body.intent.proposalId),simulation:{status:'success',blockNumber:'1',blockHash:hash}};}
-  if(p==='signing-receipt'){stage++;data={hash:txhash};}
+  if(p==='signing-receipt'){stage++;data={status:'success',hash:txhash};}
   await route.fulfill({json:data});});
  await page.goto(`http://127.0.0.1:${server.address().port}/#/proposal/21`);
  await page.locator('#support-form').waitFor();

@@ -81,7 +81,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
       assert.deepEqual(receipt, {from:actor, intent:prepared.intent, hash:transactionHash});
       checked.push(receipt.intent.kind);
       if (leaveBeforeReceipt) await releaseReceipt.promise;
-      json = {hash:receipt.hash, block:'2'};
+      json = {hash:receipt.hash, block:'2', status:'success'};
     } else if (path.startsWith('preview/')) {
       const input = route.request().postDataJSON();
       previews.push({path, input});
@@ -350,7 +350,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
             return route.fulfill({status:400, json:{error:{message:'The receipt could not be verified.'}}});
           }
         }
-        json = {hash:input.hash, block:'2', ...(input.intent.kind === create.kind && {proposalId:'42'})};
+        json = {hash:input.hash, block:'2', status:'success', ...(input.intent.kind === create.kind && {proposalId:'42'})};
       }
       if (json) await route.fulfill({json});
       else await route.fallback();
@@ -366,7 +366,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
     const approve = () => page.evaluate(() => window.fixture.approve());
     for (const label of labels) await dialog.getByText(label, {exact:true}).waitFor();
     assert.deepEqual(await wallet(), {sent:[], batches:[]});
-    await dialog.getByText(scenario === 'atomic' ? '1 wallet confirmation' : '3 wallet confirmations', {exact:true}).waitFor();
+    await dialog.getByText(scenario === 'atomic' ? '1 wallet request planned' : '3 wallet requests planned', {exact:true}).waitFor();
     await start.click();
 
     if (scenario === 'atomic') {
@@ -404,7 +404,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
         await dialog.getByRole('button', {name:'Done', exact:true}).click();
         await page.getByRole('button', {name:'Review in Honey'}).click();
         await start.waitFor();
-        await dialog.getByText('2 wallet confirmations remaining', {exact:true}).waitFor();
+        await dialog.getByText('2 wallet requests remaining', {exact:true}).waitFor();
       } else if (scenario === 'check failed') {
         await status.getByText('The receipt could not be verified.', {exact:true}).waitFor();
         await dialog.getByRole('button', {name:'Check confirmation again'}).waitFor();
@@ -418,7 +418,7 @@ for (const scenario of ['separate', 'amount changed', 'cancel', 'check failed', 
     }
     if (scenario === 'amount changed') {
       await status.getByText('The amount changed. The updated step is “Allow the Agreement to use 12 DEMOHNY as a deposit”. Review the remaining steps to continue.', {exact:true}).waitFor();
-      await dialog.getByText('2 wallet confirmations remaining', {exact:true}).waitFor();
+      await dialog.getByText('2 wallet requests remaining', {exact:true}).waitFor();
       assert.equal((await wallet()).sent.length, 1);
       await start.click();
     }
