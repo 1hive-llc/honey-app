@@ -163,18 +163,25 @@ const clientId = crypto.randomUUID().replaceAll('-', '');
 const inFlightReads = new Map();
 const queuedReads = [];
 let activeReads = 0;
-async function scheduledDaoRequest(request, priority) {
+async function scheduledDaoRequest(request, priority, lowPriority = false) {
   // Release the slot after each HTTP response so a review can request its own follow-up reads.
   if (activeReads >= 2) await new Promise(resolve => {
-    if (priority) queuedReads.unshift(resolve);
-    else queuedReads.push(resolve);
+    queuedReads.push({ resolve, priority: Boolean(priority), lowPriority: Boolean(lowPriority), gen: generation });
   });
   else activeReads++;
   try { return await request(); }
   finally {
-    const next = queuedReads.shift();
-    if (next) next();
-    else activeReads--;
+    if (queuedReads.length) {
+      const rank = item => item.priority ? 0
+        : !item.lowPriority && item.gen === generation ? 1
+        : !item.lowPriority ? 2
+        : item.gen === generation ? 3 : 4;
+      let best = 0;
+      for (let i = 1; i < queuedReads.length; i++) {
+        if (rank(queuedReads[i]) < rank(queuedReads[best])) best = i;
+      }
+      queuedReads.splice(best, 1)[0].resolve();
+    } else activeReads--;
   }
 }
 const pendingWrites = new WeakMap();
@@ -192,11 +199,11 @@ async function api(path, body, statusTarget) {
     }
     const request = authorizeWrite(path,target).then(() => performApi(path,body));
     pendingWrites.set(target,{key,request});
-    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); authorIdentityCache.clear(); return result; } finally { pendingWrites.delete(target); }
+    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); viewCache.clear(); authorIdentityCache.clear(); return result; } finally { pendingWrites.delete(target); }
   }
   if (body) {
     const result = await performApi(path, body);
-    if (path.startsWith('auth/') || path === 'signing-receipt') { recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); authorIdentityCache.clear(); }
+    if (path.startsWith('auth/') || path === 'signing-receipt') { recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); viewCache.clear(); authorIdentityCache.clear(); }
     return result;
   }
   const key = `${network}:${path}`;
@@ -240,7 +247,8 @@ const performApi = async (path, body, includeWalletBalance, requestGuard, existi
     });
   };
   const scheduled = network === 'deployment' && path !== 'signing-binding' && (!body || previewBinding);
-  const request = scheduled ? () => scheduledDaoRequest(fetchResponse, Boolean(body)) : fetchResponse;
+  const lowPriority = !body && (path === 'index-status' || (path.startsWith('identity?') && !/^#\/u\//.test(location.hash)));
+  const request = scheduled ? () => scheduledDaoRequest(fetchResponse, Boolean(body), lowPriority) : fetchResponse;
   let response = await request();
   for (let retry = 0; (!body || previewBinding) && response.status === 429 && retry < 4; retry++) { await new Promise(resolve => setTimeout(resolve, 250 * (retry + 1))); response = await request(); }
   const data = await response.json();
@@ -444,7 +452,7 @@ function walletHeader() {
   drawWallets();
   // Unsent Wiki text belongs to one connected, signed-in account on one network: forget all of it when that changes or ends.
   const identity = `${network}|${walletConnected ? account.toLowerCase() : ''}|${sessionAccount?.toLowerCase() || ''}`;
-  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); feedCache.clear(); authorIdentityCache.clear(); }
+  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); feedCache.clear(); viewCache.clear(); authorIdentityCache.clear(); }
   walletButton.hidden = !(communityWrites || signingAllowed) || walletConnected;
   const signedIn = walletConnected && sessionAccount?.toLowerCase() === account.toLowerCase();
   const subject = {author:account};
@@ -3169,9 +3177,11 @@ function wireKeeperAmount(form) {
 }
 async function keeperStanding() {
   const actor = walletConnected ? account : null;
-  const group = await api(actor ? `keeper?account=${encodeURIComponent(actor)}` : 'keeper');
+  const [group, assignments] = await Promise.all([
+    api(actor ? `keeper?account=${encodeURIComponent(actor)}` : 'keeper'),
+    actor ? api(`keeper-cases?account=${encodeURIComponent(actor)}`).catch(() => null) : Promise.resolve(null),
+  ]);
   const { standing, token, hiddenVotes } = group;
-  const assignments = actor ? await api(`keeper-cases?account=${encodeURIComponent(actor)}`).catch(() => null) : null;
   const cases = assignments?.rows?.filter(row => row.keeper && row.status !== 'settled') || [];
   const needsRuling = cases.find(row => row.status === 'ruling-needed' || row.status === 'unavailable');
   const active = needsRuling || cases[0];
@@ -3311,10 +3321,10 @@ async function yourKeeperCases(page) {
 // primary read states: the Agreement challenge link, its challenger, opening date and
 // challenge state. No Keeper, seat, ruling, round, deadline or evidence values, and no controls.
 // Anything else (no linked case, evidence page) keeps the original jury error.
-async function caseFactsOnly(id, kind, d, supplied, evidencePage, juryError) {
+async function caseFactsOnly(id, kind, d, supplied, evidencePage, juryError, discussionPromise, decisionRowPromise) {
   if (evidencePage || !d.court || !['Disputed', 'Accepted', 'Rejected', 'Voided'].includes(d.court.challengeState)) throw juryError;
   const isDecision = kind === 'votes', subject = isDecision ? 'decision' : 'proposal', Subject = isDecision ? 'Decision' : 'Proposal';
-  const decisionRow = isDecision ? await readAvailable(`decisions/${id}`) : null;
+  const decisionRow = isDecision ? await (decisionRowPromise ?? readAvailable(`decisions/${id}`)) : null;
   const label = d.metadata?.title || d.data?.title || d.title || decisionRow?.title || (!isDecision ? list.find(row => String(row.id) === String(id))?.title : null) || `${Subject} #${id}`;
   const heading = `Should ${label === `${Subject} #${id}` ? label : `“${label}”`} stand?`;
   const caseNumber = /^\d+$/.test(d.court.coreDispute || '') ? `Case #${d.court.coreDispute}` : null;
@@ -3330,17 +3340,19 @@ async function caseFactsOnly(id, kind, d, supplied, evidencePage, juryError) {
   const reload = '<p class="case-reload"><button type="button" class="btn btn-quiet" data-case-reload>Reload</button></p>';
   const unknown = closedText ? '' : `<section class="case-brief-block case-standing case-unloaded" data-case-missing aria-labelledby="case-standing-title"><h2 id="case-standing-title">Where it stands</h2><p class="case-standing-line"><b>Current status unknown.</b></p><p>${missing} No ruling is shown.</p>${reload}</section>`;
   const body = `<div class="case-brief"${closedText ? ' data-case-closed' : ''}>${outcome}${unknown}<section class="case-brief-block case-happened" aria-labelledby="case-happened-title"><h2 id="case-happened-title">What happened</h2><p>${who} challenged ${subjectLink}${opened ? ` on ${e(opened)}` : ''}.${caseNumber ? ` The challenge went to Disputes as ${e(caseNumber)}.` : ''}</p></section>${closedText ? `<div class="case-brief-block case-unloaded" data-case-missing><p class="note case-missing">${missing}</p>${reload}</div>` : ''}</div>`;
-  const discussion = await linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied);
+  const discussion = await (discussionPromise ?? linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied));
   return itemView('disputes', {title:heading, body:'', author:d.court.challenger, createdAt:d.challengeOpenedAt && Date.parse(d.challengeOpenedAt)}, discussion, {status:caseKicker(caseNumber, undefined, d.court.state), body});
 }
 
 async function caseView(id, kind = 'proposals', supplied, evidencePage = false) {
   const connected = walletConnected, actor = connected ? account : '0x0000000000000000000000000000000000000001';
+  const isDecision = kind === 'votes';
+  const discussionPromise = evidencePage ? Promise.resolve(null) : linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied);
+  const decisionRowPromise = isDecision ? readAvailable(`decisions/${id}`) : Promise.resolve(null);
   let juryError = null;
   const [d, j] = await Promise.all([api(`${kind}/${id}`), api(`jury/${kind}/${id}?account=${encodeURIComponent(actor)}`).catch(err => { juryError = err; return null; })]);
-  if (!j) return caseFactsOnly(id, kind, d, supplied, evidencePage, juryError);
+  if (!j) return caseFactsOnly(id, kind, d, supplied, evidencePage, juryError, discussionPromise, decisionRowPromise);
   const { jury, keeper } = j;
-  const isDecision = kind === 'votes';
   const subject = isDecision ? 'decision' : 'proposal';
   const proposalHref = isDecision ? `#/decisions/${e(id)}` : `#/proposal/${e(id)}`;
   if (!d.court || !jury || !['Disputed', 'Accepted', 'Rejected', 'Voided'].includes(d.court.challengeState)) throw Error('No linked Disputes case.');
@@ -3365,7 +3377,7 @@ async function caseView(id, kind = 'proposals', supplied, evidencePage = false) 
   const outcome = keeper?.ruling?.tied ? 'The rulings were tied' : keeper?.ruling ? keeperRuling(keeper.ruling.choice, kind) : '';
   const ownChoice = ruled && owned.every(seat => seat.choice === owned[0].choice) ? keeperRuling(owned[0].choice, kind) : null;
   const caseNumber = keeper ? `Case #${keeper.coreId}` : /^\d+$/.test(d.court.coreDispute || '') ? `Case #${d.court.coreDispute}` : 'Disputes case';
-  const decisionRow = isDecision ? await readAvailable(`decisions/${id}`) : null, decisionTitle = decisionRow?.title;
+  const decisionRow = isDecision ? await decisionRowPromise : null, decisionTitle = decisionRow?.title;
   const label = d.metadata?.title || d.data?.title || d.title || decisionTitle || (!isDecision ? list.find(row => String(row.id) === String(id))?.title : null) || `${isDecision ? 'Decision' : 'Proposal'} #${id}`;
   const heading = `Should ${label === `Proposal #${id}` || label === `Decision #${id}` ? label : `“${label}”`} stand?`;
   const amount = !isDecision && !signaling(d.data) ? formatAmount(d.data?.requestedAmount, d.tokens?.requested).text : null;
@@ -3422,7 +3434,7 @@ async function caseView(id, kind = 'proposals', supplied, evidencePage = false) 
     unavailable ? facts :
     canRule ? ballot + actionPanel : `${reasons}${facts}${votes}${actionPanel}`;
   const panelData = { caseNumber, held, seats: jury.totalSeats, outcome };
-  const discussion = await linkedDiscussion(isDecision ? 'decision-case' : 'case', id, supplied);
+  const discussion = await discussionPromise;
   const side = statusCard(`<span class="note">${e(caseNumber)} · Round ${(BigInt(jury.roundId) + 1n).toString()}</span><a class="textlink" href="${caseHref}/evidence">Evidence</a>`) +
     `<div class="keeper-journey keeper-case" data-keeper-case="${e(JSON.stringify(panelData))}"><section class="keeper-roster keeper-ruling${bareResult ? ' keeper-ruling-bare' : ''}">${bareResult ? '' : `<h2>${e(cardTitle)}</h2>`}${canRule ? '' : caseFacts}${rulingCard}${!canRule && !settled && !ready ? callout : ''}</section></div>`;
   const brief = caseBrief({ e, id, kind, label, d, j, connected, account: actor, proposer: d.data?.submitter || decisionRow?.creator || null,
@@ -3597,7 +3609,7 @@ async function wireKeeperCase(id, kind = 'proposals', current = () => true) {
   if (!current()) return;
   wireBallot(id);
   // Reload keeps keyboard focus on the control when the read fails again.
-  document.querySelector('[data-case-reload]')?.addEventListener('click', async () => { await render(); document.querySelector('[data-case-reload]')?.focus(); });
+  document.querySelector('[data-case-reload]')?.addEventListener('click', async () => { viewCache.delete(viewCacheKey(`#/${kind === 'votes' ? 'decision-case' : 'case'}/${id}`)); await render(); document.querySelector('[data-case-reload]')?.focus(); });
   document.querySelector('[data-case-jump]')?.addEventListener('click', ev => {
     const target = document.querySelector(ev.currentTarget.dataset.caseJump);
     target?.scrollIntoView({ block: 'start' }); target?.querySelector('input, textarea, button')?.focus({ preventScroll: true });
@@ -4590,9 +4602,32 @@ function registerPosts(posts) {
 }
 
 const feedCache = new Map();
+const viewCache = new Map();
 const authorIdentityCache = new Map();
-const FEED_CACHE_TTL_MS = 30_000;
+const FEED_CACHE_TTL_MS = 60_000;
+const VIEW_CACHE_TTL_MS = 60_000;
 const feedCacheKey = (page, sort) => `${network}:${page}:${sort}:${sessionAccount || ''}:${walletConnected ? account : ''}`;
+const viewCacheKey = routeKey => `${network}:${routeKey}:${sessionAccount || ''}:${walletConnected ? account : ''}:${Number(signingAllowed)}:${Number(signingChecked)}:${Number(deploymentValidated)}:${Number(privateSigning)}`;
+function updatingPillHtml(label) {
+  return `<div class="feed-updating" role="status"><span class="loading-spinner" aria-hidden="true"></span><span>${e(label)}</span></div>`;
+}
+function rememberViewCache(key, entry) {
+  viewCache.delete(key);
+  if (viewCache.size >= 16) viewCache.delete(viewCache.keys().next().value);
+  viewCache.set(key, { at: Date.now(), ...entry });
+}
+function userEditingView() {
+  return Boolean(signingPending() || main.querySelector('#keeper-stake-form input:focus, #ballot-form :is(input,textarea):focus, #forum-reply-form textarea:focus') || [...main.querySelectorAll('#ballot-form textarea, #forum-reply-form textarea')].some(el => el.value.trim()));
+}
+function paintDisputes(html, { updating = false, preserveScroll = false } = {}) {
+  const prevY = preserveScroll ? window.scrollY : 0;
+  main.innerHTML = html;
+  if (updating) main.querySelector('.disputes-page .forum-feed')?.insertAdjacentHTML('afterbegin', updatingPillHtml('Refreshing disputes…'));
+  wireKeeperPage();
+  wireForumVotes(main, api);
+  if (!updating) void showAuthorIdentities(main, api, authorIdentityCache);
+  if (preserveScroll && prevY > 0) window.scrollTo(0, prevY);
+}
 function setStatusPending(el, text) {
   el.innerHTML = `<span class="loading-indicator" role="status"><span class="loading-spinner" aria-hidden="true"></span><span>${e(text)}</span></span>`;
 }
@@ -5264,12 +5299,15 @@ function scheduleFreshnessCheck(turn) {
   const freshness = document.querySelector('#index-freshness');
   if (!freshness) return;
   freshness.hidden = true;
-  void api('index-status').then(({status}) => {
+  setTimeout(() => {
     if (turn !== generation) return;
-    const text = status?.lagSeconds !== null && status?.lagSeconds !== undefined ? `Updated ${status.lagSeconds} s ago` : status?.errors ? 'Some information may be incomplete.' : '';
-    freshness.textContent = text;
-    freshness.hidden = !text;
-  }).catch(() => {});
+    void api('index-status').then(({status}) => {
+      if (turn !== generation) return;
+      const text = status?.lagSeconds !== null && status?.lagSeconds !== undefined ? `Updated ${status.lagSeconds} s ago` : status?.errors ? 'Some information may be incomplete.' : '';
+      freshness.textContent = text;
+      freshness.hidden = !text;
+    }).catch(() => {});
+  }, 250);
 }
 async function render({editedProposal, quiet = false} = {}) {
   const redirects = {'':'#/forum', '#/':'#/forum', '#/proposals':'#/forum',
@@ -5302,7 +5340,13 @@ async function render({editedProposal, quiet = false} = {}) {
   const isFeedRoute = /^#\/forum(?:\?|$|\/page\/)/.test(route);
   const initialFeedOptions = isFeedRoute ? feedOptions(route) : null;
   const cachedFeed = initialFeedOptions ? feedCache.get(feedCacheKey(initialFeedOptions.page, initialFeedOptions.sort)) : null;
-  const hasFreshCache = Boolean(cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS);
+  const isDisputesRoute = /^#\/disputes(?:\/change-stake|#keeper-standing)?$/.test(route);
+  const disputesCacheRoute = route.startsWith('#/disputes/change-stake') ? '#/disputes/change-stake' : '#/disputes';
+  const caseRouteMatch = !route.startsWith('#/request') && !history.state?.requestPayload ? route.match(/^#\/(case|decision-case)\/(\d+)$/) : null;
+  const activeViewCacheKey = isDisputesRoute ? viewCacheKey(disputesCacheRoute) : caseRouteMatch ? viewCacheKey(`#/${caseRouteMatch[1]}/${caseRouteMatch[2]}`) : null;
+  const cachedView = activeViewCacheKey ? viewCache.get(activeViewCacheKey) : null;
+  const hasFreshViewCache = Boolean(cachedView && Date.now() - cachedView.at < VIEW_CACHE_TTL_MS);
+  const hasFreshCache = Boolean((cachedFeed && Date.now() - cachedFeed.at < FEED_CACHE_TTL_MS) || hasFreshViewCache);
   setLoadingState(true);
   if (!quiet && !hasFreshCache) loadingView(route);
   if (requestConfirmation?.destination !== route) requestConfirmation = undefined;
@@ -5491,14 +5535,21 @@ async function render({editedProposal, quiet = false} = {}) {
       if (turn === generation) renderWiki(main, data, api, e, card, panel);
       return;
     }
-    if (/^#\/disputes(?:\/change-stake|#keeper-standing)?$/.test(route)) {
-      const html = await disputesPage();
-      if (turn === generation) {
-        main.innerHTML = html;
-        wireKeeperPage();
-        wireForumVotes(main, api);
-        void showAuthorIdentities(main, api, authorIdentityCache);
+    if (isDisputesRoute) {
+      if (hasFreshViewCache) {
+        paintDisputes(cachedView.html, { updating: true });
         if (route.endsWith('#keeper-standing')) document.querySelector('#keeper-standing')?.scrollIntoView({block:'start'});
+      }
+      const html = await disputesPage();
+      const digest = feedDigest(html);
+      rememberViewCache(activeViewCacheKey, { html, digest });
+      if (turn !== generation) return;
+      if (hasFreshViewCache && (digest === cachedView.digest || userEditingView())) {
+        main.querySelector('.feed-updating')?.remove();
+        void showAuthorIdentities(main, api, authorIdentityCache);
+      } else {
+        paintDisputes(html, { updating: false, preserveScroll: hasFreshViewCache });
+        if (!hasFreshViewCache && route.endsWith('#keeper-standing')) document.querySelector('#keeper-standing')?.scrollIntoView({block:'start'});
       }
       return;
     }
@@ -5534,13 +5585,34 @@ async function render({editedProposal, quiet = false} = {}) {
     const id = decision?.[1] ?? match?.[2];
     const kind = match?.[1] === 'decision-case' ? 'votes' : 'proposals';
     if (!id) { main.innerHTML = '<h1>Page unavailable</h1><a class="textlink" href="#/forum">Back to feed</a>'; return; }
+    const isCaseItem = !request && !decision && (match?.[1] === 'case' || match?.[1] === 'decision-case');
+    const caseCacheKey = isCaseItem && !forumMatch ? activeViewCacheKey : null;
+    const useCaseCache = Boolean(caseCacheKey && hasFreshViewCache);
+    if (useCaseCache) {
+      main.dataset.itemRoute = itemRoute;
+      main.innerHTML = cachedView.html;
+      (main.querySelector('.forum-item') || main).insertAdjacentHTML('afterbegin', updatingPillHtml('Refreshing dispute…'));
+      if (cachedView.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, cachedView.data, api, e, render, {actor:forumActor(), audience:network});
+      else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api, authorIdentityCache);
+      void wireKeeperCase(id, kind, () => turn === generation);
+    }
     const view = decision ? await voteDetail(id, discussion, request)
       : match[1] === 'proposal' ? await detail(id, discussion, request)
       : match[1] === 'challenge' ? await challenge(id)
       : await caseView(id, kind, discussion);
     if (turn !== generation) return;
+    const freshHtml = typeof view === 'string' ? view : view.html;
+    const freshDigest = isCaseItem ? feedDigest(freshHtml) : null;
+    if (caseCacheKey && !freshHtml.includes('data-case-missing')) {
+      rememberViewCache(caseCacheKey, { html: freshHtml, data: view.data, digest: freshDigest });
+    }
+    if (useCaseCache && (freshDigest === cachedView.digest || userEditingView())) {
+      main.querySelector('.feed-updating')?.remove();
+      return;
+    }
+    const prevCaseY = useCaseCache ? window.scrollY : 0;
     main.dataset.itemRoute = itemRoute;
-    main.innerHTML = typeof view === 'string' ? view : view.html;
+    main.innerHTML = freshHtml;
     if (view.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, view.data, api, e, render, {actor:forumActor(), audience:network});
     else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api, authorIdentityCache);
     if (request) wireRequestAction(request);
@@ -5550,6 +5622,7 @@ async function render({editedProposal, quiet = false} = {}) {
       main.querySelector('[data-retry-proposal]')?.addEventListener('click', render);
     } else if (match[1] === 'challenge') wireChallenge(id);
     else await wireKeeperCase(id, kind, () => turn === generation);
+    if (useCaseCache && prevCaseY > 0) window.scrollTo(0, prevCaseY);
   } catch (err) {
     if (turn === generation) {
       failure(err);

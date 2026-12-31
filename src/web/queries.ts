@@ -84,6 +84,42 @@ function indexAddresses(p: Profile) {
   };
 }
 
+export async function findFirstBlock(from: bigint, to: bigint, test: (block: bigint) => Promise<boolean>, probes = 8): Promise<bigint> {
+  let left = from, right = to;
+  while (left < right) {
+    const span = right - left;
+    const points: bigint[] = [];
+    if (span <= BigInt(probes)) {
+      for (let b = left; b < right; b++) points.push(b);
+    } else {
+      let prev = left - 1n;
+      for (let i = 1; i <= probes; i++) {
+        const pt = left + (span * BigInt(i)) / BigInt(probes + 1);
+        if (pt > prev && pt < right) { points.push(pt); prev = pt; }
+      }
+      if (!points.length) points.push(left);
+    }
+    const results = await Promise.all(points.map(test));
+    const hit = results.findIndex(Boolean);
+    if (hit >= 0) {
+      right = points[hit]!;
+      if (hit > 0) left = points[hit - 1]! + 1n;
+    } else {
+      left = points[points.length - 1]! + 1n;
+    }
+  }
+  return left;
+}
+
+type KeeperRewardLog = {
+  blockNumber: bigint | null;
+  blockHash: Hex | null;
+  transactionHash: Hex;
+  logIndex: number;
+  args: { _account: Address; _amountPnk: bigint; _amountFee: bigint; _feeToken: Address };
+};
+type SettledHistoryEntry = { end: bigint; endHash: string; settledDate: string | null; rewards: readonly KeeperRewardLog[] };
+
 export function liveDependencies(p: Profile, options: {
   cacheDisplayMetadata?: boolean; batchRpc?: boolean; scan?: HistoryScan; countRpc?: CountRpc;
 } = {}): Deps {
@@ -92,6 +128,8 @@ export function liveDependencies(p: Profile, options: {
   const scan: HistoryScan = options.scan ?? (filter => history!(logBudget.getStore())(filter));
   const indexDeployment = indexAddresses(p);
   const cache = new Map<string,{result:unknown;expires:number}>();
+  const settledHistoryCache = new Map<string, SettledHistoryEntry>();
+  const settledHistoryPending = new Map<string, Promise<SettledHistoryEntry | null>>();
   const displayFetch: typeof fetch = async (input,init) => {
     let key: string | undefined, requestId: unknown, batch=false;
     try {
@@ -132,19 +170,31 @@ export function liveDependencies(p: Profile, options: {
     const { core, coreId, kit, jury } = view;
     const budget = logPageSize * 5n;
     const canReadHistory = toBlock - first < budget;
-    const rewardLogPages = async () => {
-      let start = first, end = toBlock;
-      if (!canReadHistory) {
+    const rewardLogPages = async (): Promise<readonly KeeperRewardLog[] | null> => {
+      const scanRewards = (fromBlock: bigint, toBlockArg: bigint) =>
+        scan({ address: core, event: keeperRewardEvent, strict: true,
+          args: { _disputeID: coreId, _roundID: 0n }, fromBlock, toBlock: toBlockArg }) as Promise<readonly KeeperRewardLog[]>;
+      if (canReadHistory) return scanRewards(first, toBlock);
+      const cacheKey = `${core.toLowerCase()}:${coreId}:${view.jury.roundId}:${summary.periodStartedAt}:${summary.repartitions}:${String(first)}`;
+      if (options.cacheDisplayMetadata) {
+        const cached = settledHistoryCache.get(cacheKey);
+        if (cached && cached.end <= toBlock && await canonical(Number(cached.end), cached.endHash).catch(() => false)) {
+          if (cached.settledDate) result.dates.settled = cached.settledDate;
+          return cached.rewards;
+        }
+        const inflight = settledHistoryPending.get(cacheKey);
+        if (inflight) {
+          const entry = await inflight;
+          if (entry && entry.end <= toBlock) {
+            if (entry.settledDate) result.dates.settled = entry.settledDate;
+            return entry.rewards;
+          }
+          return null;
+        }
+      }
+      const compute = async (): Promise<SettledHistoryEntry | null> => {
         // Settlement advances a monotonic seat cursor. Find the settlement
         // transactions without scanning every block back to deployment.
-        const firstMatching = async (from: bigint, test: (block: bigint) => Promise<boolean>) => {
-          let left = from, right = toBlock;
-          while (left < right) {
-            const mid = (left + right) / 2n;
-            if (await test(mid)) right = mid; else left = mid + 1n;
-          }
-          return left;
-        };
         const periodStartedAt = BigInt(summary.periodStartedAt);
         let searchFrom = first;
         // Verified private test DAO fork (31337) only: when the verified fork pin block is strictly
@@ -157,22 +207,36 @@ export function liveDependencies(p: Profile, options: {
           const pinBlock = await rpc.getBlock({ blockNumber: localStart - 1n });
           if (pinBlock.timestamp < periodStartedAt) searchFrom = localStart;
         }
-        const executionStart = await firstMatching(searchFrom, async blockNumber =>
+        const executionStart = await findFirstBlock(searchFrom, toBlock, async blockNumber =>
           (await rpc.getBlock({ blockNumber })).timestamp >= periodStartedAt);
         const cursor = async (blockNumber: bigint) =>
           (await client.readContract<{ repartitions: bigint }>({
             address: core, abi: coreAbi, functionName: 'getRoundInfo', args: [coreId, 0n], blockNumber
           })).repartitions;
-        [start, end] = await Promise.all([
-          firstMatching(executionStart, async block => (await cursor(block)) > 0n),
-          firstMatching(executionStart, async block => (await cursor(block)) >= BigInt(summary.repartitions))
+        const [start, end] = await Promise.all([
+          findFirstBlock(executionStart, toBlock, async block => (await cursor(block)) > 0n),
+          findFirstBlock(executionStart, toBlock, async block => (await cursor(block)) >= BigInt(summary.repartitions))
         ]);
         if (end - start >= budget) return null;
         const finish = await rpc.getBlock({ blockNumber: end });
-        result.dates.settled = finish.timestamp.toString();
+        const settledDate = finish.timestamp.toString();
+        const rewards = await scanRewards(start, end);
+        const entry: SettledHistoryEntry = { end, endHash: finish.hash ?? '', settledDate, rewards };
+        if (options.cacheDisplayMetadata && finish.hash) {
+          if (settledHistoryCache.size >= 64) settledHistoryCache.delete(settledHistoryCache.keys().next().value!);
+          settledHistoryCache.set(cacheKey, entry);
+        }
+        return entry;
+      };
+      const pending = compute();
+      if (options.cacheDisplayMetadata) {
+        settledHistoryPending.set(cacheKey, pending);
+        void pending.finally(() => { if (settledHistoryPending.get(cacheKey) === pending) settledHistoryPending.delete(cacheKey); });
       }
-      return scan({ address: core, event: keeperRewardEvent, strict: true,
-        args: { _disputeID: coreId, _roundID: 0n }, fromBlock: start, toBlock: end });
+      const entry = await pending;
+      if (!entry) return null;
+      if (entry.settledDate) result.dates.settled = entry.settledDate;
+      return entry.rewards;
     };
     const [periods, votes, rewards] = await Promise.all([
       canReadHistory ? scan({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock: first, toBlock }).catch(() => []) : [],
@@ -744,10 +808,17 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
   if (q.op === 'keeper') {
     // reopen-api: optional private-only discovery (server sets reopen only for the approved private actor). Fails soft to
     // null on any missing trust; when present, group/standing are read at the SAME block as the reopen discovery.
-    const reopen = q.reopen && q.account ? await keeperReopen(p, q.account, deps) : null;
-    const snap = await snapshot(reopen ? { ...p, checkpoint: reopen.block as never } : p, client);
-    if (reopen && String(snap.block) !== reopen.block) throw new QueryFailure('unavailable');
-    const group = await readKeeperGroup(p, snap.client);
+    let snap = await snapshot(p, client);
+    let group = await readKeeperGroup(p, snap.client);
+    let reopen = null;
+    if (q.reopen && q.account && !group.view.stakingOpen) {
+      reopen = await keeperReopen(p, q.account, deps);
+      if (reopen && reopen.block !== snap.block) {
+        snap = await snapshot({ ...p, checkpoint: reopen.block as never }, client);
+        if (String(snap.block) !== reopen.block) throw new QueryFailure('unavailable');
+        group = await readKeeperGroup(p, snap.client);
+      }
+    }
     return { block: snap.block, ...group.view, standing: q.account ? await readKeeperStanding(p, snap.client, group, q.account) : null, ...(q.reopen ? { reopen } : {}) };
   }
   if (q.op === 'keeper-collect-preview' || q.op === 'keeper-queue-preview') {
@@ -784,13 +855,15 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
     const view = await observeJury(p, snap.client, binding, q.input.account);
     if (q.op === 'jury-preview') return previewBallot(q.input, view, deps.jury, BigInt(snap.block), p.chainId);
     const block = BigInt(snap.block);
-    const [evidence, timestamp] = await Promise.all([
+    const [evidence, timestamp, summary] = await Promise.all([
       readPartyEvidence(p, deps.jury, binding.arbitrator, BigInt(binding.dispute), block),
-      deps.juryClock?.(block).catch(() => undefined)
+      deps.juryClock?.(block).catch(() => undefined),
+      readKeeperCase(snap.client, view).catch(() => null),
     ]);
-    const timing = await readJuryTiming(snap.client, view, timestamp);
-    const summary = await readKeeperCase(snap.client, view).catch(() => null);
-    const history = summary && deps.keeperHistory ? await deps.keeperHistory(view, summary, q.input.account, block).catch(() => null) : null;
+    const [timing, history] = await Promise.all([
+      readJuryTiming(snap.client, view, timestamp),
+      summary && deps.keeperHistory ? deps.keeperHistory(view, summary, q.input.account, block).catch(() => null) : Promise.resolve(null),
+    ]);
     const keeper = summary && history ? { ...summary, dates: history.dates, reasons: history.reasons,
       result: summary.result ? { ...summary.result, ...history.amounts } : null } : summary;
     return { jury: view.jury, evidence, timing, keeper, state: link.state, block: snap.block, observedTimestamp: timestamp?.toString() ?? null, appealDuration: view.timesPerPeriod[3]?.toString() ?? null };
