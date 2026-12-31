@@ -903,7 +903,7 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
     // Only group the actions covered by this checked plan. An additional identity
     // or Dispute action remains visible until it has its own terms and simulation.
     steps.push(...next.slice(calls.length-1).map(label => ({label})));
-    batch = keeperReview || accepted || recovery ? false : mode;
+    batch = accepted || recovery ? false : mode;
     context.plan = input;
     Object.defineProperties(tx,{calls:{value:calls},batch:{value:batch}});
   }
@@ -3041,17 +3041,54 @@ const keeperLoss = held => journeyCallout('amber', `${held} at risk per seat`, '
 // This app's signing check answered that rulings are not taken here. A failed check is not a refusal and says nothing.
 const keeperRulingOffHere = () => network === 'deployment' && signingChecked && !signingAllowed;
 const keeperOffHereStatus = ['Ruling due, can’t rule here', 'rose'];
+function keeperStakeCaps(group) {
+  const maxPerKeeper = group.maxStakePerJurorRaw ? BigInt(group.maxStakePerJurorRaw) : null;
+  const maxTotal = group.maxTotalStakedRaw ? BigInt(group.maxTotalStakedRaw) : null;
+  const totalStaked = group.totalStakedRaw ? BigInt(group.totalStakedRaw) : 0n;
+  const remainingTotal = maxTotal !== null ? (maxTotal > totalStaked ? maxTotal - totalStaked : 0n) : null;
+  const current = BigInt(group.standing?.stakeRaw || '0');
+  const deposited = BigInt(group.standing?.depositedRaw || '0');
+  const otherCourts = deposited > current ? deposited - current : 0n;
+  const keeperCap = maxPerKeeper !== null ? (maxPerKeeper > otherCourts ? maxPerKeeper - otherCourts : 0n) : null;
+  const totalCap = remainingTotal !== null ? current + remainingTotal : null;
+  const effectiveMax = keeperCap !== null && totalCap !== null ? (keeperCap < totalCap ? keeperCap : totalCap) : (keeperCap ?? totalCap);
+  const capKind = effectiveMax === null ? null : (totalCap !== null && (keeperCap === null || totalCap < keeperCap) ? 'total' : 'keeper');
+  return { effectiveMax, capKind };
+}
+function keeperWeightLabel(raw, minimum) {
+  if (!raw || raw <= 0n || !minimum || minimum <= 0n) return null;
+  const scale = minimum >= 10n ** 12n ? 10n ** 12n : 1n;
+  const num = Number(raw / scale);
+  const den = Number(minimum / scale);
+  if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+  const ratio = Math.sqrt(num / den);
+  const formatted = ratio >= 10 ? String(Math.round(ratio)) : String(Number(ratio.toFixed(2)));
+  return `${formatted}× minimum (√stake)`;
+}
 function keeperStakeForm(group, active, changing) {
   const { standing, minimumStakeRaw, token } = group;
   const minimum = keeperInput(minimumStakeRaw);
   const threshold = BigInt(minimumStakeRaw);
   const current = BigInt(standing.stakeRaw);
+  const { effectiveMax } = keeperStakeCaps(group);
   const fmt = raw => formatExactAmount(String(raw), token).text;
   const options = [[minimum, `${minimum} · minimum`]];
   if (changing) {
     const middle = threshold + ((current - threshold) / (2n * 10n ** 18n)) * 10n ** 18n;
     if (middle > threshold && middle < current) options.push([keeperInput(middle), keeperInput(middle)]);
     options.push(['0', 'Withdraw all']);
+  } else if (effectiveMax !== null) {
+    if (effectiveMax > threshold) {
+      const candidates = ['1', '5', '10', '25', '50', '100', '300', '500']
+        .filter(a => {
+          const r = keeperRaw(a);
+          return r !== null && r > threshold && r < effectiveMax;
+        });
+      const picks = candidates.length <= 2 ? candidates : [candidates[0], candidates[Math.floor((candidates.length - 1) / 2)]];
+      for (const amount of picks) options.push([amount, amount]);
+      const maxStr = keeperInput(effectiveMax);
+      if (!options.some(([v]) => v === maxStr)) options.push([maxStr, `${maxStr} · max`]);
+    }
   } else {
     for (const amount of ['300', '500']) if (keeperRaw(amount) > threshold) options.push([amount, amount]);
   }
@@ -3070,6 +3107,7 @@ function wireKeeperAmount(form) {
   const current = BigInt(standing.stakeRaw), balance = BigInt(standing.balanceRaw);
   const held = BigInt(standing.heldRaw), deposited = BigInt(standing.depositedRaw);
   const minimum = BigInt(group.minimumStakeRaw);
+  const caps = keeperStakeCaps(group);
   const warning = form.querySelector('[data-stake-warning]');
   const paint = () => {
     field.style.width = `${Math.max(1, field.value.length)}ch`;
@@ -3079,8 +3117,9 @@ function wireKeeperAmount(form) {
     const unlocked = deposited > held ? deposited - held : 0n;
     const withdrawal = change < 0n ? (-change < unlocked ? -change : unlocked) : 0n;
     const increases = change > 0n;
+    const overCap = increases && caps.effectiveMax !== null && raw > caps.effectiveMax;
     const valid = raw !== null && change !== 0n && (wantExit || raw >= minimum) &&
-      change <= balance && (!increases || standing.eligible && group.hiddenVotes === false);
+      !overCap && change <= balance && (!increases || standing.eligible && group.hiddenVotes === false);
     const label = wantExit ? withdrawal ? `Withdraw ${fmt(withdrawal)}` : 'Withdraw your stake' :
       change < 0n ? `Lower stake to ${fmt(raw)}` : increases ? `Stake ${fmt(change)}` : current ? 'Review stake change' : 'Stake';
     submit.disabled = !valid;
@@ -3088,12 +3127,15 @@ function wireKeeperAmount(form) {
     for (const button of form.querySelectorAll('[data-stake-value]')) button.setAttribute('aria-pressed', String(field.value === button.dataset.stakeValue));
     warning.hidden = !wantExit;
     warning.textContent = `Withdrawing ends new draws${held > 0n ? ' and leaves any open rulings due' : ''}.`;
+    const weight = valid && raw > 0n ? keeperWeightLabel(raw, minimum) : null;
     const rows = wantExit ? [[group.stakingOpen ? 'Back to your wallet now' : 'Back to your wallet when applied', fmt(withdrawal)], ['Held until cases settle', held ? fmt(held) : null]] :
-      [['Your Keeper stake after', raw === null ? null : fmt(raw)], increases ? ['Left in your wallet', fmt(balance - change)] : ['Back to your wallet', fmt(withdrawal)]];
+      [['Your Keeper stake after', raw === null ? null : fmt(raw)], ['Draw weight', weight], increases ? ['Left in your wallet', fmt(balance - change)] : ['Back to your wallet', fmt(withdrawal)]];
     form.querySelector('[data-stake-ledger]').innerHTML = valid ? keeperFacts(rows) : '';
-    const message = !valid ? raw === current ? 'Choose a new stake amount.' : change > balance ? 'Your wallet does not have enough tokens.' :
+    const message = !valid ? raw === current ? 'Choose a new stake amount.' :
+      overCap ? (caps.capKind === 'total' ? `The court’s remaining stake limit allows up to ${fmt(caps.effectiveMax)}.` : `Maximum stake per Keeper is ${fmt(caps.effectiveMax)}.`) :
+      change > balance ? 'Your wallet does not have enough tokens.' :
       increases && group.hiddenVotes !== false ? 'Changing Keeper stake is unavailable.' : increases && !standing.eligible ? 'Get verified before increasing your stake.' : `Enter at least ${fmt(minimum)} or withdraw all.` :
-      increases ? 'Approve the exact increase, then stake it.' :
+      increases ? 'Approve the increase, then stake it.' :
       wantExit && held > 0n ? 'Collect any remaining held stake after settlement.' : '';
     form.querySelector('[data-stake-note]').textContent = [message, valid && !group.stakingOpen ? increases && isPrivateHoneyDev() ? 'After the draw, someone must apply the increase before it counts.' : 'The change waits until the draw ends.' : ''].filter(Boolean).join(' ');
   };
@@ -3125,13 +3167,15 @@ async function keeperStanding() {
   const canApply = canSign && group.stakingOpen && BigInt(group.waitingChanges) > 0n;
   // Reopening staking is its own reviewed action; applying a waiting change stays separate.
   const canReopen = canSign && group.stakingOpen === false && group.reopen?.available === true && group.reopen.action === 'reopen-staking' && Number(group.reopen.phase) === 2 && String(group.reopen.disputesWithoutJurors) === '0';
+  const wantsNewStake = !staked && eligible && !wait && hiddenVotes === false && canSign;
+  const reopenFirst = canReopen && wantsNewStake;
   const queueButton = canApply ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="apply-waiting">Make the change now</button><div id="keeper-queue-result" role="status"></div>'
-    : canReopen ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="reopen-staking">Review reopening</button><div id="keeper-queue-result" role="status"></div>' : '';
+    : canReopen ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-action="reopen-staking">Reopen court staking</button><div id="keeper-queue-result" role="status"></div>' : '';
   const waitTitle = wait ? staked ? `Your change to ${fmt(pending)}` : `Your stake of ${fmt(pending)}` : 'Waiting stake changes';
   const waitBanner = wait || canApply || canReopen ? journeyCallout('amber',
-    !wait && canReopen ? 'Staking is closed for the court' : `${waitTitle} ${group.stakingOpen ? 'can be made now' : 'is waiting'}`,
+    !wait && canReopen ? (reopenFirst ? 'Step 1: Reopen court staking' : 'Staking is closed for the court') : `${waitTitle} ${group.stakingOpen ? 'can be made now' : 'is waiting'}`,
     group.stakingOpen ? '' :
-    canReopen ? (wait ? 'Staking is closed for the whole court. Reopening it does not make this change.' : 'All open cases have Keepers drawn. Anyone can reopen staking for the whole court.') :
+    canReopen ? (wait ? 'Staking is closed for the whole court. Reopening it does not make this change.' : reopenFirst ? 'All open cases have Keepers drawn. Reopen staking first (1 transaction) so your stake counts immediately instead of sitting in a delayed queue.' : 'All open cases have Keepers drawn. Anyone can reopen staking for the whole court.') :
     BigInt(pending) > BigInt(standing.stakeRaw) ? isPrivateHoneyDev() ? 'This increase doesn’t count yet. Anyone can apply it after the draw. Keep enough tokens and allowance available until then.' : 'Keep the tokens and allowance available until the draw ends.' :
     `You can still be drawn with ${fmt(standing.stakeRaw)} until the change is made.`, queueButton) : '';
   const collect = canSign && BigInt(standing.collectRaw) > 0n ? `<button class="btn btn-quiet keeper-step-action" type="button" data-keeper-action="collect">Collect ${e(fmt(standing.collectRaw))}</button><div id="keeper-collect-result" role="status"></div>` : '';
@@ -3140,7 +3184,7 @@ async function keeperStanding() {
   const changeLink = canSign && staked && !changing ? '<a class="keeper-text-link" href="#/disputes/change-stake">Change your stake</a>' : '';
   const blocked = hiddenVotes !== false ? journeyCallout('rose', isPrivateHoneyDev() ? 'New or increased Keeper stake is unavailable' : 'Keeper stake is unavailable', hiddenVotes === true ? 'Cases here use hidden rulings you cannot cast from this app.' : 'Try again to check whether cases use hidden rulings.') : '';
   const noWallet = !actor ? '<button class="btn btn-primary keeper-step-action" type="button" data-keeper-connect>Connect wallet</button>' : '';
-  const stakeForm = !staked && eligible && !wait && hiddenVotes === false && canSign ? keeperStakeForm(group, active, false) : '';
+  const stakeForm = wantsNewStake ? (reopenFirst ? `<details class="keeper-delayed-fallback"><summary>Or queue a delayed stake anyway</summary>${keeperStakeForm(group, active, false)}</details>` : keeperStakeForm(group, active, false)) : '';
   const deadline = needsRuling && utcSecondsDate(needsRuling.deadline);
   const caseButton = active && ['ruling-needed', 'unavailable', 'appeal', 'ready-to-settle', 'ruled'].includes(active.status) ?
     `<a class="btn btn-primary keeper-step-action" href="${keeperCaseHref(active)}">Open ${e(keeperCaseName(active))}</a>` : '';
@@ -3521,9 +3565,8 @@ function wireKeeperStake() {
         [immediate ? 'In your wallet' : 'In your wallet when applied', `${number(wallet)} → ${number(wallet + (increase ? -change : refund))}`],
         ...(increase ? [['Held for each seat you are drawn for', number(group.heldPerSeatRaw)], ['Minimum stake', number(current.minimumStakeRaw)]]
           : [[form.dataset.case ? 'Held on ' + form.dataset.case : 'Held on cases', held > 0n ? `${number(held)}, stays held` : null]])];
-      const note = increase && isPrivateHoneyDev() ? `Amounts are in ${current.token.symbol}. ${approval ? 'Changing the allowance does not stake any tokens.' : `Staked ${current.token.symbol} leaves your wallet until you withdraw it.`}${immediate ? '' : ' A draw is under way. After it ends, someone must apply the increase before it counts. This can fail if your balance or allowance is too low.'}` :
-        increase ? `Amounts are in ${current.token.symbol}. Staked ${current.token.symbol} leaves your wallet until you withdraw it. If a draw is under way, your stake is added when the draw ends.` :
-        `Amounts are in ${current.token.symbol}. If a draw is under way, the change waits. Your previous stake stays in place until the change is applied.`;
+      const note = increase ? `Staked ${current.token.symbol} stays in the court until you withdraw.${immediate ? '' : ' Staking is closed while a draw is active; this change will queue until staking reopens.'}` :
+        `Amounts are in ${current.token.symbol}.${immediate ? '' : ' Staking is closed while a draw is active; this change will queue until staking reopens.'}`;
       keeperLedger(output, result.tx, review, rows, note);
       await signStep(form, output, result.tx, approval ? clear ? `Clear the existing ${current.token.symbol} allowance` : allowLabel : actionLabel,
         () => form.requestSubmit(), approval ? [...(clear ? [allowLabel] : []), actionLabel] : []);

@@ -284,6 +284,10 @@ const errors = {
   'identity-not-ready': [422, 'Identity action is unavailable. Check the deposit, deadline and account, then try again.'],
   'stake-ineligible': [422, 'This wallet is not eligible to stake as a Keeper. Check its identity verification.'],
   'stake-hidden-votes': [422, 'Keeper staking is off. Cases here use hidden rulings, which this app cannot cast, so a drawn Keeper could not rule and would lose the amount held for the seat.'],
+  'stake-juror-cap': [422, 'That stake exceeds the maximum allowed per Keeper in this court. Enter a smaller amount.'],
+  'stake-total-cap': [422, 'That stake exceeds the court’s remaining total stake capacity. Enter a smaller amount.'],
+  'stake-paused': [422, 'Keeper staking is currently paused by the court. Try again later.'],
+  'stake-court-limit': [422, 'This wallet is already staked in the maximum number of courts.'],
   'stake-not-ready': [422, 'Check the minimum stake, your available balance and your token allowance, then try again.'],
   'timeout': [504, 'The request timed out. Try again.']
 } as const;
