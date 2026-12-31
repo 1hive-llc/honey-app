@@ -85,7 +85,7 @@ function indexAddresses(p: Profile) {
 }
 
 export function liveDependencies(p: Profile, options: {
-  cacheDisplayMetadata?: boolean; scan?: HistoryScan; countRpc?: CountRpc;
+  cacheDisplayMetadata?: boolean; batchRpc?: boolean; scan?: HistoryScan; countRpc?: CountRpc;
 } = {}): Deps {
   const rpcFetch = options.countRpc ? countedFetch(options.countRpc, boundedFetch) : boundedFetch;
   const history = options.scan ? undefined : createLogHistory(p, options.countRpc);
@@ -106,7 +106,7 @@ export function liveDependencies(p: Profile, options: {
     if(key) {const body=await response.text(); try {const decoded=JSON.parse(body); const parsed=Array.isArray(decoded)&&decoded.length===1 ? decoded[0] : decoded; if(parsed.result && !parsed.error) {if(cache.size>=64)cache.delete(cache.keys().next().value!);cache.set(key,{result:parsed.result,expires:Date.now()+60000});}} catch {} return new Response(body,{headers:{'content-type':'application/json'}});}
     return response;
   };
-  const transport = http(p.rpcUrl, { fetchFn: options.cacheDisplayMetadata ? displayFetch : rpcFetch, batch: options.cacheDisplayMetadata ? {batchSize: 32, wait: 10} : false, timeout: 6000, retryCount: 0,
+  const transport = http(p.rpcUrl, { fetchFn: options.cacheDisplayMetadata ? displayFetch : rpcFetch, batch: (options.cacheDisplayMetadata || options.batchRpc) ? {batchSize: 32, wait: 10} : false, timeout: 6000, retryCount: 0,
     methods: { include: ['eth_chainId', 'eth_blockNumber', 'eth_getBlockByNumber', 'eth_getBlockByHash', 'eth_call', 'eth_getCode', 'eth_estimateGas', 'eth_getTransactionReceipt'] } });
   const client = createViemChainClient({ chainId: p.chainId, rpcUrl: p.rpcUrl, transport });
   const rpc = createPublicClient({ transport });

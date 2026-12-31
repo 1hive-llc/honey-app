@@ -74,16 +74,22 @@ export async function switchNetwork(provider, binding, { addGnosis = false, addH
 export async function signPreview(provider, binding, preview, { status = () => {}, isCurrent = () => true, revalidate, timeout = 120000, interval = 1000 } = {}) {
   guardBinding(binding, preview);
   if (!provider) throw Error('No injected wallet found.');
-  const accounts = await provider.request({ method: 'eth_accounts' });
+  const [accounts, chain] = await Promise.all([
+    provider.request({ method: 'eth_accounts' }),
+    provider.request({ method: 'eth_chainId' }),
+  ]);
   if (!accounts?.length) throw Error('Wallet not connected. Connect your wallet first.');
   if (accounts[0].toLowerCase() !== preview.from.toLowerCase()) throw Error('The connected account changed. Review the action again.');
-  const chain = await provider.request({ method: 'eth_chainId' });
   if (BigInt(chain) !== BigInt(preview.chainId)) throw Error(preview.chainId === 100 ? 'Switch your wallet to Gnosis.' : 'Switch your wallet to the configured network.');
   if (!isCurrent()) throw Error(STALE_REFUSAL);
-  await checkDeployment(provider, binding);
-  if (!isCurrent()) throw Error(STALE_REFUSAL);
   if (typeof revalidate !== 'function') throw Error('A fresh transaction policy check is required.');
-  await revalidate();
+  const verifyCheckpointBlock = async () => {
+    let block;
+    try { block = await provider.request({ method: 'eth_getBlockByNumber', params: ['0x' + binding.checkpoint.blockNumber.toString(16), false] }); }
+    catch (error) { if (error?.walletConnectEnded) throw error; throw Error(DEPLOYMENT_REFUSAL); }
+    if (!block?.hash || block.hash.toLowerCase() !== binding.checkpoint.blockHash.toLowerCase()) throw Error(DEPLOYMENT_REFUSAL);
+  };
+  await Promise.all([verifyCheckpointBlock(), revalidate()]);
   if (!isCurrent()) throw Error(STALE_REFUSAL);
   const signingChain = await provider.request({method:'eth_chainId'});
   if (BigInt(signingChain) !== BigInt(preview.chainId)) throw Error(preview.chainId === 100 ? 'Switch your wallet to Gnosis.' : 'Switch your wallet to the configured network.');

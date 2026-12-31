@@ -37,7 +37,7 @@ export function identityCopy(identity) {
 }
 
 // Mark only authors the bound DAO currently recognizes as verified.
-export async function showAuthorIdentities(root, api) {
+export async function showAuthorIdentities(root, api, cache) {
   const authors = new Map();
   for (const label of root.querySelectorAll('[data-forum-author]')) {
     const address = label.dataset.forumAuthor.toLowerCase();
@@ -45,9 +45,20 @@ export async function showAuthorIdentities(root, api) {
     if (!authors.has(address)) authors.set(address, []);
     authors.get(address).push(label);
   }
-  for (const [address, labels] of authors) {
-    const result = await api(`identity?account=${encodeURIComponent(address)}`).catch(() => null);
-    const copy = identityCopy(result?.identity);
+  await Promise.all([...authors].map(async ([address, labels]) => {
+    const cached = cache?.get(address);
+    let copy;
+    if (cached && cached.until > Date.now()) {
+      copy = cached.copy;
+    } else {
+      const result = await api(`identity?account=${encodeURIComponent(address)}`).catch(() => null);
+      copy = identityCopy(result?.identity);
+      if (cache && copy !== 'Status unavailable') {
+        cache.delete(address);
+        if (cache.size >= 256) cache.delete(cache.keys().next().value);
+        cache.set(address, { copy, until: Date.now() + 30_000 });
+      }
+    }
     if (copy === 'Verified member') {
       for (const label of labels) {
         const user = label.previousElementSibling;
@@ -56,7 +67,7 @@ export async function showAuthorIdentities(root, api) {
         label.remove();
       }
     }
-  }
+  }));
 }
 
 export function identityPresentation(identity) {
