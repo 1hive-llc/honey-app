@@ -1,5 +1,6 @@
 import { createLogHistory, maxRequestLogCalls, type HistoryFilter } from './log-history.js';
 import type { RpcMetrics } from './rpc-metrics.js';
+import { scopedRpcClient } from './rpc-request-cache.js';
 import { observeForumThreads } from './forum-threads.js';
 import { proxyClient, PublicRequests } from './public-requests.js';
 import { VotePolicy } from '@1hive/honey-sdk/web/vote-policy';
@@ -238,6 +239,10 @@ for (const file of ['sha3.js', '_u64.js', 'utils.js', 'crypto.js']) {
 const requestLinkModule = readFileSync(new URL('./app/request-link.js', import.meta.url), 'utf8');
 appFiles.set('/request-link.js', Buffer.from(requestLinkModule.replace("'@noble/hashes/sha3'", "'./request-hash/sha3.js'")));
 appMedia['/request-link.js'] = 'text/javascript';
+const appEtags = new Map([...appFiles].map(([assetPath, content]) => [
+  assetPath,
+  `"${createHash('sha256').update(content).digest('hex').slice(0, 16)}"`,
+]));
 const apiHeaders = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'none'; img-src 'self' data:; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -643,6 +648,7 @@ type AppOptions = {
   fixtureTime?: number;
   standingCacheTtlMs?: number;
   indexStatusCacheTtlMs?: number;
+  checkCacheTtlMs?: number;
 };
 
 // Production writes depend on a verified deployment supplied by the server entry point.
@@ -690,6 +696,15 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   const indexStatusTtlMs = options?.indexStatusCacheTtlMs ?? 0;
   let indexStatusCache: { status: unknown; until: number } | undefined;
   let indexStatusPending: Promise<unknown> | undefined;
+  const checkCacheTtlMs = options?.checkCacheTtlMs ?? 0;
+  type CheckedPayload = { deployment: string; tx: { chainId: number; from: string; to: string; data: string; value: string }; simulation: { blockNumber: string; blockHash: string; gas?: string; status: string }; calls?: unknown };
+  const recentChecked = new Map<string, { blockHash: string; at: number; payload: CheckedPayload }>();
+  const walletTokenMeta = new Map<string, { symbol: string; decimals: number }>();
+  const requestPolicyBinding = (source: DeploymentBinding): DeploymentBinding => {
+    const pins = [source.deployment.checkpoint?.blockNumber, source.deployment.sourceCheckpoint?.blockNumber]
+      .filter((n): n is bigint => typeof n === 'bigint');
+    return { ...source, client: scopedRpcClient(source.client, pins) };
+  };
   const chainStore = isolated && registry ? new ContentStore(join(options?.dataDir ?? dataDirectory(), `chain-${isolated.profile.chainId}-${registry.toLowerCase()}`), 'empty', publicOrigin ? 16 * 1024 * 1024 : undefined) : undefined;
   const votePolicy = new VotePolicy(chainStanding ?? standing);
   // A transient standing read leaves verification unknown (null): public content stays readable; writes still fail closed.
@@ -747,7 +762,15 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       const types = appMedia;
       if (assets.has(path)) {
         if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
-        res.writeHead(200, { ...apiHeaders, ...(path === '/index.html' && { 'Content-Security-Policy': appCsp }), 'Content-Type': types[path] + '; charset=utf-8' }).end(assets.get(path));
+        if (path === '/index.html') {
+          res.writeHead(200, { ...apiHeaders, 'Content-Security-Policy': appCsp, 'Content-Type': types[path] + '; charset=utf-8' }).end(assets.get(path));
+          return;
+        }
+        const etag = appEtags.get(path)!;
+        const cacheControl = path.startsWith('/fonts/') ? 'public, max-age=86400, immutable' : 'no-cache';
+        const assetHeaders = { ...apiHeaders, 'Cache-Control': cacheControl, ETag: etag, 'Content-Type': types[path] + '; charset=utf-8' };
+        if (headers['if-none-match'] === etag) { res.writeHead(304, assetHeaders).end(); return; }
+        res.writeHead(200, assetHeaders).end(assets.get(path));
         return;
       }
       if (!path.startsWith('/api/')) throw new HttpError('missing');
@@ -1179,9 +1202,26 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (path === '/api/identity-actors' && req.method === 'GET' && !url.search) {
         send(res, 200, { actors: null }); return;
       }
+      const checkCacheKey = (sender: string, intent: unknown, fundingIntent: unknown) => {
+        try {
+          return JSON.stringify([selectedProfile.chainId, binding?.deployment.label ?? '', sender.toLowerCase(), intent, fundingIntent ?? null, publicCourtDraw]);
+        } catch { return undefined; }
+      };
+      const storeChecked = (sender: string, intent: unknown, fundingIntent: unknown, payload: CheckedPayload) => {
+        if (checkCacheTtlMs <= 0 || !standardSign || privateFork || reopenCapability({ intent, fundingIntent })) return;
+        const sim = payload?.simulation;
+        const tx = payload?.tx;
+        if (!sim || sim.status !== 'success' || typeof sim.blockHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(sim.blockHash) ||
+            typeof tx?.from !== 'string' || typeof tx?.to !== 'string' || typeof tx?.data !== 'string' || tx?.value === undefined) return;
+        const key = checkCacheKey(sender, intent, fundingIntent);
+        if (!key) return;
+        recentChecked.delete(key);
+        if (recentChecked.size >= 32) recentChecked.delete(recentChecked.keys().next().value!);
+        recentChecked.set(key, { blockHash: sim.blockHash, at: Date.now(), payload });
+      };
       if (path === '/api/proposal-config' && req.method === 'GET' && !url.search) {
         if (!binding || !canSign) throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
-        send(res,200,{mode:'profile',chainId:selectedProfile.chainId,...await proposalConfig(binding)}); return;
+        send(res,200,{mode:'profile',chainId:selectedProfile.chainId,...await proposalConfig(requestPolicyBinding(binding))}); return;
       }
       if ((path === '/api/signing-binding' || path === '/api/wallet-binding') && req.method === 'GET' && !url.search) {
         if (!binding || !checkpoint) throw new HttpError(verificationPaused ? 'verification-paused' : 'writes-disabled');
@@ -1202,7 +1242,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         if (!body.success) throw new HttpError('invalid');
         const {from,intent,fundingIntent,application} = body.data;
         if (reopenCapability(body.data)) throw new HttpError('wallet-actions-disabled');
-        const checked = await checkFundingPlan(binding.client,binding.deployment,from,intent,fundingIntent,application);
+        const scopedBinding = requestPolicyBinding(binding);
+        const checked = await checkFundingPlan(scopedBinding.client,scopedBinding.deployment,from,intent,fundingIntent,application);
         send(res,200,checked);
         return;
       }
@@ -1251,13 +1292,28 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         if (path === '/api/signing-check') {
           // enroll: a direct signing-check is held to the same fresh trusted quote as the preview (receipts are not).
           if (enroll) await checkEnrollQuote(selectedRunner, privateFork!.account, enroll);
-          const checked = await checkWebIntent(policyBinding!, body.from, body.intent, body.fundingIntent);
+          if (checkCacheTtlMs > 0 && standardSign && !privateFork && !reopenCapability(body)) {
+            const key = checkCacheKey(body.from, body.intent, body.fundingIntent);
+            const cached = key ? recentChecked.get(key) : undefined;
+            if (cached && Date.now() - cached.at < checkCacheTtlMs) {
+              const tip = await binding.client.getBlock({ blockTag: 'latest' });
+              if (tip.hash && tip.hash.toLowerCase() === cached.blockHash.toLowerCase()) {
+                send(res, 200, cached.payload);
+                return;
+              }
+              recentChecked.delete(key!);
+            }
+          }
+          const checked = await checkWebIntent(requestPolicyBinding(policyBinding!), body.from, body.intent, body.fundingIntent);
           if (walletTxPermitDir && privateFork) {
             throw new HttpError('wallet-actions-disabled');
           }
-          send(res, 200, { deployment: checked.deployment, tx: { chainId: selectedProfile.chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value }, simulation: checked.simulation, ...(checked.calls ? {calls:checked.calls} : {}) });
+          const payload: CheckedPayload = { deployment: checked.deployment, tx: { chainId: selectedProfile.chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value }, simulation: checked.simulation, ...(checked.calls ? {calls:checked.calls} : {}) };
+          storeChecked(body.from, body.intent, body.fundingIntent, payload);
+          send(res, 200, payload);
         } else {
-          const result = await checkWebReceipt(binding, body.from, body.intent, (body as typeof body & { hash: `0x${string}` }).hash, body.fundingIntent, body.walletBatch === true);
+          recentChecked.clear();
+          const result = await checkWebReceipt(requestPolicyBinding(binding), body.from, body.intent, (body as typeof body & { hash: `0x${string}` }).hash, body.fundingIntent, body.walletBatch === true);
           // a divergent result is a verified direct step transaction whose single pinned event advanced a
           // different eligible period or phase; its block is final for indexing, while only 'success' publishes drafts.
           if ((result.status === 'success' || result.status === 'divergent') && /^\d+$/.test(result.blockNumber)) indexFloor = indexFloor > BigInt(result.blockNumber) ? indexFloor : BigInt(result.blockNumber);
@@ -1287,10 +1343,11 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const account = privateFork ? privatePreviewActor(input.data, privateFork.account) : input.data.account;
         if (BigInt(proposalId) === 1n) throw new HttpError('cancellation-not-ready');
         const intent = {kind:'conviction.cancel', proposalId};
-        const checked = await checkWebIntent(policyBinding!, account, intent).catch(() => {
+        const checked = await checkWebIntent(requestPolicyBinding(policyBinding!), account, intent).catch(() => {
           throw new HttpError('cancellation-not-ready');
         });
         const {from, to, data, value, deployment, contract, simulation} = checked;
+        storeChecked(account, intent, undefined, { deployment, tx: { chainId: binding.deployment.chainId, from, to, data, value }, simulation });
         send(res, 200, {tx:{from, to, data, value, deployment, contract, intent, simulation, chainId:binding.deployment.chainId}});
         return;
       }
@@ -1302,13 +1359,17 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         try { const link = new URL(input.data.link); if (!['https:', 'http:', 'ipfs:'].includes(link.protocol)) throw new Error(); }
         catch { send(res, 400, {error:{code:'invalid',message:'Enter a valid HTTP, HTTPS or IPFS off-chain link.'}}); return; }
         if (privateFork) privatePreviewActor(input.data, privateFork.account);
-        const result = await proposalCreationPreview(policyBinding!, input.data).catch((error: unknown) => {
+        const result = await proposalCreationPreview(requestPolicyBinding(policyBinding!), input.data).catch((error: unknown) => {
           // SDK errors can carry RPC URLs, request bodies and user text. Only log known diagnostics.
           const diagnostic = error instanceof Error && /^Agreement collateral simulation failed at [A-Za-z.]+\.$/.test(error.message)
             ? error.message : error instanceof Error && /^[A-Za-z]+Error$/.test(error.name) ? error.name : 'Deployment or chain read failed';
           console.error('Proposal creation preview failed:', diagnostic);
           throw error;
         });
+        if ('tx' in result && result.tx) {
+          const tx = result.tx as { chainId: number; from: string; to: string; data: string; value: string; deployment: string; intent: unknown; fundingIntent?: unknown; simulation: CheckedPayload['simulation']; calls?: unknown };
+          storeChecked(tx.from, tx.intent, tx.fundingIntent, { deployment: tx.deployment, tx: { chainId: tx.chainId, from: tx.from, to: tx.to, data: tx.data, value: tx.value }, simulation: tx.simulation, ...(tx.calls ? { calls: tx.calls } : {}) });
+        }
         send(res, 200, {mode:'profile',chainId:selectedProfile.chainId,...result}); return;
       }
       if (path === '/api/context' && req.method === 'GET' && !url.search) {
@@ -1374,13 +1435,18 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         if (binding?.deployment.contracts.Honey && q.op === 'wallet-balance') {
           const address = binding.deployment.contracts.Honey!.address;
           const rpc = binding.client;
+          const metaKey = `${selectedProfile.chainId}:${address.toLowerCase()}`;
+          const cachedMeta = walletTokenMeta.get(metaKey);
           const blockNumber = await rpc.getBlockNumber({cacheTime:0});
-          const [balance,symbol,decimals] = await Promise.all([
-            rpc.readContract({address,abi:erc20Abi,functionName:'balanceOf',args:[q.account],blockNumber}),
-            rpc.readContract({address,abi:erc20Abi,functionName:'symbol',blockNumber}),
-            rpc.readContract({address,abi:erc20Abi,functionName:'decimals',blockNumber})
-          ]);
-          if (!/^[a-zA-Z0-9._-]{1,16}$/.test(symbol)) throw new QueryFailure('unavailable');
+          const [balance, symbol, decimals] = cachedMeta
+            ? [await rpc.readContract({address,abi:erc20Abi,functionName:'balanceOf',args:[q.account],blockNumber}), cachedMeta.symbol, cachedMeta.decimals]
+            : await Promise.all([
+                rpc.readContract({address,abi:erc20Abi,functionName:'balanceOf',args:[q.account],blockNumber}),
+                rpc.readContract({address,abi:erc20Abi,functionName:'symbol',blockNumber}),
+                rpc.readContract({address,abi:erc20Abi,functionName:'decimals',blockNumber})
+              ]);
+          if (!/^[a-zA-Z0-9._-]{1,16}$/.test(symbol) || !Number.isInteger(decimals) || decimals < 0 || decimals > 255) throw new QueryFailure('unavailable');
+          if (!cachedMeta) walletTokenMeta.set(metaKey, { symbol, decimals });
           data = {balanceRaw:String(balance),token:{address,symbol,decimals},block:String(blockNumber)};
         } else data = await selectedRunner(q, controller.signal);
         if (network === 'deployment' && data && typeof data === 'object' && 'tx' in data && (data as { tx?: unknown }).tx) {
@@ -1391,7 +1457,9 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           if (!sender) throw new QueryFailure('simulation');
           try {
             const { intent, fundingIntent } = intentFor(q, data);
-            data = await checkWebPreview(policyBinding!, sender, intent, data as Parameters<typeof checkWebPreview>[3], fundingIntent);
+            data = await checkWebPreview(requestPolicyBinding(policyBinding!), sender, intent, data as Parameters<typeof checkWebPreview>[3], fundingIntent);
+            const checkedTx = (data as { tx?: { chainId: number; from: string; to: string; data: string; value: string; deployment: string; intent: unknown; fundingIntent?: unknown; simulation: CheckedPayload['simulation']; calls?: unknown } }).tx;
+            if (checkedTx) storeChecked(checkedTx.from, checkedTx.intent, checkedTx.fundingIntent, { deployment: checkedTx.deployment, tx: { chainId: checkedTx.chainId, from: checkedTx.from, to: checkedTx.to, data: checkedTx.data, value: checkedTx.value }, simulation: checkedTx.simulation, ...(checkedTx.calls ? { calls: checkedTx.calls } : {}) });
           } catch { throw new QueryFailure('simulation'); }
         }
         if (verified && chainStore) {
@@ -1450,7 +1518,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
     server.once('close', () => { stopped = true; clearTimeout(retry); });
   }
   isolated?.metrics?.reportWith(server);
-  server.maxConnections = 16;
+  server.maxConnections = 64;
   server.maxRequestsPerSocket = 50;
   server.setTimeout(25000, socket => socket.destroy());
   server.on('clientError', (_err, socket) => socket.destroy());

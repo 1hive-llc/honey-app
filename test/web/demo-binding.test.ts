@@ -103,28 +103,33 @@ it('serves through failed startup verification, resumes writes and pauses again 
   const methods: string[] = [];
   vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
     expect(url).toBe(endpoint);
-    const { method, id, params } = JSON.parse(String(init.body));
-    methods.push(method);
+    const parsed = JSON.parse(String(init.body));
+    const batch = Array.isArray(parsed);
+    const calls = batch ? parsed : [parsed];
+    for (const call of calls) methods.push(call.method);
     if (failure === 'quota') return new Response('Quota exceeded', { status: 429 });
     if (failure === 'network') throw Error('Could not reach ' + endpoint);
-    let result;
-    switch (method) {
-      case 'eth_blockNumber': result = '0x2d'; break;
-      case 'eth_chainId': result = '0x64'; break;
-      case 'eth_getCode': result = '0x1234'; break;
-      case 'eth_getBlockByNumber':
-        result = { number: params[0], hash: changedBlock ? '0x' + 'ff'.repeat(32) : checkpoint.blockHash };
-        break;
-      case 'eth_getStorageAt': result = encodeAbiParameters([{ type: 'address' }], [implementation]); break;
-      case 'eth_call': {
-        const fn = abi.find(item => toFunctionSelector(item) === params[0].data.slice(0, 10));
-        if (!fn) throw Error('Unexpected fixture call');
-        result = encodeFunctionResult({ abi, functionName: fn.name, result: values[fn.name] as never });
-        break;
+    const responses = calls.map(({ method, id, params }) => {
+      let result;
+      switch (method) {
+        case 'eth_blockNumber': result = '0x2d'; break;
+        case 'eth_chainId': result = '0x64'; break;
+        case 'eth_getCode': result = '0x1234'; break;
+        case 'eth_getBlockByNumber':
+          result = { number: params[0], hash: changedBlock ? '0x' + 'ff'.repeat(32) : checkpoint.blockHash };
+          break;
+        case 'eth_getStorageAt': result = encodeAbiParameters([{ type: 'address' }], [implementation]); break;
+        case 'eth_call': {
+          const fn = abi.find(item => toFunctionSelector(item) === params[0].data.slice(0, 10));
+          if (!fn) throw Error('Unexpected fixture call');
+          result = encodeFunctionResult({ abi, functionName: fn.name, result: values[fn.name] as never });
+          break;
+        }
+        default: throw Error('Unexpected fixture RPC method');
       }
-      default: throw Error('Unexpected fixture RPC method');
-    }
-    return Response.json({ jsonrpc: '2.0', id, result });
+      return { jsonrpc: '2.0', id, result };
+    });
+    return Response.json(batch ? responses : responses[0]);
   });
   const stdout = vi.spyOn(console, 'log').mockImplementation(() => {});
   const stderr = vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -141,20 +146,20 @@ it('serves through failed startup verification, resumes writes and pauses again 
     expect(methods).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
     server.emit('listening');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(10);
     expect((await request('/')).status).toBe(200);
     expect(await networks()).toMatchObject({ communityWrites: false, verificationPaused: true });
     expect((await auth()).body.toString()).toContain('Requests are paused until the configured deployment verifies.');
     await vi.advanceTimersByTimeAsync(59_999);
     expect(methods).toEqual(['eth_blockNumber']);
     failure = 'network';
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(11);
     expect(methods).toEqual(['eth_blockNumber', 'eth_blockNumber']);
     expect(stdout.mock.calls).toEqual([['Honey deployment verification paused.']]);
     await vi.advanceTimersByTimeAsync(119_999);
     expect(methods).toHaveLength(2);
     failure = undefined;
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(500);
     expect(await networks()).toMatchObject({ communityWrites: true });
     expect((await auth()).status).toBe(200);
     expect((await request('/api/signing-binding')).status).toBe(200);
@@ -166,7 +171,7 @@ it('serves through failed startup verification, resumes writes and pauses again 
     changedBlock = false;
     await vi.advanceTimersByTimeAsync(60_000);
     expect((await auth()).status).toBe(200);
-    await vi.advanceTimersByTimeAsync(299_999);
+    await vi.advanceTimersByTimeAsync(299_480);
     expect(stdout.mock.calls.slice(0, -1)).toEqual([
       ['Honey deployment verification paused.'], ['Honey deployment verified.'],
       ['Honey deployment verification paused.'], ['Honey deployment verified.'],

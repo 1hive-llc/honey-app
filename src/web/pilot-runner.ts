@@ -18,7 +18,7 @@ export async function pilotRunner(profile: Profile, fresh: Runner, countRpc: Cou
   worker.on('message', ({ rpcMethod }) => countRpc(rpcMethod));
   worker.on('error', () => { /* Requests on an exited worker use the per-request runner. */ });
   const run: Runner = async (request, signal) => {
-    if (!['list','decisions','decision','detail','keeper','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','stake','stake-preview','stake-allowance','identity-flow','conviction-preview','challenge','challenge-preview','challenge-approval','escalation','escalation-preview','escalation-approval','settle-preview'].includes(request.op)) return fresh(request, signal);
+    if (!['list','decisions','decision','detail','keeper','keeper-cases','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','stake','stake-preview','stake-allowance','identity-flow','conviction-preview','conviction-execute-preview','decision-preview','decision-execute-preview','case-actions','case-action-preview','keeper-collect-preview','keeper-queue-preview','keeper-reopen-preview','retrieve-preview','evidence','evidence-preview','jury','jury-preview','appeal','settlement','action-deposit','decision-account','challenge','challenge-preview','challenge-approval','escalation','escalation-preview','escalation-approval','settle-preview','preview'].includes(request.op)) return fresh(request, signal);
     if (worker.threadId === -1) return fresh(request, signal);
     signal.throwIfAborted();
     const { port1, port2 } = new MessageChannel();

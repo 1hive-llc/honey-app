@@ -27,7 +27,7 @@ export async function readDemoManifest(path: string): Promise<unknown> {
 function rpc(url: string, metrics: RpcMetrics, local = false) {
   validateRpcUrl(url, local);
   if (new URL(url).protocol !== 'https:' && !local) validateRpcUrl(url, true);
-  return createPublicClient({ transport: http(url, { fetchFn: countedFetch(metrics.count), timeout: 30000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
+  return createPublicClient({ transport: http(url, { fetchFn: countedFetch(metrics.count), batch: { batchSize: 32, wait: 10 }, timeout: 30000, retryCount: 0, fetchOptions: { redirect: 'error' } }) });
 }
 
 export function preparePilot(input: unknown, rpcUrl: string, env: NodeJS.ProcessEnv = process.env, injectedClient?: PublicClient) {

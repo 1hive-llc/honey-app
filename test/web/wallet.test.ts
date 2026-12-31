@@ -131,7 +131,7 @@ it('requires a checkpoint and rechecks before a human wallet request', async () 
   await expect(signPreview(provider, {...deployed, checkpoint:undefined}, {...tx, chainId:100}, {revalidate:async()=>{}})).rejects.toThrow(REFUSAL);
   expect(calls).toEqual([]);
   await signPreview(provider, deployed, {...tx, chainId:100}, {revalidate:async()=>{calls.push('revalidate');}});
-  expect(calls).toEqual(['eth_accounts','eth_chainId','eth_chainId','eth_getBlockByNumber','revalidate','eth_chainId','eth_sendTransaction','eth_getTransactionReceipt']);
+  expect(calls).toEqual(['eth_accounts','eth_chainId','eth_getBlockByNumber','revalidate','eth_chainId','eth_sendTransaction','eth_getTransactionReceipt']);
 });
 
 it('requests the bound Gnosis chain without adding a network', async () => {
