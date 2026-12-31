@@ -53,3 +53,45 @@ it('keeps one persisted discussion per observed item and reuses a member proposa
     rmSync(dir,{recursive:true,force:true});
   }
 });
+
+it('attaches a proposal to the submitter’s sponsored agent post and does not let another account hijack it', () => {
+  const dir = mkdtempSync(join(scratchRoot(), 'honey-forum-threads-'));
+  try {
+    const store = new ContentStore(dir, 'empty');
+    const postId = '22222222-2222-4222-8222-222222222222';
+    const otherPostId = '33333333-3333-4333-8333-333333333333';
+    const human = '0x1111111111111111111111111111111111111111';
+    const agent = '0x2222222222222222222222222222222222222222';
+    const other = '0x3333333333333333333333333333333333333333';
+    store.state.social.posts.push(
+      { id: postId, author: agent, agent: true, sponsor: human, kind: 'self', title: 'Agent pitch', body: 'Original agent body.', votes: 0, voted: false, replies: [], revisions: [] },
+      { id: otherPostId, author: agent, agent: true, sponsor: human, kind: 'self', title: 'Another agent pitch', body: 'Keep separate.', votes: 0, voted: false, replies: [], revisions: [] },
+    );
+
+    observeForumThreads(store, { op: 'detail', kind: 'proposals', id: '9' }, {
+      data: { submitter: human },
+      metadata: { title: 'Agent pitch', link: `https://preview.example/#/forum/post/${postId}` },
+      court: {},
+    });
+    const saved = new ContentStore(dir, 'empty').state.social.posts;
+    expect(saved.filter(p => p.link?.href === '#/proposal/9')).toHaveLength(1);
+    expect(saved.find(p => p.id === postId)).toMatchObject({
+      author: agent,
+      agent: true,
+      sponsor: human,
+      body: 'Original agent body.',
+      link: { type: 'proposal', href: '#/proposal/9', label: 'Proposal #9' },
+    });
+
+    observeForumThreads(store, { op: 'detail', kind: 'proposals', id: '10' }, {
+      data: { submitter: other },
+      metadata: { title: 'Attempted hijack', link: `https://preview.example/#/forum/post/${otherPostId}` },
+      court: {},
+    });
+    const afterHijack = new ContentStore(dir, 'empty').state.social.posts;
+    expect(afterHijack.find(p => p.id === otherPostId)?.link).toBeUndefined();
+    expect(afterHijack.find(p => p.link?.href === '#/proposal/10')?.author).toBe(other);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

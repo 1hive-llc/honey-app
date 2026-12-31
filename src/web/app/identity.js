@@ -265,7 +265,7 @@ export function identityMeaning(state) {
     challenged: 'Challenged means someone disputed the application and it is not decided. This account is not a verified member.',
     verified: 'Verified member means this account’s application went through the challenge window and was completed. It does not confirm the display name or show who operates the account.',
     rejected: 'Rejected means the last application did not succeed. This account is not a verified member. It can apply again.',
-    unavailable: 'The status is unknown until it loads. That is not the same as “Not verified”.',
+    unavailable: "Verification status couldn't load yet. Try again in a moment.",
   }[state] || '';
 }
 

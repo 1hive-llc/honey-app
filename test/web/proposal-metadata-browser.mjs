@@ -4,6 +4,7 @@ import { chromium } from 'playwright';
 import { startApp } from './browser-server.mjs';
 
 const account = '0x1111111111111111111111111111111111111111';
+const beneficiary = '0x2222222222222222222222222222222222222222';
 const post = '11111111-1111-4111-8111-111111111111';
 const missing = '22222222-2222-4222-8222-222222222222';
 const publicOrigin = 'https://preview.invalid';
@@ -42,10 +43,10 @@ async function mockApi(page, configuredOrigin) {
         creationOnly: true,
         metadata: {
           title: `Synthetic proposal ${id}`, createdAt: '1700000000',
-          link: id === 2 ? `${origin}/#/forum/post/${post}` : rejectedLinks[id - 3],
+          link: id === 1 ? 'https://example.org/proposal-1' : id === 2 ? `${origin}/#/forum/post/${post}` : rejectedLinks[id - 3],
         },
-        data: { submitter: account, beneficiary: account, requestedAmount: '1' },
-        tokens: { requested: { address: account, symbol: 'HNY', decimals: 18 } },
+        data: { status: 'Active', submitter: account, beneficiary: id === 2 ? beneficiary : account, requestedAmount: '1', stakedTokens: '0' },
+        tokens: { requested: { address: account, symbol: 'HNY', decimals: 18 }, support: { address: account, symbol: 'HNY', decimals: 18 } },
       };
     } else if (path === 'forum') data = {
       rows: url.searchParams.get('post') === post
@@ -79,11 +80,14 @@ try {
     await page.evaluate(() => { location.hash = '#/proposal/2'; });
     await page.getByText('Synthetic description.', { exact: true }).waitFor();
     assert.equal(await page.locator('#main time').getAttribute('datetime'), '2023-11-14T22:13:20.000Z');
-    const source = page.getByRole('link', { name: 'Proposal source', exact: true });
-    assert.equal(await source.getAttribute('href'), `#/forum/post/${post}`);
-    await source.click();
-    await page.waitForURL(`**/#/forum/post/${post}`);
-    await page.getByText('Synthetic description.', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('link', { name: /Proposal source/ }).count(), 0);
+    await page.locator('.proposal-terms').getByText('#2 · Funding', { exact: true }).waitFor();
+    await page.locator('.proposal-terms').getByText('Beneficiary', { exact: true }).waitFor();
+    await page.evaluate(() => { location.hash = '#/proposal/1'; });
+    await page.getByRole('heading', { name: 'Synthetic proposal 1' }).waitFor();
+    const externalSource = page.getByRole('link', { name: 'Proposal source ↗', exact: true });
+    assert.equal(await externalSource.getAttribute('href'), 'https://example.org/proposal-1');
+    assert.equal(await externalSource.getAttribute('target'), '_blank');
     await page.close();
   }
 

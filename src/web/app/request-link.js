@@ -104,10 +104,10 @@ export function decodeRequestLink(payload, now = Date.now()) {
 // Everything below describes the decoded link only. The link is untrusted: it
 // names no sender, carries no callback and Honey reports nothing back to the
 // place it came from.
-export const requestOrigin = 'This request came from a link. Honey cannot tell who made it. Check every detail here, then check the details and fees your wallet shows before you approve.';
-export const requestInvalid = 'Honey could not read this link, so nothing was shown to your wallet and nothing was sent. Do not edit the link by hand. Go back to your BB conversation and ask your agent for a new request.';
-export const requestReturn = 'Honey sends nothing back to BB. Afterwards, or if you decide not to sign, go back to your BB conversation yourself and tell your agent what you did.';
-export const requestDone = 'Honey verified this transaction’s receipt. Honey has not told BB. If you want your agent to know, go back to your BB conversation and tell it yourself.';
+export const requestOrigin = 'Your agent prepared this. Check every detail. Your wallet signs only what you approve.';
+export const requestInvalid = 'This link could not be read, so nothing was sent. Ask your agent for a new request link.';
+export const requestReturn = "Honey doesn't report back automatically. Let your agent know once you sign or cancel.";
+export const requestDone = "You can tell your agent it's done.";
 
 const escapeText = value => String(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[char]);
 const ending = account => '…' + account.slice(-4);
@@ -125,35 +125,34 @@ export function requestExpiry(request, now = Date.now()) {
 
 export function requestAction({action, params, account = ''}, symbol) {
   const unit = symbol || 'tokens';
-  const shown = 'Honey shows the change at the top of this review when it can read it, and says so when it cannot.';
   switch (action) {
     case 'conviction.support': return params.proposalId === '1' ? {
       what:`Add ${params.amount} ${unit} to Abstain`,
-      effect:`This adds ${params.amount} ${unit} from this account to Abstain. Abstain backs no proposal: it takes part without choosing one, and it raises the support funding proposals need to pass. ${shown} If you have opened this link before, check your wallet’s recent activity first so you do not add it twice.`,
+      effect:`Adds ${params.amount} ${unit} to Abstain, raising the support funding proposals need to pass.`,
     } : {
       what:`Add ${params.amount} ${unit} of support to proposal #${params.proposalId}`,
-      effect:`This adds ${params.amount} ${unit} of support from this account to proposal #${params.proposalId}. ${shown} If you have opened this link before, check your wallet’s recent activity first so you do not add it twice.`,
+      effect:`Adds ${params.amount} ${unit} of support to proposal #${params.proposalId}.`,
     };
     case 'conviction.withdraw': return {
       what:`Withdraw ${params.amount} ${unit} of support from ${params.proposalId === '1' ? 'Abstain' : `proposal #${params.proposalId}`}`,
-      effect:`${params.proposalId === '1' ? 'Abstain' : `Proposal #${params.proposalId}`} loses this support. ${shown} If you have opened this link before, check your wallet’s recent activity first so you do not withdraw it twice.`,
+      effect:`Removes ${params.amount} ${unit} of support from ${params.proposalId === '1' ? 'Abstain' : `proposal #${params.proposalId}`}.`,
     };
     case 'conviction.cancel': return {
       what:`Cancel proposal #${params.proposalId}`,
-      effect:`This ends proposal #${params.proposalId} for everyone.`,
+      effect:`Closes proposal #${params.proposalId} and unlocks its deposit.`,
     };
     case 'decision.vote': return {
       what:`Vote ${params.supports ? 'Yes' : 'No'} on Decision #${params.voteId}`,
-      effect:`This asks to record a ${params.supports ? 'Yes' : 'No'} vote from this account on Decision #${params.voteId}. Check that ${params.supports ? 'Yes' : 'No'} is your choice. Look above for a vote already recorded for this account. If it isn’t shown, check before you confirm. If you’ve opened this link before, check your wallet’s recent activity first.`,
+      effect:`Records a ${params.supports ? 'Yes' : 'No'} vote on Decision #${params.voteId} from this account.`,
     };
     default: {
       const funding = /[1-9]/.test(params.amount);
       return funding ? {
         what:`Create a funding proposal asking for ${params.amount} ${params.stable ? 'stable tokens' : unit}, paid to this account if it passes`,
-        effect:`If it passes, the payment goes to the account below (${ending(account)}), the account that signs. This publishes a proposal from this account. It may need you to accept the Agreement and lock a deposit. Honey lists every step and amount before your wallet opens. If you have opened this link before, check your wallet’s recent activity first so you do not create it twice.`,
+        effect:`If it passes, ${params.amount} ${params.stable ? 'stable tokens' : unit} is paid to ${ending(account)} (this account). Submitting may require signing the Agreement and locking a deposit.`,
       } : {
         what:'Create a signaling proposal',
-        effect:'No funding is requested. Submitting permanently publishes this account, title, and source URL on-chain. The proposal text stays at the external site and is not fetched or previewed by Honey. It may require accepting the Agreement and locking a collateral deposit, plus network fees. Honey lists every step and amount before your wallet opens. If you have opened this link before, check your wallet’s recent activity first so you do not create it twice.',
+        effect:'Publishes a signaling proposal on-chain with no funding requested. Submitting may require signing the Agreement and locking a deposit.',
       };
     }
   }
@@ -161,14 +160,13 @@ export function requestAction({action, params, account = ''}, symbol) {
 
 // state: '' (ready to review) or one of the refusal reasons shown in the panel.
 export function requestGuidance(request, state, {connected, boundChainId} = {}) {
-  const tail = ' Nothing was sent.';
-  if (state === requestRefusal.expired) return 'Nothing can be signed from an expired link. Before you ask for a new one, check your wallet’s recent activity: this action may already have been sent. If you still want it, go back to BB and ask your agent for a new request.';
-  if (state === requestRefusal.chain) return `This link is for ${requestNetwork(request.chainId)}${boundChainId ? `, but this Honey works on ${requestNetwork(boundChainId)}` : ''}. It cannot be used here. Go back to BB and tell your agent.`;
-  if (state === requestRefusal.account) return `This request is for the account ending ${ending(request.account)}${connected ? `. Your wallet is connected as ${ending(connected)}` : ''}. Switch to that account in your wallet, then connect again. If that account is not yours, do not sign. Go back to BB and tell your agent.`;
-  if (state === requestRefusal.deployment) return 'Signing is not available on this Honey right now.' + tail + ' Try the link again later, or go back to BB and tell your agent.';
-  if (state === requestRefusal.connectNetwork) return `This request is for ${requestNetwork(request.chainId)}. Switch your wallet to that network, then choose Connect wallet. If your wallet asks to switch, approve it only if it names that network.` + tail;
-  if (/^Connect your wallet/.test(state)) return 'Honey opens your wallet only when you choose Connect wallet. Connecting shows your address to Honey. Your wallet may also ask you to switch network or to sign in to Honey. Signing in only proves the account is yours. It does not approve this action: you review the action here next and approve it separately in your wallet.';
-  if (/^Switch your wallet/.test(state)) return `This request is for ${requestNetwork(request.chainId)}. Honey asks your wallet to switch only when you choose Switch network.`;
+  if (state === requestRefusal.expired) return 'Expired links cannot be signed. Ask your agent for a new request link if you still want to do this.';
+  if (state === requestRefusal.chain) return `This link is for ${requestNetwork(request.chainId)}${boundChainId ? `, but this app is on ${requestNetwork(boundChainId)}` : ''}. Ask your agent for a link on the right network.`;
+  if (state === requestRefusal.account) return `This request is for ${ending(request.account)}${connected ? `, while your wallet is on ${ending(connected)}` : ''}. Switch accounts in your wallet or ask your agent for a new link.`;
+  if (state === requestRefusal.deployment) return 'Signing is unavailable here right now. Nothing was sent.';
+  if (state === requestRefusal.connectNetwork) return `Switch your wallet to ${requestNetwork(request.chainId)}, then connect. Nothing was sent.`;
+  if (/^Connect your wallet/.test(state)) return 'Connect your wallet to review this request. Connecting only shares your address; nothing is sent until you confirm.';
+  if (/^Switch your wallet/.test(state)) return `Switch your wallet to ${requestNetwork(request.chainId)} to continue.`;
   return '';
 }
 
@@ -185,7 +183,6 @@ export function requestReview(request, {state = '', symbol, connected, boundChai
   const blocked = [requestRefusal.expired, requestRefusal.chain, requestRefusal.account, requestRefusal.deployment].includes(state);
   return `<p class="notice request-origin">${escapeText(requestOrigin)}</p>` +
     `<dl class="field-list request-facts">${rows.map(([label, value]) => `<div><dt>${escapeText(label)}</dt><dd>${escapeText(value)}</dd></div>`).join('')}</dl>` +
-    (blocked ? '' : `<p class="request-effect">${escapeText(effect)} Check the transaction details and any network fee in your wallet before you approve.</p>`) +
-    (guidance ? `<p class="request-guidance${blocked ? ' request-blocked' : ''}">${escapeText(guidance)}</p>` : '') +
-    `<p class="notice request-return">${escapeText(requestReturn)}</p>`;
+    (blocked ? '' : `<p class="request-effect">${escapeText(effect)}</p>`) +
+    (guidance ? `<p class="request-guidance${blocked ? ' request-blocked' : ''}">${escapeText(guidance)}</p>` : '');
 }

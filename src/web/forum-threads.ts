@@ -29,8 +29,10 @@ function attach(store: ContentStore, link: Link, title: string, opened?: number,
     try { linkedId = proposalPost.exec(new URL(postLink).hash)?.[1]?.toLowerCase(); }
     catch { /* Proposal metadata is optional. */ }
   }
-  const memberPost = linkedId && submitter && posts.find(post => post.id === linkedId &&
-    post.author.toLowerCase() === submitter.toLowerCase() && !post.agent && !post.link);
+  const memberPost = linkedId && submitter && posts.find(post => post.id === linkedId && !post.link && (
+    (post.author.toLowerCase() === submitter.toLowerCase() && !post.agent) ||
+    (post.agent === true && typeof post.sponsor === 'string' && post.sponsor.toLowerCase() === submitter.toLowerCase())
+  ));
   if (prior) {
     if (prior.author.toLowerCase() === submitter.toLowerCase()) return false;
     prior.author = submitter;

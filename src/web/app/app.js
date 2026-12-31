@@ -2029,8 +2029,8 @@ function newProposal(kind, request, editedProposal) {
   </form><div id="new-proposal-result" role="status"></div>`;
   return `<nav class="crumbs"><a href="#/">Proposals</a> › New proposal</nav>
     ${heading(kind === 'funding' ? 'Funding proposal' : kind === 'signaling' ? 'Signaling proposal' : 'New proposal','')}
-    <div class="d-grid"><div class="col">${card('Proposal',form)}</div>
-    <aside class="rail">${panel('Agreement','<p class="note">The Agreement may require a signature and collateral before the proposal can be submitted. Your wallet signs each step.</p>')}</aside></div>`;
+    <div class="d-grid${request ? ' proposal-page-request' : ''}"><div class="col">${card('Proposal',form)}</div>
+    <aside class="rail">${panel('Agreement','<p class="note">Creating a proposal requires accepting the Agreement and locking a refundable deposit.</p>')}</aside></div>`;
 }
 function proposalSequenceChange(reviewed, rebuilt, label) {
   if (reviewed.length !== rebuilt.length) return 'The number of remaining steps changed.';
@@ -2070,7 +2070,8 @@ function wireNewProposal(postId, request, editedProposal) {
   }
   if (postId) api(`forum?post=${encodeURIComponent(postId)}`).then(({rows}) => {
     const post = rows?.[0];
-    if (!form.isConnected || !post || !walletConnected || post.agent || post.deleted || post.author.toLowerCase() !== account.toLowerCase()) return;
+    const sponsoredAgentPost = Boolean(post?.agent && typeof post.sponsor === 'string' && post.sponsor.toLowerCase() === account?.toLowerCase());
+    if (!form.isConnected || !post || !walletConnected || post.deleted || (!sponsoredAgentPost && (post.agent || post.author.toLowerCase() !== account.toLowerCase()))) return;
     form.elements.title.value = post.title.slice(0,160);
     form.elements.source.value = 'external'; form.elements.source.onchange();
     form.elements.link.value = (publicOrigin ?? location.origin) + '/' + forumIdHref(postId);
@@ -2386,7 +2387,8 @@ async function detail(id, supplied, request) {
   }[d.court?.challengeState];
   const challenge = d.court?.challengeState, inDispute = ['Disputed', 'Accepted', 'Rejected', 'Voided'].includes(challenge);
   const caseLink = inDispute ? `<a class="textlink" href="#/case/${e(id)}">${challenge === 'Disputed' ? 'View dispute' : 'Read the dispute'}${/^\d+$/.test(d.court.coreDispute || '') ? ` · Case #${e(d.court.coreDispute)}` : ''}</a>` : '';
-  const summary = proposalStatusCard(d, isSignal, label ? state : undefined, requested, {waiting:challenge === 'Waiting', open:challenge === 'Disputed', conflict, outcome:disputeOutcome, link:caseLink || (challenge === 'Waiting' ? challengeResponseLink(d) : ''), challenger:challenge === 'Waiting' ? (d.court.challenger ?? null) : undefined});
+  const rawRef = !link && typeof d.metadata?.link === 'string' && d.metadata.link.trim() && d.metadata.link.trim().length <= 160 ? d.metadata.link.trim() : null;
+  const summary = proposalStatusCard(d, isSignal, label ? state : undefined, requested, {id, rawRef, waiting:challenge === 'Waiting', open:challenge === 'Disputed', conflict, outcome:disputeOutcome, link:caseLink || (challenge === 'Waiting' ? challengeResponseLink(d) : ''), challenger:challenge === 'Waiting' ? (d.court.challenger ?? null) : undefined});
   const canCarry = !request && signingAllowed && d.display?.outcome === 'passed' && p.status === 'Active' && !isSignal;
   const carry = canCarry ? `<section class="panel carry-panel"><h2>Carry it out</h2><p class="note">Carrying it out pays ${e(requested)} to the ${p.beneficiary === p.submitter ? 'proposer' : 'beneficiary'}.</p><form id="execute-form"><button class="btn btn-primary" type="submit" form="execute-form">Carry it out</button></form><div id="execute-result" role="status"></div>${network === 'deployment' && walletConnected ? '<button type="button" class="support-toggle" data-change-support aria-expanded="false">Change your support</button>' : ''}</section>` : '';
   const cancelRequest = request?.action === 'conviction.cancel';
@@ -2406,9 +2408,7 @@ async function detail(id, supplied, request) {
   let body = '';
   if (link) {
     const url = new URL(link);
-    if (postId && discussion?.rows?.[0]?.id === postId) {
-      body = `<p><a href="${e(forumIdHref(postId))}">Proposal source</a></p>`;
-    } else if (!/^#\/forum\/post(?:\/|$)/i.test(url.hash) && !privateProposalHost(url.hostname)) {
+    if (!(postId && discussion?.rows?.[0]?.id === postId) && !/^#\/forum\/post(?:\/|$)/i.test(url.hash) && !privateProposalHost(url.hostname)) {
       body = `<p><a href="${e(link)}" target="_blank" rel="noopener noreferrer">Proposal source ↗</a></p>`;
     }
   }
@@ -2548,7 +2548,7 @@ function wireGovernance(id) {
       current = BigInt(currentText); number.value = decimal(current); if (closedStatus) { removeButton.textContent = `Withdraw ${amountText(current)}`; removeButton.className = 'btn btn-primary'; } availableLabel.textContent = 'Reading your balance'; update();
       const actor = account, actorChain = walletChain, actorRoute = location.hash;
       // Only this form's balance read is repeated on retry: the rest of the page (including a verified
-      // receipt notice and its manual BB instruction) stays as it is. A result is dropped if the page,
+      // receipt notice) stays as it is. A result is dropped if the page,
       // account, wallet chain or route changed while it was pending.
       const summaryCurrent = () => form.isConnected && actor === account && walletConnected && actorChain === walletChain && actorRoute === location.hash;
       let summaryPending = false;
@@ -3713,7 +3713,7 @@ function ownProfileEditor(root, address, saved, state) {
   const signedIn = () => walletConnected && deploymentValidated && account?.toLowerCase() === who && sessionAccount?.toLowerCase() === who;
   if (!signedIn()) { about.insertAdjacentHTML('beforeend', '<p class="identity-can">Sign in with this account to edit its display name and bio.</p>'); return; }
   if (!root.querySelector('.membership')) about.insertAdjacentHTML('beforeend', `<p class="identity-can">Signed in with this account, you can post, reply, and edit the display name and bio shown here.${state === 'verified' ? '' : state === 'unavailable' ? ' That does not make this account a verified member. Verification is a separate application, and its status could not be loaded just now.' : ' That does not make this account a verified member. Verification is a separate application, and its status is below.'}</p>`);
-  about.insertAdjacentHTML('beforeend', `${profileSavedFor === who ? '<p class="identity-saved" role="status">Profile saved.</p>' : ''}<details class="identity-edit"><summary>${saved?.displayName ? 'Edit name and bio' : 'Add a name and bio'}</summary><form id="own-profile-form" class="form"><label>Display name <input name="displayName" maxlength="80" required autocomplete="off" value="${e(saved?.displayName || '')}"></label><label>Bio <textarea name="bio" maxlength="1000" rows="4">${e(saved?.bio || '')}</textarea></label><p class="note">Your account address always shows with this name. A name is not verified, and other accounts can use the same one.</p><div class="identity-edit-actions"><button class="btn btn-primary" type="submit">Save</button><button class="btn btn-quiet" type="button" data-edit-cancel>Cancel</button></div><p class="identity-edit-status" role="status"></p></form></details>`);
+  about.insertAdjacentHTML('beforeend', `${profileSavedFor === who ? '<p class="identity-saved" role="status">Profile saved.</p>' : ''}<details class="identity-edit"><summary>${saved?.displayName ? 'Edit name and bio' : 'Add a name and bio'}</summary><form id="own-profile-form" class="form"><label>Display name <input name="displayName" maxlength="80" required autocomplete="off" value="${e(saved?.displayName || '')}"></label><label>Bio <textarea name="bio" maxlength="1000" rows="4">${e(saved?.bio || '')}</textarea></label><p class="note">Shown alongside your wallet address. Display names aren't unique.</p><div class="identity-edit-actions"><button class="btn btn-primary" type="submit">Save</button><button class="btn btn-quiet" type="button" data-edit-cancel>Cancel</button></div><p class="identity-edit-status" role="status"></p></form></details>`);
   profileSavedFor = null;
   const form = about.querySelector('#own-profile-form'), status = form.querySelector('.identity-edit-status'), save = form.querySelector('[type=submit]');
   form.querySelector('[data-edit-cancel]').addEventListener('click', () => { form.reset(); status.textContent = ''; const details = form.closest('details'); details.open = false; details.querySelector('summary').focus(); });
@@ -4437,12 +4437,40 @@ function proposalStatusCard(d, signal, state, requested, matter = {}) {
         : '<p class="note">How close it is to passing is unavailable right now.</p>';
     }
   }
-  const rows = [...(signal ? [] : [['Requested', requested]]), ['Support', formatAmount(p.stakedTokens, d.tokens?.support).text]];
+  const nonZeroAddress = value => validAddress(value) && !/^0x0{40}$/i.test(value);
+  const poolShare = (reqRaw, poolRaw) => {
+    if (!wholeAmount(reqRaw) || !wholeAmount(poolRaw)) return '';
+    const pool = BigInt(poolRaw), req = BigInt(reqRaw);
+    if (pool <= 0n || req <= 0n) return '';
+    const tenths = (req * 1000n) / pool;
+    if (tenths === 0n) return '<0.1% of pool';
+    const whole = tenths / 10n, frac = tenths % 10n;
+    return `${whole}${frac ? `.${frac}` : ''}% of pool`;
+  };
+  const addrLink = addr => `<a class="addr" href="#/u/${e(addr)}" title="${e(addr)}">${e(walletShort(addr))}</a>`;
+  const share = !signal ? poolShare(p.requestedAmount, d.convictionParameters?.poolBalanceRaw) : '';
+  const supportText = formatAmount(p.stakedTokens, d.tokens?.support).text;
+  const supporters = Number.isInteger(d.supporterCount) ? ` · ${d.supporterCount} ${d.supporterCount === 1 ? 'supporter' : 'supporters'}` : '';
+  const showBeneficiary = !signal && nonZeroAddress(p.beneficiary);
+  const showSubmitter = nonZeroAddress(p.submitter) && (!showBeneficiary || p.submitter.toLowerCase() !== p.beneficiary.toLowerCase());
+  const rows = [
+    ...(matter.id !== undefined ? [['Proposal', e(`#${matter.id} · ${signal ? 'Signaling' : 'Funding'}`)]] : []),
+    ...(!signal ? [['Requested', e(requested) + (share ? ` <span class="proposal-share">(${e(share)})</span>` : '')]] : []),
+    ...(showBeneficiary ? [['Beneficiary', addrLink(p.beneficiary)]] : []),
+    ...(showSubmitter ? [['Submitter', addrLink(p.submitter)]] : []),
+    ['Support', e(supportText + supporters)],
+    ...(!signal && state === 'Active' && d.display?.outcome === 'wontPass' && wholeAmount(d.display?.extraSupportNeeded) && BigInt(d.display.extraSupportNeeded) > 0n
+      ? [['More support needed', e(formatAmount(d.display.extraSupportNeeded, d.tokens?.support).text)]] : []),
+    ...(!signal && state === 'Active' && wholeAmount(d.convictionParameters?.poolBalanceRaw)
+      ? [['Common pool', e(formatAmount(d.convictionParameters.poolBalanceRaw, d.tokens?.pool).text)]] : []),
+    ...(matter.rawRef ? [['Reference', e(matter.rawRef)]] : []),
+  ];
+  const terms = `<dl class="support-rows proposal-terms">${rows.map(([k, v]) => `<div><dt>${e(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>`;
   const note = matter.waiting ? 'Waiting for the proposer to respond.' : matter.open ? 'Keepers rule on whether the proposal stands.' : matter.outcome;
   // Who challenged comes only from the Agreement challenge record. A missing or malformed address is said, never guessed.
   const who = matter.challenger === undefined ? '' : validAddress(matter.challenger) ? `<p data-challenger>Challenged by <span class="case-party-address" title="${e(matter.challenger)}">${e(walletShort(matter.challenger))}</span>.</p>` : '<p data-challenger="unknown">Who challenged it could not be read.</p>';
   const aside = note || matter.link ? `<div class="proposal-matter"><h3>${matter.waiting ? 'Challenge' : 'Dispute'}</h3>${who}${note ? `<p>${e(note)}</p>` : ''}${matter.link || ''}</div>` : '';
-  return `<section class="panel forum-status-card proposal-reading" aria-label="Status"><h2 class="proposal-state">${e(headline)}</h2>${figures}${meaning ? `<p class="proposal-meaning">${e(meaning)}</p>` : ''}${journeyRows(rows)}${aside}</section>`;
+  return `<section class="panel forum-status-card proposal-reading" aria-label="Status"><h2 class="proposal-state">${e(headline)}</h2>${figures}${meaning ? `<p class="proposal-meaning">${e(meaning)}</p>` : ''}${terms}${aside}</section>`;
 }
 
 
@@ -4912,7 +4940,7 @@ function showActionConfirmation(destination, description, hash, chainId, agentRe
     transaction.target = '_blank'; transaction.rel = 'noopener noreferrer';
   }
   notice.append(label, ' · ', transaction);
-  // One instruction, shown only after Honey verified the receipt. Honey does not tell BB.
+  // One instruction, shown only after Honey verified the receipt. Honey does not notify the sender.
   if (typeof agentRequest === 'string') {
     const back = document.createElement('span');
     back.className = 'request-return';
@@ -5259,7 +5287,7 @@ async function render({editedProposal} = {}) {
           // The name and bio are the account's own words, so they sit with the account and say so.
           const bio = main.querySelector('.identity-agents .profile-note:not(#agent-link-result)');
           if (displayName || bio) {
-            insertProfileAbout(main, displayName ? '<p class="identity-name-note">Display name chosen by this account. Names are not verified and not unique. The address above identifies the account.</p>' : '');
+            insertProfileAbout(main, displayName ? '<p class="identity-name-note">Self-chosen display name; the wallet address above identifies this account.</p>' : '');
             // The name already leads the page, so only the bio is repeated here.
             if (bio) { const words = community.profiles[address.toLowerCase()]?.bio; bio.classList.add('identity-bio'); bio.textContent = words || ''; bio.hidden = !words; main.querySelector('.identity-about').append(bio); }
           }

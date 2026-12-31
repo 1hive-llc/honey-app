@@ -126,11 +126,14 @@
 
 .agent-scopes,.agent-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:8px }
 .agent-link-editor { padding:12px 20px; border-top:1px solid var(--line) }
-.agent-link-editor summary { cursor:pointer; font-weight:600 }
-.agent-link-editor form { display:grid; gap:10px; margin-top:12px; max-width:34rem }
-.agent-link-editor label { display:block }
-.agent-link-editor input:not([type=checkbox]),.agent-link-editor textarea,.agent-link-editor select { display:block; width:100%; max-width:100% }
-.agent-link-editor fieldset { display:flex; flex-wrap:wrap; gap:10px; border:1px solid var(--line); border-radius:8px }
+.agent-link-editor > summary { display:flex; width:100%; min-height:36px; font-weight:600; color:var(--ink) }
+.agent-link-editor form { display:grid; gap:12px; margin-top:12px; max-width:34rem }
+.agent-link-editor label { display:grid; gap:5px; font-size:13px; color:var(--muted) }
+.agent-link-editor input:not([type=checkbox]),.agent-link-editor textarea,.agent-link-editor select { display:block; width:100%; max-width:100%; min-height:40px; padding:8px 10px; border:1px solid var(--line-strong); border-radius:8px; background:var(--bg); color:var(--ink); font:inherit }
+.agent-link-editor fieldset { display:flex; flex-wrap:wrap; gap:8px; margin:0; padding:0; border:0 }
+.agent-link-editor fieldset legend { margin-bottom:6px; font-size:13px; color:var(--muted) }
+.agent-link-editor fieldset label { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border:1px solid var(--line); border-radius:8px; background:var(--raised); color:var(--ink); font-size:13px; cursor:pointer }
+.agent-link-editor fieldset label:has(input:checked) { border-color:var(--line-strong); background:var(--raised-2) }
 #agent-token-panel { margin:16px 20px; padding:16px; border:1px solid var(--line-strong); border-radius:12px; background:var(--raised); overflow-wrap:anywhere }
 #agent-token-panel[hidden] { display:none }
 #agent-token-panel code { display:block; margin:8px 0; user-select:all }
@@ -464,10 +467,8 @@ body:has(.community-surface) .ambient { display:none; }
 .identity-can, .identity-saved { color: var(--muted); font-size: 14px; line-height: 1.5; }
 .identity-saved { color: var(--ink); font-weight: 550; }
 .identity-edit { max-width: 560px; border: 1px solid var(--line); border-radius: 10px; background: var(--raised); }
-.identity-edit summary { display: flex; align-items: center; min-height: 44px; padding: 0 14px; font-weight: 550; cursor: pointer; }
-.identity-edit summary::before { content: "▸"; margin-right: 8px; color: var(--muted); }
-.identity-edit[open] summary::before { content: "▾"; }
-.identity-edit summary::-webkit-details-marker { display: none; }
+.identity-edit summary { display: flex; align-items: center; width: 100%; min-height: 44px; padding: 0 14px; font-weight: 550; cursor: pointer; }
+.identity-edit summary:hover { background: var(--hover); }
 .identity-edit form { display: grid; gap: 12px; padding: 4px 14px 14px; }
 .identity-edit label { display: grid; gap: 6px; font-size: 13px; font-weight: 550; }
 .identity-edit input, .identity-edit textarea { width: 100%; min-height: 44px; font: inherit; font-weight: 400; }
