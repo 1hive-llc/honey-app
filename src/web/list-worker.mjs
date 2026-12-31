@@ -4,11 +4,11 @@ import { tsImport } from 'tsx/esm/api';
 const { query, liveDependencies, QueryFailure } = await tsImport('./queries.ts', import.meta.url);
 const profile = workerData;
 const deps = liveDependencies(profile, {cacheDisplayMetadata:true});
-const freshDeps = liveDependencies(profile);
-const displayOps = new Set(['list','decisions','decision','detail','keeper','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox']);
+const freshDeps = liveDependencies(profile, {batchRpc:true});
+const displayOps = new Set(['list','decisions','decision','detail','keeper','keeper-cases','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','appeal','settlement','action-deposit','decision-account','case-actions','jury','evidence']);
 const displayBlockTtlMs = 12_000;
 function isCacheableDisplay(request) {
-  if (request.op === 'list') return true;
+  if (request.op === 'list' || request.op === 'identity') return true;
   if ((request.op === 'decisions' || request.op === 'decision' || request.op === 'detail') && !request.account) return true;
   if (request.op === 'keeper' && !request.account && !request.reopen) return true;
   return false;

@@ -192,11 +192,11 @@ async function api(path, body, statusTarget) {
     }
     const request = authorizeWrite(path,target).then(() => performApi(path,body));
     pendingWrites.set(target,{key,request});
-    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); return result; } finally { pendingWrites.delete(target); }
+    try { const result = await request; recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); authorIdentityCache.clear(); return result; } finally { pendingWrites.delete(target); }
   }
   if (body) {
     const result = await performApi(path, body);
-    if (path.startsWith('auth/') || path === 'signing-receipt') { recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); }
+    if (path.startsWith('auth/') || path === 'signing-receipt') { recentFeed.clear(); feedPagesRead.clear(); feedCache.clear(); authorIdentityCache.clear(); }
     return result;
   }
   const key = `${network}:${path}`;
@@ -205,11 +205,14 @@ async function api(path, body, statusTarget) {
   inFlightReads.set(key, request);
   try { return await request; } finally { if (inFlightReads.get(key) === request) inFlightReads.delete(key); }
 }
-const performApi = async (path, body, includeWalletBalance, requestGuard) => {
+const performApi = async (path, body, includeWalletBalance, requestGuard, existingBinding = null) => {
   const previewGeneration = walletGeneration;
   let previewBinding = null;
+  const trackLoading = Boolean(body && (path.startsWith('preview/') || path === 'signing-plan' || path === 'signing-check'));
+  if (trackLoading) setLoadingState(true);
+  try {
   if (body && path.startsWith("preview/") && network === "deployment") {
-    previewBinding = await signingBindingFor(path, body);
+    previewBinding = existingBinding ?? await signingBindingFor(path, body);
     if (!signingAllowed && !(identityFinalizeOnly && path === 'preview/identity' && body?.action === 'finalize' && isHoneyDevFinalizeBinding(previewBinding))) {
       throw Error('On-chain wallet actions are unavailable for this deployment.');
     }
@@ -219,6 +222,11 @@ const performApi = async (path, body, includeWalletBalance, requestGuard) => {
       }
     }
   }
+  const compareBalance = Boolean(previewBinding && (includeWalletBalance ?? Boolean(document.querySelector('#wallet-account.has-balance'))));
+  const candidateSender = body && (body.account || body.from);
+  const prefetchedBalance = compareBalance && typeof candidateSender === 'string' && /^0x[0-9a-f]{40}$/i.test(candidateSender)
+    ? api('wallet-balance?account=' + encodeURIComponent(candidateSender)).catch(() => null)
+    : null;
   const fetchResponse = async () => {
     if (requestGuard) await requestGuard();
     return fetch("/api/" + path, {
@@ -244,9 +252,9 @@ const performApi = async (path, body, includeWalletBalance, requestGuard) => {
   }
   if (!validResponseSource(path, network, data)) throw Error("Unexpected data source.");
   if (previewBinding && data.tx) {
-    const compareBalance = includeWalletBalance ?? Boolean(document.querySelector('#wallet-account.has-balance'));
     if (compareBalance) {
-      const balance = await api('wallet-balance?account=' + encodeURIComponent(data.tx.from));
+      const reused = prefetchedBalance && candidateSender.toLowerCase() === data.tx.from.toLowerCase() ? await prefetchedBalance : null;
+      const balance = reused ?? await api('wallet-balance?account=' + encodeURIComponent(data.tx.from));
       if (previewGeneration !== walletGeneration) throw Error(STALE_REFUSAL);
       data.walletBalance = {balanceRaw:balance.balanceRaw,token:balance.token};
       const shown = formatAmount(balance.balanceRaw,balance.token);
@@ -254,10 +262,13 @@ const performApi = async (path, body, includeWalletBalance, requestGuard) => {
     }
     Object.defineProperty(data.tx, "_signingContext", { value: {
       generation:previewGeneration, binding:previewBinding, response:data,
-      refresh:(includeBalance = compareBalance) => performApi(path,body,includeBalance,requestGuard)
+      refresh:(includeBalance = compareBalance, freshBinding = null) => performApi(path,body,includeBalance,requestGuard,freshBinding)
     } });
   }
   return data;
+  } finally {
+    if (trackLoading) setLoadingState(false);
+  }
 };
 const walletStatus = document.querySelector("#wallet-status");
 const walletButton = document.querySelector("#wallet-connect");
@@ -433,7 +444,7 @@ function walletHeader() {
   drawWallets();
   // Unsent Wiki text belongs to one connected, signed-in account on one network: forget all of it when that changes or ends.
   const identity = `${network}|${walletConnected ? account.toLowerCase() : ''}|${sessionAccount?.toLowerCase() || ''}`;
-  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); feedCache.clear(); }
+  if (identity !== wikiIdentity) { wikiIdentity = identity; forgetWikiDrafts(); inFlightReads.clear(); feedCache.clear(); authorIdentityCache.clear(); }
   walletButton.hidden = !(communityWrites || signingAllowed) || walletConnected;
   const signedIn = walletConnected && sessionAccount?.toLowerCase() === account.toLowerCase();
   const subject = {author:account};
@@ -1331,6 +1342,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
     if (target.dataset.sourceId === 'identity-result' && activeSigningPanel === target && target.classList.contains('signing-panel-closed') && (failed || box.dataset.complete !== undefined)) signingIndicator.textContent = failed ? 'Review action' : 'View confirmation';
     const shown = journeyFlow ? journeyCopy(message, failed) : message;
     if (state.textContent !== shown) state.textContent = shown;
+    state.classList.toggle('is-busy', !failed && Boolean(shown) && /^(?:Checking|Waiting for network)/.test(shown));
     footer.hidden = failed || /complete/.test(message);
     const label = target.querySelector('.signing-panel-heading span');
     if (label && !journeyFlow) label.textContent = failed ? 'Needs attention' : /complete/.test(message) ? 'Done' : /wallet/.test(message) ? 'Confirm in your wallet' : 'Review';
@@ -1392,7 +1404,7 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         const [balance, observedTerms, refreshed] = await Promise.all([
           walletBalance ? api('wallet-balance?account=' + encodeURIComponent(tx.from)) : null,
           observation ? api(observation.path) : null,
-          context.refresh(false).then(value => ({value}),error => ({error}))
+          context.refresh(false, binding).then(value => ({value}),error => ({error}))
         ]);
         if (balance) {
           if (!box.isConnected || previewGeneration !== walletGeneration) throw Error(STALE_REFUSAL);
@@ -1438,8 +1450,12 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         if (!tx.intent) throw Error('Could not verify this action. Review it again.');
         const prechecked = await context.prechecked;
         context.prechecked = undefined;
-        const fresh = prechecked && prechecked.simulation?.blockHash === latest.tx?.simulation?.blockHash ? prechecked : await api('signing-check', { from: tx.from, intent: tx.intent, ...(tx.fundingIntent ? { fundingIntent: tx.fundingIntent } : {}) });
-        const plan = context.plan ? await api('signing-plan',context.plan) : fresh;
+        const needCheck = !(prechecked && prechecked.simulation?.blockHash === latest.tx?.simulation?.blockHash);
+        const [fresh, checkedPlan] = await Promise.all([
+          needCheck ? api('signing-check', { from: tx.from, intent: tx.intent, ...(tx.fundingIntent ? { fundingIntent: tx.fundingIntent } : {}) }) : prechecked,
+          context.plan ? api('signing-plan', context.plan) : null,
+        ]);
+        const plan = checkedPlan || fresh;
         if ((tx.batch || context.plan) && JSON.stringify(plan.calls) !== JSON.stringify(tx.calls)) throw Error('The remaining transactions changed. Review the steps again.');
         if (!fresh.tx || fresh.tx.chainId !== tx.chainId || fresh.tx.from.toLowerCase() !== tx.from.toLowerCase() || fresh.tx.to.toLowerCase() !== tx.to.toLowerCase() || fresh.tx.data.toLowerCase() !== tx.data.toLowerCase() || fresh.tx.value !== tx.value) throw Error(STALE_REFUSAL);
         const observed = await provider.request({ method: 'eth_getBlockByNumber', params: ['0x' + BigInt(fresh.simulation.blockNumber).toString(16), false] });
@@ -2190,7 +2206,7 @@ function wireNewProposal(postId, request, editedProposal) {
         input.link = draft.url;
         if (turn !== revision || !form.isConnected || account !== actor) return;
       }
-      if (!completedSteps.length && !request) output.textContent = 'Checking the Agreement and collateral…';
+      if (!completedSteps.length && !request) setStatusPending(output, 'Checking the Agreement and collateral…');
       const prepared = await next?.preview;
       if (request && prepared?.error) throw prepared.error;
       const result = (request ? prepared?.value : prepared) ?? await prepare(input);
@@ -2596,7 +2612,7 @@ function wireGovernance(id) {
       loadSummary();
     } else { form.querySelector('[data-connect]').hidden = walletConnected; noteLine.textContent = walletConnected ? 'Your support could not be read. Reload to try again.' : ''; }
     form.addEventListener("submit", async ev => {
-      ev.preventDefault(); const version = ++revision; const actor = account; output.textContent = "Checking details…";
+      ev.preventDefault(); const version = ++revision; const actor = account; setStatusPending(output, "Checking details…");
       try {
         if (!walletConnected) throw Error("Connect your wallet to continue.");
         const selected = parse(number.value); if (selected === null || current === undefined || maximum === undefined || selected > maximum || (moveSource ? selected === 0n : selected === current)) throw Error('Enter a different support amount within your available balance.');
@@ -4574,8 +4590,12 @@ function registerPosts(posts) {
 }
 
 const feedCache = new Map();
+const authorIdentityCache = new Map();
 const FEED_CACHE_TTL_MS = 30_000;
 const feedCacheKey = (page, sort) => `${network}:${page}:${sort}:${sessionAccount || ''}:${walletConnected ? account : ''}`;
+function setStatusPending(el, text) {
+  el.innerHTML = `<span class="loading-indicator" role="status"><span class="loading-spinner" aria-hidden="true"></span><span>${e(text)}</span></span>`;
+}
 function rememberFeedCache(key, model) {
   if (model.unavailable) return;
   feedCache.delete(key);
@@ -4599,8 +4619,11 @@ async function runBounded(items, limit, fn) {
   await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
   return results;
 }
+let loadingOps = 0;
 function setLoadingState(busy) {
-  document.body.classList.toggle('is-loading', Boolean(busy));
+  if (busy) loadingOps++;
+  else loadingOps = Math.max(0, loadingOps - 1);
+  document.body.classList.toggle('is-loading', loadingOps > 0);
 }
 
 async function disputesPage() {
@@ -4731,6 +4754,11 @@ async function loadForumFeed(page, sort, forSearch, onForumReady) {
   const byPostId = new Map([...observations].filter(([,item]) => item.postId).map(([href,item]) => [item.postId,href]));
   const matched = new Set();
   const forumRows = forum?.rows || [];
+  for (const post of forumRows) {
+    if (!post.agent && post.author && post.authorName && !names.has(post.author)) {
+      names.set(post.author, Promise.resolve({ author: post.author, authorName: post.authorName }));
+    }
+  }
   const matchedPosts = await runBounded(forumRows, 3, async post => {
     const href = governanceRoute(post) || byPostId.get(post.id) || forumIdHref(post.id);
     const observed = observations.get(href);
@@ -4772,6 +4800,7 @@ function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page
     if (updating && pill) pill.lastElementChild.textContent = updatingLabel || 'Refreshing feed…';
     else if (updating) existingFeed.insertAdjacentHTML('afterbegin', updatingHtml);
     else if (pill) pill.remove();
+    if (!updating) void showAuthorIdentities(main, api, authorIdentityCache);
     return;
   }
   const prevY = preserveScroll ? window.scrollY : 0;
@@ -4780,7 +4809,7 @@ function showForumFeed({posts, weights, hasNext, unavailable}, {type, sort, page
   ${untyped ? `<p class="note">${untyped === 1 ? 'One proposal is hidden because its type is unknown.' : `${untyped} proposals are hidden because their types are unknown.`} <a href="${feedHref('all', sort, page)}">Show all posts</a></p>` : ''}
   ${page > 1 || hasNext ? `<nav class="feed-pages" aria-label="Feed pages">${page > 1 ? `<a href="${feedHref(type,sort,page - 1)}">Previous</a>` : ''}${hasNext ? `<a href="${feedHref(type,sort,page + 1)}">Next</a>` : ''}</nav>` : ''}`;
   wireForumVotes(main, api);
-  const identities = showAuthorIdentities(main, api);
+  const identities = updating ? null : showAuthorIdentities(main, api, authorIdentityCache);
   // Back to this feed entry: the post that was at the top returns to where it was, and focus to the link that was followed.
   const feed = main.querySelector('.forum-feed'), entry = feedEntry(), place = feedPlaces.get(entry), hash = location.hash;
   feedReading = {entry, hash, feed};
@@ -5450,7 +5479,7 @@ async function render({editedProposal, quiet = false} = {}) {
     }
     if (route === '#/account/support') {
       const html = await mySupport();
-      if (turn === generation) { main.innerHTML = html; void showAuthorIdentities(main, api); }
+      if (turn === generation) { main.innerHTML = html; void showAuthorIdentities(main, api, authorIdentityCache); }
       return;
     }
     const activityMatch = location.hash.match(/^#\/activity(?:\/(0x[0-9a-fA-F]{40}))?$/);
@@ -5468,7 +5497,7 @@ async function render({editedProposal, quiet = false} = {}) {
         main.innerHTML = html;
         wireKeeperPage();
         wireForumVotes(main, api);
-        void showAuthorIdentities(main, api);
+        void showAuthorIdentities(main, api, authorIdentityCache);
         if (route.endsWith('#keeper-standing')) document.querySelector('#keeper-standing')?.scrollIntoView({block:'start'});
       }
       return;
@@ -5513,7 +5542,7 @@ async function render({editedProposal, quiet = false} = {}) {
     main.dataset.itemRoute = itemRoute;
     main.innerHTML = typeof view === 'string' ? view : view.html;
     if (view.data || main.querySelector('[data-review-cancel]')) wireForumPost(main, view.data, api, e, render, {actor:forumActor(), audience:network});
-    else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api);
+    else if (main.querySelector('.forum-item')) void showAuthorIdentities(main, api, authorIdentityCache);
     if (request) wireRequestAction(request);
     else if (decision) wireDecision(id);
     else if (match[1] === 'proposal') {
@@ -5527,8 +5556,8 @@ async function render({editedProposal, quiet = false} = {}) {
       if (request) showUnavailableRequest(request, displayError(err));
     }
   } finally {
+    setLoadingState(false);
     if (turn === generation) {
-      setLoadingState(false);
       scheduleFreshnessCheck(turn);
       if (route === location.hash && requestConfirmation?.destination === route) {
         const { notice } = requestConfirmation;
@@ -5620,7 +5649,7 @@ document.addEventListener('pointerdown', event => {
   if (walletMenu.open && !walletMenu.contains(event.target)) walletMenu.open = false;
   if (!document.querySelector('#wallet-control').contains(event.target)) walletConnectError.hidden = true;
 });
-const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api), loadPosts:searchFeed});
+const updateShell = initShell({e, actor:forumActor, markAuthors:root => showAuthorIdentities(root, api, authorIdentityCache), loadPosts:searchFeed});
 window.addEventListener('pagehide', () => {
   requestConfirmation = undefined;
   main.querySelector('.request-confirmation')?.remove();
