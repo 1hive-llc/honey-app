@@ -4,41 +4,228 @@ import { observeForumThreads } from './forum-threads.js';
 import { proxyClient, PublicRequests } from './public-requests.js';
 import { VotePolicy } from '@1hive/honey-sdk/web/vote-policy';
 import { indexStatus } from '@1hive/honey-sdk/web/subgraph';
-import { intentRefusal, validateIntent } from '@1hive/honey-sdk/intents';
+import { buildIntent, intentRefusal, validateIntent } from '@1hive/honey-sdk/intents';
+import { verifyDeployment } from '@1hive/honey-sdk/deployments';
+import { checkReader } from '@1hive/honey-sdk/check-reader';
 import { checkWebIntent, checkWebPreview, checkWebReceipt, proposalConfig, proposalCreationPreview, type DeploymentBinding } from '@1hive/honey-sdk/web/shared-policy';
 import { intentFor } from './preview-intent.js';
-import { createServer, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
-import { readFileSync } from 'node:fs';
+import { createServer, request as httpRequest, type IncomingMessage, type OutgoingHttpHeaders, type ServerResponse } from 'node:http';
+import { lstatSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { checkFundingPlan } from '@1hive/honey-sdk/web/funding-plan';
 import { erc20Abi } from '@1hive/honey-sdk/abis/erc20';
-import { getAddress, stringToHex } from 'viem';
+import { createPublicClient, custom, decodeEventLog, getAddress, parseAbi, stringToHex, type Address } from 'viem';
 import { join } from 'node:path';
 import { Sessions, AuthRateLimit } from './sessions.js';
 import { ContentStore, StoreCapacity, dataDirectory } from './content-store.js';
 import { AgentLinks, LinkError, linkScopes } from './agent-links.js';
 import { FixtureStandingSource, ChainStandingSource, StandingUnavailable, fixtureAccounts, type StandingSource } from './standing.js';
-import { ContentWrites, WriteRateLimit } from './content-writes.js';
+import { ContentWrites, WriteRateLimit, type Writer } from './content-writes.js';
 import { pageSize, indexedStates, QueryFailure, validAddress, validId, type Area, type IndexedState, type Kind, type Profile } from './profile.js';
 import { detectLikelySecret } from '@1hive/honey-sdk/onehive/policy';
 import { publicEvidenceReference } from '@1hive/honey-sdk/web/public-reference';
 import type { Query } from './queries.js';
-import { buildJoin, buildStandingChallenge, createWikiFixture, participants } from './wiki-fixture.js';
+import { buildJoin, buildStandingChallenge, createWikiFixture, participants, type TopicId } from './wiki-fixture.js';
 import { buildAttest, buildLinkAgent, buildChallengeLink, createSocialFixture } from './social-fixture.js';
 import { FORUM_TEXT_LIMIT } from './limits.js';
 import { walletConnectAssets, walletConnectCsp, walletConnectPath } from './walletconnect-assets.js';
 
 // A JSON string can use six bytes per UTF-16 code unit, plus the other fields.
 const forumBodyBytes = 6 * FORUM_TEXT_LIMIT + 16 * 1024;
+// Fork: agent drafts and proposal publication stay off; other human community writes only touch the private store.
+const forkBlockedWrites = new Set(['/api/write/draft', '/api/write/publish-draft', '/api/write/proposal-post']);
+// Optional private dev origin (unset on public deployments).
+const honeyDevOrigin = process.env.HONEY_DEV_PUBLIC_ORIGIN || '';
+const identityFinalizeAbi = parseAbi([
+  'function latestApplicationOf(address) view returns (uint256)',
+  'function isVerified(address) view returns (bool)',
+  'function applications(uint256) view returns (address account, address applicant, bytes32 evidenceHash, uint64 submittedAt, uint64 challengeDeadline, uint8 status, address challenger, address defender, uint64 responseDeadline, bytes32 challengeEvidenceHash, bytes32 responseEvidenceHash, uint256 disputeId)',
+  'event ApplicationFinalized(uint256 indexed applicationId, address indexed account)',
+  'event ApplicationRejected(uint256 indexed applicationId, address indexed account)',
+]);
+
+function validSimSocket(permitDir: string): string | undefined {
+  const sock = join(permitDir, 'sim.sock');
+  try {
+    const st = lstatSync(sock);
+    if (!st.isSymbolicLink() && st.isSocket() && (st.mode & 0o077) === 0) return sock;
+  } catch { /* missing or invalid private sim socket fails closed */ }
+  return undefined;
+}
+
+function postUnixRpc(socketPath: string, body: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const req = httpRequest({
+      socketPath, path: '/', method: 'POST', timeout: 15000,
+      headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) },
+    }, res => {
+      if (res.statusCode !== 200) { res.resume(); return reject(new Error(`sim socket HTTP ${res.statusCode}`)); }
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      res.on('data', (c: Buffer) => { bytes += c.length; if (bytes > 2_000_000) req.destroy(new Error('sim response too large')); else chunks.push(c); });
+      res.on('end', () => {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (parsed?.error) reject(new Error(String(parsed.error.message ?? parsed.error.code ?? 'sim error')));
+          else resolve(parsed?.result);
+        } catch (e) { reject(e); }
+      });
+    });
+    req.on('timeout', () => req.destroy(new Error('sim socket timeout')));
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+function simClientFor(client: DeploymentBinding['client'], permitDir: string): DeploymentBinding['client'] {
+  return createPublicClient({
+    transport: custom({
+      async request({ method, params }) {
+        if (method === 'eth_simulateV1') {
+          const sock = validSimSocket(permitDir);
+          if (!sock) throw new HttpError('simulation');
+          return postUnixRpc(sock, JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }));
+        }
+        return client.request({ method, params } as never);
+      },
+    }),
+  });
+}
+
+async function checkForkIdentityFinalize(binding: DeploymentBinding, session: Address, id: string, permitDir: string) {
+  const { client, deployment } = binding;
+  const registry = deployment.contracts.IdentityRegistry?.address;
+  if (deployment.label !== 'test-dao-fork' || deployment.chainId !== 31337 || !registry) throw new HttpError('wallet-actions-disabled');
+  if (!validSimSocket(permitDir)) throw new HttpError('simulation');
+  const intent = { kind: 'identity.finalize' as const, id };
+  validateIntent(intent);
+  const built = buildIntent(intent, { identityManager: registry });
+  const reader = checkReader(simClientFor(client, permitDir), deployment);
+  const block = await client.getBlock({ blockTag: 'latest' });
+  if (!block.hash || block.number === null) throw new HttpError('unavailable');
+  if (await verifyDeployment(deployment, registry, block.number, reader) !== 'IdentityRegistry') throw new HttpError('simulation');
+  const code = await reader.getCode(registry, block.number);
+  if (!code || code === '0x') throw new HttpError('simulation');
+  await reader.checkIdentityBindings(block.number);
+  const appId = BigInt(id);
+  if (appId <= 0n) throw new HttpError('identity-not-ready');
+  const [latestId, app, isVerified] = await Promise.all([
+    client.readContract({ address: registry, abi: identityFinalizeAbi, functionName: 'latestApplicationOf', args: [session], blockNumber: block.number }),
+    client.readContract({ address: registry, abi: identityFinalizeAbi, functionName: 'applications', args: [appId], blockNumber: block.number }),
+    client.readContract({ address: registry, abi: identityFinalizeAbi, functionName: 'isVerified', args: [session], blockNumber: block.number }),
+  ]);
+  if (latestId !== appId || app[0].toLowerCase() !== session.toLowerCase() || Number(app[5]) !== 1 || block.timestamp < app[4] || isVerified) {
+    throw new HttpError('identity-not-ready');
+  }
+  const sim = await reader.simulate({ from: session, to: registry, data: built.data, value: 0n }, block.number, built.intent);
+  if (!sim || sim.success !== true || typeof sim.gas !== 'bigint' || sim.gas <= 0n || sim.gas > 3_000_000n ||
+      sim.effects?.before !== 1n || sim.effects?.after !== 3n) throw new HttpError('simulation');
+  const finalHash = await reader.getBlockHash(block.number);
+  if (!finalHash || finalHash.toLowerCase() !== block.hash.toLowerCase()) throw new HttpError('simulation');
+  return {
+    deployment: deployment.label, from: session, to: registry, data: built.data, value: '0' as const,
+    intent, contract: 'IdentityRegistry', method: built.method,
+    simulation: { blockNumber: block.number.toString(), blockHash: block.hash, gas: sim.gas.toString(), status: 'success' as const },
+  };
+}
+
+async function checkForkIdentityFinalizeReceipt(binding: DeploymentBinding, session: Address, intent: { kind: 'identity.finalize'; id: string }, hash: `0x${string}`) {
+  const result = await checkWebReceipt(binding, session, intent, hash, undefined, false);
+  if (result.status !== 'success') throw new HttpError('simulation');
+  const registry = binding.deployment.contracts.IdentityRegistry?.address;
+  if (!registry) throw new HttpError('simulation');
+  const receipt = await binding.client.getTransactionReceipt({ hash });
+  const appId = BigInt(intent.id);
+  if (receipt.status !== 'success' || receipt.blockNumber !== BigInt(result.blockNumber)) throw new HttpError('simulation');
+  let finalized = false;
+  let rejected = false;
+  for (const log of receipt.logs) {
+    if (log.address.toLowerCase() !== registry.toLowerCase() || !log.topics.length) continue;
+    try {
+      const event = decodeEventLog({ abi: identityFinalizeAbi, data: log.data, topics: [...log.topics] as [`0x${string}`, ...`0x${string}`[]] });
+      if (event.eventName === 'ApplicationFinalized' && event.args.applicationId === appId && event.args.account.toLowerCase() === session.toLowerCase()) finalized = true;
+      if (event.eventName === 'ApplicationRejected' && event.args.applicationId === appId) rejected = true;
+    } catch { /* ignore unrelated logs */ }
+  }
+  if (!finalized || rejected) throw new HttpError('simulation');
+  const [app, isVerified] = await Promise.all([
+    binding.client.readContract({ address: registry, abi: identityFinalizeAbi, functionName: 'applications', args: [appId], blockNumber: receipt.blockNumber }),
+    binding.client.readContract({ address: registry, abi: identityFinalizeAbi, functionName: 'isVerified', args: [session], blockNumber: receipt.blockNumber }),
+  ]);
+  if (app[0].toLowerCase() !== session.toLowerCase() || Number(app[5]) !== 3 || !isVerified) throw new HttpError('simulation');
+  return result;
+}
+
+function validPermitDir(dir: string | undefined): string | undefined {
+  if (!dir) return undefined;
+  try {
+    const st = lstatSync(dir);
+    if (!st.isSymbolicLink() && st.isDirectory() && (st.mode & 0o777) === 0o700) return dir;
+  } catch { /* missing or unreadable permit dir keeps capability off */ }
+  return undefined;
+}
+
+// signal: on a signing-check result the SDK's `calls` is collateral-sequence metadata (check-transaction.js:102-123: the
+// remaining steps, head === this checked transaction, tail === the funded action), not a wallet batch authorization. Returns the
+// permit input for exactly the current checked transaction; `calls` is dropped only when that structure is confirmed. Anything
+// else keeps `calls`, so the unchanged writer refuses it. Later steps get no permit here: each needs its own signing-check.
+export function currentStepPermitInput(checked: { from: string; to: string; data: string; value: '0'; intent?: unknown; fundingIntent?: unknown; calls?: unknown }, chainId: number) {
+  const tx = { chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value };
+  const { calls } = checked;
+  if (calls === undefined) return { tx };
+  const kind = (i: unknown) => (i && typeof i === 'object' && typeof (i as { kind?: unknown }).kind === 'string' ? (i as { kind: string }).kind : undefined);
+  const steps = Array.isArray(calls) && calls.length > 0 && calls.every(c => c && typeof c === 'object' && kind(c.intent) && typeof c.to === 'string' && typeof c.data === 'string')
+    ? calls as { intent: unknown; to: string; data: string }[] : undefined;
+  const funded = kind(checked.fundingIntent ?? checked.intent);
+  const head = steps?.[0];
+  const sequenceHead = steps !== undefined && head !== undefined && funded !== undefined
+    && checked.value === '0'
+    && typeof checked.to === 'string' && typeof checked.data === 'string'
+    && head.to.toLowerCase() === checked.to.toLowerCase() && head.data.toLowerCase() === checked.data.toLowerCase()
+    && kind(head.intent) === kind(checked.intent)
+    && (checked.fundingIntent !== undefined) === (steps.length > 1)
+    && steps.findIndex(c => kind(c.intent) === funded) === steps.length - 1;
+  return sequenceHead ? { tx } : { tx, calls };
+}
+
+function writeFinalizePermit(permitDir: string, binding: DeploymentBinding, checked: Awaited<ReturnType<typeof checkForkIdentityFinalize>>) {
+  const dir = validPermitDir(permitDir);
+  const checkpoint = binding.deployment.checkpoint;
+  if (!dir || !checkpoint) throw new HttpError('wallet-actions-disabled');
+  const pinBlock = String(checkpoint.blockNumber);
+  const pinHash = checkpoint.blockHash.toLowerCase();
+  const account = checked.from.toLowerCase();
+  const registry = checked.to.toLowerCase();
+  const calldata = checked.data.toLowerCase();
+  const key = createHash('sha256')
+    .update(`v1|identity.finalize|test-dao-fork|31337|${pinBlock}|${pinHash}|${account}|${registry}|${calldata}`)
+    .digest('hex');
+  const issuedAtMs = Date.now();
+  const payload = JSON.stringify({
+    v: 1, scope: 'identity.finalize', profile: 'test-dao-fork', chainId: 31337,
+    checkpoint: { blockNumber: Number(checkpoint.blockNumber), blockHash: pinHash },
+    account, applicationId: checked.intent.id, registry, calldata,
+    issuedAtMs, expiresAtMs: issuedAtMs + 60_000,
+  });
+  const tmp = join(dir, `.tmp-${randomUUID()}`);
+  const target = join(dir, `permit-${key}.json`);
+  try {
+    writeFileSync(tmp, payload, { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, target);
+  } catch {
+    try { unlinkSync(tmp); } catch { /* ignore cleanup error */ }
+    throw new HttpError('unavailable');
+  }
+}
 const longForumWrites = new Set(['/api/write/post', '/api/write/reply', '/api/write/edit-post', '/api/write/draft', '/api/write/proposal-post']);
 
-const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/walletconnect.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
+const appFiles = new Map(['/limits.json', '/forum-shell.js', '/forum-shell.css', '/theme.js', '/empty-state.js', '/index.html', '/app.js', '/governance-amount.js', '/app.css', '/detail.css', '/dispute.css', '/case-brief.js', '/surface.css', '/wiki.css', '/wiki.js', '/social.css', '/social-prototype.css', '/social.js', '/community-forum.js', '/community-wiki.js', '/wiki-render.js', '/display-error.js', '/safe-markdown.js', '/identity.js', '/case-signing.js', '/signing-ledger.js', '/confirmation.js', '/session-controls.js', '/wallet.js', '/walletconnect.js', '/fonts/inter-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'].map(path =>
   [path, readFileSync(new URL('./app' + path, import.meta.url))]));
 appFiles.set('/amount.js', readFileSync(new URL(import.meta.resolve('@1hive/honey-sdk/format-amount'))));
 const llmsTemplate = readFileSync(new URL('./llms.txt', import.meta.url), 'utf8');
-const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/walletconnect.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
+const appMedia: Record<string, string> = { '/limits.json': 'application/json', '/forum-shell.js': 'text/javascript', '/forum-shell.css': 'text/css', '/theme.js': 'text/javascript', '/empty-state.js': 'text/javascript', '/index.html': 'text/html', '/app.js': 'text/javascript', '/governance-amount.js': 'text/javascript', '/amount.js': 'text/javascript', '/app.css': 'text/css', '/detail.css': 'text/css', '/dispute.css': 'text/css', '/case-brief.js': 'text/javascript', '/surface.css': 'text/css', '/wiki.css': 'text/css', '/wiki.js': 'text/javascript', '/social.css': 'text/css', '/social-prototype.css': 'text/css', '/social.js': 'text/javascript', '/community-forum.js': 'text/javascript', '/community-wiki.js': 'text/javascript', '/wiki-render.js': 'text/javascript', '/display-error.js': 'text/javascript', '/safe-markdown.js': 'text/javascript', '/identity.js': 'text/javascript', '/case-signing.js': 'text/javascript', '/signing-ledger.js': 'text/javascript', '/confirmation.js': 'text/javascript', '/session-controls.js': 'text/javascript', '/wallet.js': 'text/javascript', '/walletconnect.js': 'text/javascript', '/fonts/inter-latin-wght-normal.woff2': 'font/woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2': 'font/woff2' };
 // Serve the browser-safe Keccak modules used to validate EIP-55 request accounts.
 const hashModule = new URL(import.meta.resolve('@noble/hashes/sha3'));
 const hashLicense = readFileSync(new URL('../LICENSE', hashModule), 'utf8');
@@ -79,7 +266,7 @@ const errors = {
   'unavailable': [502, 'Could not load this information. Try again.'],
   'wrong-chain': [502, 'The app reached a different network. Check your network and try again.'],
   'support-balance': [422, 'Your wallet holds less than the support amount. Enter a smaller amount.'],
-  'simulation': [422, 'This action could not go through. Check your balance and the action details, then try again.'],
+  'simulation': [422, 'This action could not go through. Review the action details, then reload the page to check the current state.'],
   'cancellation-not-ready': [422, 'This proposal could not be cancelled. Check that it is still open and you are using the wallet that submitted it.'],
   'execution-not-ready': [422, 'This proposal cannot be executed on the selected local network.'],
   'case-action-not-ready': [422, 'This Disputes action is not available for the current case.'],
@@ -183,8 +370,8 @@ const retrieve = z.strictObject({ account:address, amount:hnyAmount });
 const convictionExecute = z.strictObject({id, account:address});
 const decisionExecute = z.strictObject({ id, account:address, executionScript:z.string().regex(/^0x(?:[a-fA-F0-9]{2}){1,1500}$/) });
 const decision = z.strictObject({ id, account: address, supports: z.boolean(), principal: address.optional() });
-const keeperAction = z.strictObject({ ...allowanceSnapshot, blockHash: allowanceSnapshot.blockHash.transform(hash => hash as `0x${string}` | undefined), action: z.enum(['collect', 'apply-waiting']) });
-const caseAction = z.strictObject({id, account:address, blockHash:z.string().regex(/^0x[a-fA-F0-9]{64}$/).optional(), action:z.enum(['open-appeal','close-appeal','settle-rewards','deliver-ruling','resolve'])});
+const keeperAction = z.strictObject({ ...allowanceSnapshot, blockHash: allowanceSnapshot.blockHash.transform(hash => hash as `0x${string}` | undefined), action: z.enum(['collect', 'apply-waiting', 'reopen-staking']) });
+const caseAction = z.strictObject({id, account:address, blockHash:z.string().regex(/^0x[a-fA-F0-9]{64}$/).optional(), action:z.enum(['open-appeal','close-appeal','settle-rewards','deliver-ruling','resolve','pass-phase','draw','start-voting'])});
 const challengeApproval = z.strictObject({ ...allowanceSnapshot, kind, id, offerHny: hnyAmount, context: z.string().trim().min(1).max(500).refine(s => Buffer.byteLength(s, 'utf8') <= 1024 && detectLikelySecret(s).length === 0) });
 const challenge = z.strictObject({ ...allowanceSnapshot, kind, id, offerHny: hnyAmount,
   context: z.string().trim().min(1).max(500).refine(s => Buffer.byteLength(s, 'utf8') <= 1024 && detectLikelySecret(s).length === 0)
@@ -226,10 +413,85 @@ async function preview(req: IncomingMessage, path: string): Promise<Query> {
     if (path === '/api/preview/decision-vote') return { op: 'decision-preview', input: decision.parse(body) };
     if (path === '/api/preview/stake-allowance') return { op: 'stake-allowance', input: allowance.parse(body) };
     if (path === '/api/preview/stake') return { op: 'stake-preview', input: stake.parse(body) };
-    if (path === '/api/preview/keeper-action') { const input = keeperAction.parse(body); return input.action === 'collect' ? { op: 'keeper-collect-preview', input } : { op: 'keeper-queue-preview', input }; }
+    if (path === '/api/preview/keeper-action') { const input = keeperAction.parse(body); return input.action === 'collect' ? { op: 'keeper-collect-preview', input } : input.action === 'reopen-staking' ? { op: 'keeper-reopen-preview', input } : { op: 'keeper-queue-preview', input }; }
     return path === '/api/preview/jury' ? { op: 'jury-preview', input: ballot.parse(body) } : { op: 'preview', input: simulation.parse(body) };
   }
   catch { throw new HttpError('invalid'); }
+}
+
+// enroll: the private fork may sign only the member's own enrollment sequence (approve exact shortfall or clear, deposit exact
+// shortfall, approve the registry for exact bond, apply). Everything else identity-related keeps its existing route and refusals.
+type EnrollStep = { action: 'approve' | 'deposit' | 'approve-manager' | 'apply'; amount?: string; fundingAmount?: string };
+function identityEnrollStep(intent: unknown, funding: unknown, batch: boolean): EnrollStep | undefined {
+  const i = (intent && typeof intent === 'object' ? intent : {}) as { kind?: unknown; amount?: unknown; funding?: unknown };
+  if (!(i.kind === 'identity.deposit' || i.kind === 'identity.approveManager' || i.kind === 'identity.apply' || (i.kind === 'token.approve' && i.funding === 'identity.deposit'))) return undefined;
+  if (batch) throw new HttpError('wallet-actions-disabled');
+  if (i.kind === 'token.approve') {
+    const f = (funding && typeof funding === 'object' ? funding : {}) as { kind?: unknown; amount?: unknown };
+    if (f.kind !== 'identity.deposit' || Object.keys(f).length !== 2) throw new HttpError('wallet-actions-disabled');
+    return { action: 'approve', amount: String(i.amount), fundingAmount: String(f.amount) };
+  }
+  if (funding !== undefined) throw new HttpError('wallet-actions-disabled');
+  return i.kind === 'identity.apply' ? { action: 'apply' } : { action: i.kind === 'identity.deposit' ? 'deposit' : 'approve-manager', amount: String(i.amount) };
+}
+function identityEnrollPreview(input: { action?: unknown; amount?: unknown; fundingAmount?: unknown }): EnrollStep | undefined {
+  if (input.action !== 'approve' && input.action !== 'deposit' && input.action !== 'approve-manager' && input.action !== 'apply') return undefined;
+  if (input.action === 'approve' && input.fundingAmount === undefined) throw new HttpError('wallet-actions-disabled');
+  return { action: input.action, ...(input.amount !== undefined && { amount: String(input.amount) }), ...(input.fundingAmount !== undefined && { fundingAmount: String(input.fundingAmount) }) };
+}
+// A fresh SDK identity-flow quote for the session account (never a client value). Fresh members only; a missing or foreign
+// bond-manager surface (quote managerAllowance null) fails closed.
+async function checkEnrollQuote(run: (q: Query, signal: AbortSignal) => Promise<unknown>, account: string, step: EnrollStep) {
+  const quote = await run({ op: 'identity-flow', input: { account: getAddress(account) } } as Query, AbortSignal.timeout(15000)) as Record<string, unknown>;
+  const n = (v: unknown) => typeof v === 'string' && /^\d{1,78}$/.test(v) ? BigInt(v) : undefined;
+  const bond = n(quote.applicationBond), available = n(quote.available), balance = n(quote.balance), allowance = n(quote.allowance), manager = n(quote.managerAllowance);
+  if (typeof quote.account !== 'string' || quote.account.toLowerCase() !== account.toLowerCase() || quote.verified !== false || quote.application !== null ||
+    bond === undefined || bond <= 0n || available === undefined || balance === undefined || allowance === undefined || manager === undefined) throw new HttpError('identity-not-ready');
+  const shortfall = bond > available ? bond - available : 0n;
+  const amount = step.amount === undefined ? undefined : BigInt(step.amount);
+  // A partial nonzero allowance must be cleared to 0 first (no direct partial -> full change; clearing only removes permission).
+  // Only a zero allowance may be raised, only to the exact shortfall, and only when the member's balance can fund that deposit now.
+  const ok = step.action === 'approve' ? shortfall > 0n && allowance < shortfall && step.fundingAmount !== undefined && BigInt(step.fundingAmount) === shortfall &&
+      (allowance === 0n ? amount === shortfall && balance >= shortfall : amount === 0n)
+    : step.action === 'deposit' ? shortfall > 0n && balance >= shortfall && allowance >= shortfall && amount === shortfall
+    : step.action === 'approve-manager' ? shortfall === 0n && manager < bond && amount === bond
+    : shortfall === 0n && manager >= bond && amount === undefined;
+  if (!ok) throw new HttpError('identity-not-ready');
+}
+
+// Private previews act only as the authenticated private member: the request's single sender field (account or from)
+// must be that member. Beneficiary, member, principal or other targets never stand in; a missing or ambiguous sender fails closed.
+function privatePreviewActor(input: unknown, member: string): `0x${string}` {
+  const i = (input && typeof input === 'object' ? input : {}) as { account?: unknown; from?: unknown };
+  const senders = [i.account, i.from].filter(v => v !== undefined);
+  if (senders.length !== 1 || typeof senders[0] !== 'string' || senders[0].toLowerCase() !== member.toLowerCase()) throw new HttpError('forbidden');
+  return member as `0x${string}`;
+}
+// Detect phase-2 and malformed passPhase requests, including nested shapes. Only the exact private single-writer form may proceed.
+function reopenCapability(value: unknown, depth = 0): boolean {
+  if (!value || typeof value !== 'object' || depth > 8) return false;
+  const o = value as Record<string, unknown>;
+  if (o.kind === 'court.passPhase' && o.phase !== '0' && o.phase !== '1') return true;
+  return Object.values(o).some(v => reopenCapability(v, depth + 1));
+}
+// keeper-open-api: the only reopen body a signing path may ever accept. Exact own keys; string phase '2'; no fundingIntent,
+// walletBatch, application, batch or extra intent fields. signing-receipt additionally requires its (already validated) hash.
+function exactReopenSigning(body: Record<string, unknown>, receipt: boolean): boolean {
+  if (Object.keys(body).sort().join(',') !== (receipt ? 'from,hash,intent' : 'from,intent')) return false;
+  if (typeof body.from !== 'string' || (receipt && typeof body.hash !== 'string')) return false;
+  const intent = body.intent;
+  if (!intent || typeof intent !== 'object' || Array.isArray(intent)) return false;
+  const i = intent as Record<string, unknown>;
+  return Object.keys(i).sort().join(',') === 'kind,phase' && i.kind === 'court.passPhase' && i.phase === '2';
+}
+// Fresh reopen-staking quote through the normal query runner. Any failure or
+// any result other than the reviewed 2 -> 0 court step for this account refuses the signing-check.
+async function checkReopenQuote(run: (q: Query, signal: AbortSignal) => Promise<unknown>, account: string, expectedChainId: number) {
+  let quote: Record<string, any>;
+  try { quote = await run({ op: 'keeper-reopen-preview', input: { account: getAddress(account), action: 'reopen-staking' } } as Query, AbortSignal.timeout(15000)) as Record<string, any>; }
+  catch { throw new HttpError('wallet-actions-disabled'); }
+  if (!quote || quote.submitted !== false || quote.intent?.kind !== 'court.passPhase' || quote.intent?.phase !== '2' || quote.phase?.from !== '2' || quote.phase?.to !== '0' ||
+      typeof quote.tx?.from !== 'string' || quote.tx.from.toLowerCase() !== account.toLowerCase() || quote.tx?.chainId !== expectedChainId) throw new HttpError('wallet-actions-disabled');
 }
 
 function readRoute(url: URL, p: Profile): Query {
@@ -359,6 +621,7 @@ export type AppDeployment = {
   run: Runner;
   verifiedBinding?: DeploymentBinding;
   verify?: () => Promise<DeploymentBinding>;
+  reverify?: boolean;
   metrics?: RpcMetrics;
   available?: () => boolean;
   routes?: ReadonlyMap<string, AppRoute>;
@@ -369,6 +632,10 @@ type AppOptions = {
   standing?: StandingSource;
   accounts?: Readonly<Record<string, keyof typeof participants>>;
   fixtureWrites?: boolean;
+  /** Private governance mode, off unless the trusted runtime integration supplies the exact isolated test-dao-fork pins. */
+  privateMode?: { sourceCheckpoint: { blockNumber: bigint; blockHash: string }; forkCheckpoint: { blockNumber: bigint; blockHash: string };
+    /** Trusted runtime pin of the jury-draw randomness source. Absent: jury draw steps stay refused. Never taken from a request. */
+    drawRng?: { address: `0x${string}`; codeHash: `0x${string}` } };
   fixtureTime?: number;
 };
 
@@ -389,6 +656,9 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
     if (configured.protocol !== 'https:' || configured.username || configured.password || configured.pathname !== '/' || configured.search || configured.hash || configured.origin !== process.env.HONEY_APP_PUBLIC_ORIGIN) throw new Error('HONEY_APP_PUBLIC_ORIGIN must be an HTTPS origin.');
     publicOrigin = configured.origin;
   }
+  const finalizePermitDir: string | undefined = undefined;
+  const identityFinalizeReady = false;
+  const walletTxPermitDir: string | undefined = undefined;
   const limit = (name: string, fallback: number) => {
     const value = process.env[name];
     if (value === undefined) return fallback;
@@ -413,6 +683,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
   const chainStanding = isolated && registry ? (options?.standing ?? new ChainStandingSource(isolated.profile.rpcUrl, getAddress(registry), isolated.profile.chainId, isolated.metrics?.count)) : undefined;
   const chainStore = isolated && registry ? new ContentStore(join(options?.dataDir ?? dataDirectory(), `chain-${isolated.profile.chainId}-${registry.toLowerCase()}`), 'empty', publicOrigin ? 16 * 1024 * 1024 : undefined) : undefined;
   const votePolicy = new VotePolicy(chainStanding ?? standing);
+  // A transient standing read leaves verification unknown (null): public content stays readable; writes still fail closed.
+  const unlessStandingUnavailable = async <T>(read: () => Promise<T>): Promise<T | null> => {
+    try { return await read(); } catch (e) { if (e instanceof StandingUnavailable) return null; throw e; }
+  };
   const chainLinks = chainStore && chainStanding ? new AgentLinks(chainStore, chainStanding) : undefined;
   const chainWrites = chainStore && chainLinks && chainStanding ? new ContentWrites(chainStore, chainLinks, chainStanding, {}) : undefined;
   const wiki = createWikiFixture();
@@ -437,6 +711,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (url.origin !== origin) throw new HttpError('forbidden');
       if (req.method !== 'GET' && req.method !== 'POST') throw new HttpError('method');
       if (req.method === 'GET' && (headers['transfer-encoding'] || Number(headers['content-length'] || 0) !== 0)) throw new HttpError('invalid');
+      if (target.startsWith('/ui/') && (req.method !== 'GET' || target !== url.pathname)) throw new HttpError('invalid');
       const path = url.pathname === '/' ? '/index.html' : url.pathname;
       if (path === '/llms.txt') {
         if (req.method !== 'GET' || url.search) throw new HttpError('invalid');
@@ -492,13 +767,65 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       const binding = activeBinding;
       const checkpoint = binding?.deployment.checkpoint;
       const verified = Boolean(binding && checkpoint);
-      const canSign = verified && (binding?.deployment.label === 'test-dao' || binding?.deployment.label === 'local-fork');
+      const standardSign = verified && (binding?.deployment.label === 'test-dao' || binding?.deployment.label === 'local-fork');
       const verificationPaused = Boolean(isolated?.verify && !verified);
       if (verificationPaused && req.method === 'POST') throw new HttpError('verification-paused');
       const fixtureWritesEnabled = !isolated && options?.fixtureWrites === true;
       if (req.method === 'POST' && /^\/api\/(?:auth\/|write\/|links(?:\/|$))/.test(path) &&
           !verified && !fixtureWritesEnabled) throw new HttpError('writes-disabled');
-      if (req.method === 'POST' && path.startsWith('/api/signing-') && !canSign) {
+      // A verified test DAO fork keeps the human SIWE and private community routes. Agent links stay off (their EIP-712
+      // domain has no chain or origin): no bearer tokens or link routes. Signing, previews and other POSTs stay refused.
+      const forkBinding = binding?.deployment.label === 'test-dao-fork';
+      // Server-derived only: the verified test DAO fork on chain 31337, served from the configured Honey Dev origin.
+      const signedInParticipation = Boolean(forkBinding && verified && chainStore && publicOrigin === honeyDevOrigin &&
+        binding!.deployment.chainId === 31337 && isolated?.profile.chainId === 31337);
+      // Private mode: server-derived from the trusted runtime pins, the verified fork binding, this origin and this session's
+      // exact account. No client input names the mode, pins or account; any mismatch leaves the fork refused as before.
+      const privatePins = options?.privateMode;
+      const samePin = (a?: { blockNumber: bigint | number | string; blockHash: string }, b?: { blockNumber: bigint | number | string; blockHash: string }) =>
+        Boolean(a && b && /^0x[0-9a-fA-F]{64}$/.test(b.blockHash) && BigInt(a.blockNumber) === BigInt(b.blockNumber) && a.blockHash.toLowerCase() === b.blockHash.toLowerCase());
+      // POST needs the exact Origin. The read-only signing-binding and proposal-config metadata GETs may omit Origin (same-origin
+      // fetch); Host, Origin and Fetch Metadata were already enforced above, so a mismatched Origin or cross-site request never reaches here.
+      const privateRequest = req.method === 'POST' ? headers.origin === origin
+        : req.method === 'GET' && (path === '/api/signing-binding' || path === '/api/proposal-config') && !url.search && (headers.origin === undefined || headers.origin === origin);
+      const privateAccount = privatePins && signedInParticipation && isolated?.verify && privateRequest
+        ? chainAuth.account(headers.cookie) : undefined;
+      const privateFork = privateAccount && samePin(binding!.deployment.sourceCheckpoint, privatePins!.sourceCheckpoint) && samePin(checkpoint, privatePins!.forkCheckpoint)
+        ? { mode: 'private' as const, label: 'test-dao-fork' as const, chainId: 31337 as const, account: privateAccount, sourceCheckpoint: binding!.deployment.sourceCheckpoint!, forkCheckpoint: checkpoint!,
+            ...(privatePins!.drawRng ? { drawRng: { address: privatePins!.drawRng.address, codeHash: privatePins!.drawRng.codeHash } } : {}) }
+        : undefined;
+      const canSign = standardSign || Boolean(privateFork);
+      // chain-100 verified test-dao case.draw only, derived strictly from the server-verified binding (never client or env).
+      const publicTestDao = Boolean(
+        standardSign && !forkBinding && !privateFork &&
+        binding?.deployment.label === 'test-dao' &&
+        binding.deployment.chainId === 100 &&
+        isolated?.profile.chainId === 100 &&
+        isolated?.profile.verifiedTestDao
+      );
+      const publicCourtDraw = Boolean(
+        publicTestDao &&
+        binding?.publicCourt === 'web' &&
+        isolated?.profile.drawRng &&
+        isolated.profile.drawRngCodeHash
+      );
+      const policyBinding: DeploymentBinding | undefined = !binding ? undefined
+        : privateFork ? { client: binding.client, deployment: binding.deployment, privateFork }
+        : publicCourtDraw ? { client: binding.client, deployment: binding.deployment, publicCourt: 'web' as const }
+        : { client: binding.client, deployment: binding.deployment };
+      const identityFinalizeOnly = Boolean(identityFinalizeReady && signedInParticipation && !standardSign &&
+        validSimSocket(finalizePermitDir!) &&
+        binding!.deployment.sourceCheckpoint && binding!.deployment.contracts.IdentityRegistry?.address);
+      // Identity stays on its own finalize-only flow. enroll: the only private identity preview is the signed-in member's own
+      // enrollment sequence, and only when private governance, the owner-finalize runtime and the wallet.tx permit dir are all present.
+      const privateEnroll = Boolean(privateFork && identityFinalizeOnly && walletTxPermitDir);
+      const privateSigningPost = Boolean(privateFork) && req.method === 'POST' && (path !== '/api/preview/identity' || privateEnroll) &&
+        (path.startsWith('/api/preview/') || path === '/api/signing-check' || path === '/api/signing-receipt');
+      const identityFinalizePost = identityFinalizeOnly && req.method === 'POST' &&
+        (path === '/api/preview/identity' || path === '/api/signing-check' || path === '/api/signing-receipt');
+      if (forkBinding && (headers.authorization !== undefined || path.startsWith('/api/links') || (req.method === 'POST' &&
+          !path.startsWith('/api/auth/') && !(path.startsWith('/api/write/') && !forkBlockedWrites.has(path)) && !identityFinalizePost && !privateSigningPost))) throw new HttpError('wallet-actions-disabled');
+      if (req.method === 'POST' && path.startsWith('/api/signing-') && !canSign && !identityFinalizePost) {
         throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
       }
       const extra = isolated?.routes?.get(path);
@@ -511,7 +838,7 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (path === '/api/networks' && req.method === 'GET' && !url.search) {
         const selected = isolated ? 'deployment' : 'offline';
         send(res, 200, {
-          selected, ...(verificationPaused && { verificationPaused }), communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled),
+          selected, ...(verificationPaused && { verificationPaused }), communityWrites: Boolean(verified && chainStore || fixtureWritesEnabled), ...(binding?.deployment.label === 'test-dao-fork' && { agentLinks: false }), signedInParticipation, ...(identityFinalizeOnly && { identityFinalizeOnly: true }),
           networks: [{ id: selected, label: isolated ? 'Configured deployment' : 'Fixture', enabled: true }],
           ...(publicOrigin && { publicOrigin }),
           ...(walletConnectProjectId && { walletConnectProjectId }),
@@ -586,6 +913,13 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const header = headers.authorization;
         const bearer = header === undefined ? undefined : header.startsWith('Bearer ') ? header.slice(7) : '';
         const session = auth.account(headers.cookie);
+        // Ordinary discussion (posts, replies, own edits/deletes, own profile). With signedInParticipation a signed-in human
+        // needs no membership read, like a vote; agents, links to governance, wiki and moderation keep writes.writer.
+        const participant = async (scope: 'post' | 'reply' | 'profile', topic: TopicId | undefined): Promise<Writer> => {
+          if (!signedInParticipation || bearer !== undefined || !session) return writes!.writer(session, bearer, scope, topic);
+          writes!.limit(session);
+          return {human:session, author:session, agent:false};
+        };
         try {
           if (path === '/api/write/proposal-post' && chainStore && network === 'deployment') {
             if (!session || bearer !== undefined) throw new LinkError('Connect your wallet to save a proposal post.');
@@ -632,16 +966,16 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
               const parsed=(network==='offline' ? z.strictObject({...fields,topic}) : z.strictObject(fields)).safeParse(body);
               if(!parsed.success) throw new LinkError(`Enter a title and a valid HTTP or HTTPS URL without credentials or secrets. Optional text can be up to ${FORUM_TEXT_LIMIT} characters.`);
               const i=parsed.data, postTopic='topic' in i ? topic.parse(i.topic) : undefined;
-              send(res,200,writes!.post(await writes!.writer(session,bearer,'post',postTopic),postTopic,i.title,i.body,undefined,i.url));return;
+              send(res,200,writes!.post(await participant('post',postTopic),postTopic,i.title,i.body,undefined,i.url));return;
             }
             const i = threadInput();
-            send(res, 200, writes!.post(await writes!.writer(session, bearer, 'post', i.topic), i.topic, i.title, i.body)); return;
+            send(res, 200, writes!.post(await participant('post', i.topic), i.topic, i.title, i.body)); return;
           }
           if (path === '/api/write/reply') {
             const i = z.strictObject({ id: z.string().max(100), text: content(FORUM_TEXT_LIMIT), parent: z.string().max(100).nullable() }).parse(body);
             const post = store!.state.social.posts.find(p => p.id === i.id);
             if (!post) throw new LinkError('Post not found.');
-            send(res, 200, writes!.reply(await writes!.writer(session, bearer, 'reply', post.topic), i.id, i.text, i.parent)); return;
+            send(res, 200, writes!.reply(await participant('reply', post.topic), i.id, i.text, i.parent)); return;
           }
           if (path === '/api/write/edit-post' || path === '/api/write/delete-post' || path === '/api/write/link-post') {
             const i = path.endsWith('link-post')
@@ -649,7 +983,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
               : z.strictObject({id:z.string().uuid(), replyId:z.string().uuid().nullable(), baseRevision:z.number().int().positive(), ...(path.endsWith('edit-post') ? {text:content(FORUM_TEXT_LIMIT)} : {})}).parse(body);
             const post = store!.state.social.posts.find(p => p.id === i.id);
             if (!post) throw new LinkError('Post not found.');
-            const writer = await writes!.writer(session, bearer, 'replyId' in i && i.replyId ? 'reply' : 'post', post.topic);
+            const scope = 'replyId' in i && i.replyId ? 'reply' : 'post';
+            const writer = await ('kind' in i ? writes!.writer(session, bearer, scope, post.topic) : participant(scope, post.topic));
             if ('kind' in i) send(res, 200, writes!.linkPost(writer, i.id, i.kind, i.target));
             else send(res, 200, writes!.editPost(writer, i.id, i.replyId, 'text' in i && typeof i.text === 'string' ? i.text : null, i.baseRevision));
             return;
@@ -706,9 +1041,9 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           }
           if (path === '/api/write/profile') {
             const i = z.strictObject({ topic, displayName: content(80), bio: z.string().trim().max(1000).refine(x => !detectLikelySecret(x).length) }).parse(body);
-            send(res, 200, writes!.profile(await writes!.writer(session, bearer, 'profile', i.topic), i.displayName, i.bio)); return;
+            send(res, 200, writes!.profile(await participant('profile', i.topic), i.displayName, i.bio)); return;
           }
-        } catch (e) { if (e instanceof StoreCapacity || e instanceof WriteRateLimit || e instanceof HttpError) throw e; if (e instanceof StandingUnavailable) { send(res, 503, { error: { code: 'standing-unavailable', message: e.message } }); return; } if (e instanceof LinkError) { send(res, 403, { error: { code: 'write-refused', message: e.message } }); return; } throw new HttpError('invalid'); }
+        } catch (e) { if (e instanceof StoreCapacity || e instanceof WriteRateLimit || e instanceof HttpError) throw e; if (e instanceof StandingUnavailable) { send(res, 503, { error: { code: 'standing-unavailable', message: 'Membership can\'t be checked right now, so nothing was saved. Try again in a moment.' } }); return; } if (e instanceof LinkError) { send(res, 403, { error: { code: 'write-refused', message: e.message } }); return; } throw new HttpError('invalid'); }
         throw new HttpError('missing');
       }
       if (path === '/api/proposal-draft' && network === 'deployment' && chainStore && req.method === 'GET' && !url.search) {
@@ -726,7 +1061,9 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const keys=[...url.searchParams.keys()], address=url.searchParams.get('address');
         if (keys.length!==1 || keys[0]!=='address' || !address || !validAddress(address)) throw new HttpError('invalid');
         const who=address.toLowerCase(), account=auth.account(headers.cookie);
-        const publicLinks=chainLinks!.list().filter(link=>link.human.toLowerCase()===who);
+        // Owners manage every link they signed. Visitors see only active grants and the fields a grant row shows.
+        const ownerView=account?.toLowerCase()===who, nowSeconds=Date.now()/1000;
+        const publicLinks=chainLinks!.list().filter(link=>link.human.toLowerCase()===who).filter(link=>ownerView || (!link.revoked && link.expiry>nowSeconds)).map(link=>ownerView ? link : {human:link.human,agent:link.agent,scopes:link.scopes,expiry:link.expiry});
         const profiles=Object.fromEntries(Object.entries(chainStore.state.profiles).filter(([key])=>key===who || publicLinks.some(link=>key===`agent:${link.agent.toLowerCase()}`)));
         const posts=chainStore.state.social.posts.filter(p=>p.author.toLowerCase()===who && !p.deleted && !p.moderation?.hidden).slice(0,10).map(p=>({id:p.id,title:p.title,author:p.author,agent:!!p.agent}));
         send(res,200,{account:account ?? null,currentParticipant:account ?? null,moderator:isModerator(account),fixtureAccounts:{},links:publicLinks,profiles,posts}); return;
@@ -757,8 +1094,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         filtered.sort(url.searchParams.get('sort') === 'new' ? (a,b) => (b.createdAt ?? 0) - (a.createdAt ?? 0) :
           (a,b) => Number(!!b.pinned) - Number(!!a.pinned) || activity(b) - activity(a));
         const account = auth.account(headers.cookie);
-        const rows = await Promise.all((selected ? filtered : filtered.slice((page-1)*size,page*size)).map(async p => { const voteBreakdown = await votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic); return ({...p,
-          votes:voteBreakdown.score, voteBreakdown,
+        const rows = await Promise.all((selected ? filtered : filtered.slice((page-1)*size,page*size)).map(async p => { const voteBreakdown = await unlessStandingUnavailable(() => votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic)); return ({...p,
+          votes:voteBreakdown?.score ?? null, voteBreakdown,
           voteState:account && store!.state.votes[p.id]?.includes(account.toLowerCase()) ? 'up' : account && store!.state.downvotes?.[p.id]?.includes(account.toLowerCase()) ? 'down' : null,
           activityAt:activity(p), revision:p.revisions.length, replyCount:p.replies.length, replyHasNext:p.replies.length > replyPage*size,
           title:p.deleted ? 'Deleted post' : p.moderation?.hidden ? 'Hidden by moderator' : p.title,
@@ -768,11 +1105,11 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
           authorName: store!.state.profiles[(p.agent ? 'agent:' : '') + p.author.toLowerCase()]?.displayName ?? null,
           replies:selected ? p.replies.slice((replyPage-1)*size,replyPage*size).map(r => ({...r,authorName:store!.state.profiles[(r.agent ? 'agent:' : '') + r.author.toLowerCase()]?.displayName ?? null,text:r.deleted || r.hidden ? '' : r.text})) : []}); }));
         const topicCounts=Object.fromEntries(Object.keys(chainStore!.state.social.topics).map(topic=>[topic,chainStore!.state.social.posts.filter(p=>p.topic===topic && !p.deleted && !p.moderation?.hidden).length]));
-        send(res, 200, {rows, topics:chainStore!.state.social.topics, topicCounts, total:filtered.length, page, replyPage, hasNext:filtered.length > page*size, account:account ?? null, voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, moderator:isModerator(account)}); return;
+        send(res, 200, {rows, topics:chainStore!.state.social.topics, topicCounts, total:filtered.length, page, replyPage, hasNext:filtered.length > page*size, account:account ?? null, voteVerified:account ? await unlessStandingUnavailable(() => votePolicy.attested(account)) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, moderator:isModerator(account)}); return;
       }
       if (path.startsWith('/api/social')) {
         if ((network === 'offline' ? mode !== 'fixture' : !chainStore) || url.search) throw new HttpError('forbidden');
-        if (path === '/api/social' && req.method === 'GET') { const account = auth.account(headers.cookie); send(res, 200, { ...store!.state.social, posts: await Promise.all((network === 'offline' ? store!.state.social.posts : store!.state.social.posts.slice(0,20)).map(async p => { const breakdown = await votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic); return ({ ...p, votes:breakdown.score, voteBreakdown:breakdown, voteState:account && store!.state.votes[p.id]?.includes(account.toLowerCase()) ? 'up' : account && store!.state.downvotes?.[p.id]?.includes(account.toLowerCase()) ? 'down' : null, ...(network === 'offline' ? {} : { title:p.deleted ? 'Deleted post' : p.moderation?.hidden ? 'Hidden by moderator' : p.title, body:p.deleted || p.moderation?.hidden ? '' : p.body, revisions:p.deleted || p.moderation?.hidden ? [] : p.revisions, replies:p.replies.slice(0,20).map(r => ({...r,text:r.deleted || r.hidden ? '' : r.text})) }), voted: !!account && (store!.state.votes[p.id] || []).includes(account.toLowerCase()) }); })), voteVerified:account ? await votePolicy.attested(account) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, drafts: account ? store!.state.drafts.filter(d => d.human.toLowerCase() === account.toLowerCase()) : [], currentParticipant: account ? (network === 'offline' ? (accountNames[account.toLowerCase()] ?? account) : account) : null, account: account ?? null, moderator: isModerator(account), links: links!.list(), profiles: store!.state.profiles, fixtureAccounts: network === 'offline' ? accountNames : {} }); return; }
+        if (path === '/api/social' && req.method === 'GET') { const account = auth.account(headers.cookie); send(res, 200, { ...store!.state.social, posts: await Promise.all((network === 'offline' ? store!.state.social.posts : store!.state.social.posts.slice(0,20)).map(async p => { const breakdown = await unlessStandingUnavailable(() => votePolicy.score(store!.state.votes[p.id] || [], store!.state.downvotes?.[p.id] || [], p.topic)); return ({ ...p, votes:breakdown?.score ?? null, voteBreakdown:breakdown, voteState:account && store!.state.votes[p.id]?.includes(account.toLowerCase()) ? 'up' : account && store!.state.downvotes?.[p.id]?.includes(account.toLowerCase()) ? 'down' : null, ...(network === 'offline' ? {} : { title:p.deleted ? 'Deleted post' : p.moderation?.hidden ? 'Hidden by moderator' : p.title, body:p.deleted || p.moderation?.hidden ? '' : p.body, revisions:p.deleted || p.moderation?.hidden ? [] : p.revisions, replies:p.replies.slice(0,20).map(r => ({...r,text:r.deleted || r.hidden ? '' : r.text})) }), voted: !!account && (store!.state.votes[p.id] || []).includes(account.toLowerCase()) }); })), voteVerified:account ? await unlessStandingUnavailable(() => votePolicy.attested(account)) : null, voteWeights:{verified:votePolicy.verifiedWeight,other:votePolicy.otherWeight}, drafts: account ? store!.state.drafts.filter(d => d.human.toLowerCase() === account.toLowerCase()) : [], currentParticipant: account ? (network === 'offline' ? (accountNames[account.toLowerCase()] ?? account) : account) : null, account: account ?? null, moderator: isModerator(account), links: links!.list(), profiles: store!.state.profiles, fixtureAccounts: network === 'offline' ? accountNames : {} }); return; }
         if (network !== 'offline' || req.method !== 'POST' || headers.origin !== origin) throw new HttpError('forbidden');
         const body = await readBody(req);
         try {
@@ -822,7 +1159,14 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if ((path === '/api/signing-binding' || path === '/api/wallet-binding') && req.method === 'GET' && !url.search) {
         if (!binding || !checkpoint) throw new HttpError(verificationPaused ? 'verification-paused' : 'writes-disabled');
         if (path === '/api/signing-binding' && !canSign) throw new HttpError('wallet-actions-disabled');
-        send(res, 200, { allowed: true, chainId: selectedProfile.chainId, checkpoint: { blockNumber: Number(checkpoint.blockNumber), blockHash: checkpoint.blockHash } });
+        send(res, 200, {
+          allowed: true,
+          chainId: selectedProfile.chainId,
+          checkpoint: { blockNumber: Number(checkpoint.blockNumber), blockHash: checkpoint.blockHash },
+          ...(path === '/api/signing-binding' && publicTestDao && { testDao: true }),
+          ...(path === '/api/signing-binding' && publicCourtDraw && { capabilities: ['jury.draw', 'court.passPhase', 'case.startVoting', 'keeper.reopen'] }),
+          ...(path === '/api/wallet-binding' && identityFinalizeOnly && { capabilities: ['identity.finalize'] }),
+        });
         return;
       }
       if (path === '/api/signing-plan' && req.method === 'POST' && !url.search) {
@@ -830,22 +1174,67 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const body = z.strictObject({from:address,intent:z.unknown(),fundingIntent:z.unknown().optional(),application:z.unknown().optional()}).safeParse(await readBody(req));
         if (!body.success) throw new HttpError('invalid');
         const {from,intent,fundingIntent,application} = body.data;
+        if (reopenCapability(body.data)) throw new HttpError('wallet-actions-disabled');
         const checked = await checkFundingPlan(binding.client,binding.deployment,from,intent,fundingIntent,application);
         send(res,200,checked);
         return;
       }
       if ((path === '/api/signing-check' || path === '/api/signing-receipt') && req.method === 'POST' && !url.search) {
-        if (headers.origin !== origin || !binding || !canSign) throw new HttpError('forbidden');
+        if (headers.origin !== origin || !binding || (!canSign && !identityFinalizeOnly)) throw new HttpError('forbidden');
         const body = z.strictObject({ from: address, intent: z.unknown(), fundingIntent: z.unknown().optional(), ...(path === '/api/signing-receipt' ? { walletBatch:z.literal(true).optional(), hash: z.string().regex(/^0x[0-9a-fA-F]{64}$/) } : {}) }).parse(await readBody(req));
+        if (privateFork && body.from.toLowerCase() !== privateFork.account.toLowerCase()) throw new HttpError('forbidden');
+        if (reopenCapability(body)) {
+          const allowPrivateReopen = Boolean(privateFork && privateFork.drawRng && verified && !standardSign && selectedProfile.chainId === 31337 &&
+            chainAuth.account(headers.cookie)?.toLowerCase() === privateFork.account.toLowerCase() &&
+            body.from.toLowerCase() === privateFork.account.toLowerCase());
+          if ((!allowPrivateReopen && !publicCourtDraw) || !exactReopenSigning(body, path === '/api/signing-receipt')) throw new HttpError('wallet-actions-disabled');
+          // Signing-check only: a fresh quote (pinned RNG, court step exactly 2 -> 0, matching account and chain).
+          // Receipts are not re-quoted: the phase has already changed once the reviewed transaction is mined.
+          if (path === '/api/signing-check') await checkReopenQuote(selectedRunner, body.from, selectedProfile.chainId);
+        }
+        const identityIntent = Boolean(body.intent && typeof body.intent === 'object' && String((body.intent as { kind?: unknown }).kind).startsWith('identity.'));
         try { validateIntent(body.intent); if (body.fundingIntent !== undefined) validateIntent(body.fundingIntent); }
         catch { send(res, 400, { error: { code: 'invalid-intent', message: intentRefusal } }); return; }
+        // On non-private deployments, court.passPhase, case.draw and case.startVoting require the server-verified chain-100 publicCourtDraw binding.
+        if (!privateFork) {
+          const kind = (body.intent as { kind?: unknown }).kind;
+          if (path === '/api/signing-check' && (kind === 'court.passPhase' || kind === 'case.draw' || kind === 'case.startVoting') && !publicCourtDraw) throw new HttpError('wallet-actions-disabled');
+        }
+        if (privateFork && identityIntent && !identityFinalizeOnly) throw new HttpError('wallet-actions-disabled');
+        const enroll = privateFork ? identityEnrollStep(body.intent, body.fundingIntent, 'walletBatch' in body && body.walletBatch === true) : undefined;
+        if (enroll && !privateEnroll) throw new HttpError('wallet-actions-disabled');
+        if (!standardSign && (!privateFork || (identityIntent && !enroll))) {
+          if (body.fundingIntent !== undefined || ('walletBatch' in body && body.walletBatch === true) || body.intent.kind !== 'identity.finalize') {
+            throw new HttpError('wallet-actions-disabled');
+          }
+          const session = auth.account(headers.cookie);
+          if (!session) throw new HttpError('auth-required');
+          if (body.from.toLowerCase() !== session.toLowerCase()) throw new HttpError('forbidden');
+          if (path === '/api/signing-check') {
+            const checked = await checkForkIdentityFinalize(binding, session, body.intent.id, finalizePermitDir!);
+            writeFinalizePermit(finalizePermitDir!, binding, checked);
+            send(res, 200, { deployment: checked.deployment, tx: { chainId: selectedProfile.chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value }, simulation: checked.simulation });
+          } else {
+            const result = await checkForkIdentityFinalizeReceipt(binding, session, { kind: body.intent.kind, id: body.intent.id }, (body as typeof body & { hash: `0x${string}` }).hash);
+            if (result.status === 'success' && /^\d+$/.test(result.blockNumber)) indexFloor = indexFloor > BigInt(result.blockNumber) ? indexFloor : BigInt(result.blockNumber);
+            send(res, 200, result);
+          }
+          return;
+        }
         if (path === '/api/signing-check') {
-          const checked = await checkWebIntent(binding, body.from, body.intent, body.fundingIntent);
+          // enroll: a direct signing-check is held to the same fresh trusted quote as the preview (receipts are not).
+          if (enroll) await checkEnrollQuote(selectedRunner, privateFork!.account, enroll);
+          const checked = await checkWebIntent(policyBinding!, body.from, body.intent, body.fundingIntent);
+          if (walletTxPermitDir && privateFork) {
+            throw new HttpError('wallet-actions-disabled');
+          }
           send(res, 200, { deployment: checked.deployment, tx: { chainId: selectedProfile.chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value }, simulation: checked.simulation, ...(checked.calls ? {calls:checked.calls} : {}) });
         } else {
           const result = await checkWebReceipt(binding, body.from, body.intent, (body as typeof body & { hash: `0x${string}` }).hash, body.fundingIntent, body.walletBatch === true);
-          if (result.status === 'success' && /^\d+$/.test(result.blockNumber)) indexFloor = indexFloor > BigInt(result.blockNumber) ? indexFloor : BigInt(result.blockNumber);
-          if (result.proposalId && chainStore && writes) {
+          // a divergent result is a verified direct step transaction whose single pinned event advanced a
+          // different eligible period or phase; its block is final for indexing, while only 'success' publishes drafts.
+          if ((result.status === 'success' || result.status === 'divergent') && /^\d+$/.test(result.blockNumber)) indexFloor = indexFloor > BigInt(result.blockNumber) ? indexFloor : BigInt(result.blockNumber);
+          if (result.status === 'success' && result.proposalId && chainStore && writes) {
             const intent = body.intent; validateIntent(intent);
             if (intent.kind === 'conviction.addProposal' || intent.kind === 'conviction.addSignalingProposal') {
               const drafts = chainStore.state.proposalDrafts ?? [];
@@ -867,10 +1256,11 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         if (!binding || !canSign) throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
         const input = z.strictObject({id, account:address}).safeParse(await readBody(req));
         if (!input.success) throw new HttpError('invalid');
-        const {id:proposalId, account} = input.data;
+        const {id:proposalId} = input.data;
+        const account = privateFork ? privatePreviewActor(input.data, privateFork.account) : input.data.account;
         if (BigInt(proposalId) === 1n) throw new HttpError('cancellation-not-ready');
         const intent = {kind:'conviction.cancel', proposalId};
-        const checked = await checkWebIntent(binding, account, intent).catch(() => {
+        const checked = await checkWebIntent(policyBinding!, account, intent).catch(() => {
           throw new HttpError('cancellation-not-ready');
         });
         const {from, to, data, value, deployment, contract, simulation} = checked;
@@ -884,7 +1274,8 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         if (!input.success) { send(res, 400, {error:{code:'invalid',message:'Enter a title (1–160 characters), an off-chain link, a nonnegative amount with at most 18 decimals, and valid wallet addresses.'}}); return; }
         try { const link = new URL(input.data.link); if (!['https:', 'http:', 'ipfs:'].includes(link.protocol)) throw new Error(); }
         catch { send(res, 400, {error:{code:'invalid',message:'Enter a valid HTTP, HTTPS or IPFS off-chain link.'}}); return; }
-        const result = await proposalCreationPreview(binding, input.data).catch((error: unknown) => {
+        if (privateFork) privatePreviewActor(input.data, privateFork.account);
+        const result = await proposalCreationPreview(policyBinding!, input.data).catch((error: unknown) => {
           // SDK errors can carry RPC URLs, request bodies and user text. Only log known diagnostics.
           const diagnostic = error instanceof Error && /^Agreement collateral simulation failed at [A-Za-z.]+\.$/.test(error.message)
             ? error.message : error instanceof Error && /^[A-Za-z]+Error$/.test(error.name) ? error.name : 'Deployment or chain read failed';
@@ -903,9 +1294,43 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
       if (req.method === 'POST') {
         if (headers.origin !== origin) throw new HttpError('forbidden');
         if (!['/api/preview/decision-execute', '/api/preview/conviction-execute', '/api/preview/case-action', '/api/preview/identity', '/api/preview/proposal', '/api/preview/jury', '/api/preview/stake', '/api/preview/keeper-action', '/api/preview/stake-allowance', '/api/preview/decision-vote', '/api/preview/conviction-stake', '/api/preview/conviction-withdraw', '/api/preview/retrieve', '/api/preview/settle', '/api/preview/challenge-approval', '/api/preview/challenge', '/api/preview/evidence', '/api/preview/escalation', '/api/preview/escalation-approval'].includes(path) || url.search) throw new HttpError('missing');
-        if (isolated && !canSign) throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
+        if (isolated && !canSign && !(identityFinalizeOnly && path === '/api/preview/identity')) throw new HttpError(verified ? 'wallet-actions-disabled' : 'writes-disabled');
         q = await preview(req, path);
-      } else { q = readRoute(url, selectedProfile); if(indexFloor>0n) q={...q,indexFloor:String(indexFloor)}; }
+        if (privateFork) privatePreviewActor('input' in q ? q.input : undefined, privateFork.account);
+        if (q.op === 'case-action-preview' && !privateFork) {
+          if ((q.input.action === 'pass-phase' || q.input.action === 'draw' || q.input.action === 'start-voting') && !publicCourtDraw) throw new HttpError('case-action-not-ready');
+        }
+        if (q.op === 'keeper-reopen-preview') {
+          const allowPrivateReopen = Boolean(privateFork?.drawRng && selectedProfile.chainId === 31337 && verified && q.input.account.toLowerCase() === privateFork.account.toLowerCase());
+          if (!allowPrivateReopen && !publicCourtDraw) throw new HttpError('wallet-actions-disabled');
+        }
+        const enrollPreview = privateEnroll && path === '/api/preview/identity' && q.op === 'identity-flow' ? identityEnrollPreview(q.input) : undefined;
+        if (enrollPreview) await checkEnrollQuote(selectedRunner, privateFork!.account, enrollPreview);
+        else if (identityFinalizeOnly && path === '/api/preview/identity') {
+          if (q.op !== 'identity-flow' || q.input.action !== 'finalize' || !q.input.id) throw new HttpError('wallet-actions-disabled');
+          const session = auth.account(headers.cookie);
+          if (!session) throw new HttpError('auth-required');
+          if (q.input.account.toLowerCase() !== session.toLowerCase()) throw new HttpError('forbidden');
+          const checked = await checkForkIdentityFinalize(binding!, session, q.input.id, finalizePermitDir!);
+          send(res, 200, {
+            mode: 'profile', chainId: selectedProfile.chainId, deployment: checked.deployment, simulation: 'success', submitted: false,
+            tx: {
+              chainId: selectedProfile.chainId, from: checked.from, to: checked.to, data: checked.data, value: checked.value,
+              intent: checked.intent, deployment: checked.deployment, contract: checked.contract, method: checked.method,
+              simulation: checked.simulation, display: { action: 'identity finalize', amounts: [] },
+            },
+          });
+          return;
+        }
+      } else { q = readRoute(url, selectedProfile); if(indexFloor>0n) q={...q,indexFloor:String(indexFloor)};
+        // Optional reopen-staking discovery on verified public court bindings or validated private fork sessions.
+        if (q.op === 'keeper' && q.account && publicCourtDraw) {
+          q = { ...q, reopen: true };
+        } else if (q.op === 'keeper' && q.account && privatePins?.drawRng && signedInParticipation && isolated?.verify && verified && selectedProfile.chainId === 31337 &&
+            samePin(binding!.deployment.sourceCheckpoint, privatePins.sourceCheckpoint) && samePin(checkpoint, privatePins.forkCheckpoint)) {
+          const session = chainAuth.account(headers.cookie);
+          if (session && q.account.toLowerCase() === session.toLowerCase()) q = { ...q, reopen: true };
+        } }
       if (!acquired) {
         if (active >= maxActive || (clients.get(client) ?? 0) >= maxClientActive) throw new HttpError('busy');
         acquired = client;
@@ -933,12 +1358,13 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         } else data = await selectedRunner(q, controller.signal);
         if (network === 'deployment' && data && typeof data === 'object' && 'tx' in data && (data as { tx?: unknown }).tx) {
           if (!binding || !canSign) throw new QueryFailure('simulation');
-          const sender = 'input' in q && 'account' in q.input ? q.input.account
+          const sender = privateFork ? privatePreviewActor('input' in q ? q.input : undefined, privateFork.account)
+            : 'input' in q && 'account' in q.input ? q.input.account
             : 'input' in q && 'from' in q.input ? q.input.from : undefined;
           if (!sender) throw new QueryFailure('simulation');
           try {
             const { intent, fundingIntent } = intentFor(q, data);
-            data = await checkWebPreview(binding, sender, intent, data as Parameters<typeof checkWebPreview>[3], fundingIntent);
+            data = await checkWebPreview(policyBinding!, sender, intent, data as Parameters<typeof checkWebPreview>[3], fundingIntent);
           } catch { throw new QueryFailure('simulation'); }
         }
         if (verified && chainStore) {
@@ -968,9 +1394,10 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
     }
   });
   const verify = isolated?.verify;
-  if (verify && !activeBinding) {
+  if (verify && (!activeBinding || isolated.reverify)) {
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let delay = 60_000;
+    const initialDelay = 60_000;
+    let delay = initialDelay;
     let stopped = false;
     let paused = false;
     const attempt = async () => {
@@ -978,10 +1405,14 @@ export function webServer(p: Profile, run: Runner, mode: 'profile' | 'fixture' =
         const binding = await verify();
         if (stopped) return;
         if (binding.deployment.chainId !== isolated.profile.chainId) throw Error();
+        if (!activeBinding) console.log('Honey deployment verified.');
         activeBinding = binding;
-        console.log('Honey deployment verified.');
+        paused = false;
+        delay = initialDelay;
+        if (isolated.reverify) retry = setTimeout(() => void attempt(), delay).unref();
       } catch {
         if (stopped) return;
+        activeBinding = undefined;
         if (!paused) console.log('Honey deployment verification paused.');
         paused = true;
         retry = setTimeout(() => void attempt(), delay).unref();

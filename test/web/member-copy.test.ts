@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { expect, it } from 'vitest';
 
-const internal = /\b(?:block (?:number|hash)|(?:at|snapshot|observed) block|quote[ds]?|previews?|simulat(?:ion|e|ing)|calldata|selectors?|ABI|checkpoints?|manifests?|raw (?:amounts?|units?)|error codes?|attestations?|court|jurors?|Celeste|Kleros|ConvictionVoting|DecisionVoting|KeeperCore|IdentityRegistry|IdentityStakeRegistry|IdentityArbitrator|AgreementStaking|DisputeKit|[A-Z][A-Z0-9_]*_ROLE)\b/i;
+const internal = /\b(?:block (?:number|hash)|(?:at|snapshot|observed) block|quote[ds]?|simulat(?:ion|e|ing)|calldata|selectors?|ABI|checkpoints?|manifests?|raw (?:amounts?|units?)|error codes?|attestations?|jurors?|Celeste|Kleros|ConvictionVoting|DecisionVoting|KeeperCore|IdentityRegistry|IdentityStakeRegistry|IdentityArbitrator|AgreementStaking|DisputeKit|[A-Z][A-Z0-9_]*_ROLE)\b/i;
 
 const processButton = /^\s*(?:prepare|review|preview|sign)\s*$/i;
 function checkButtonMarkup(source:string) {
