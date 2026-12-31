@@ -5,7 +5,7 @@ const a='0x'+'11'.repeat(20), target='0x'+'22'.repeat(20), hash='0x'+'aa'.repeat
 const server=await startApp();
 const browser=await chromium.launch({...(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH}:{}),args:['--disable-background-networking']});
 try {
- for (const [action,label] of [['open-appeal','Open appeal period'],['close-appeal','Close appeal period'],['settle-rewards','Settle case']]) {
+ for (const [action,label] of [['open-appeal','Check if the appeal period can open'],['close-appeal','Close appeal period'],['settle-rewards','Settle case']]) {
  const page=await browser.newPage({viewport:{width:390,height:844}});page.setDefaultTimeout(5000);
  await page.addInitScript(({a,hash,other})=>{window.calls=[]; window.ethereum={on:()=>{},request:async({method,params})=>{window.calls.push([method,params]);if(method==='eth_chainId')return '0x7a69';if(method==='eth_accounts'||method==='eth_requestAccounts')return [a];if(method==='eth_getBlockByNumber')return {hash:params[0]==='latest'?other:hash};if(method==='eth_sendTransaction')throw Error('unexpected send');}}},{a,hash,other});
  let reads=0, missingContract=action==='open-appeal';
@@ -27,7 +27,7 @@ try {
  const preview=page.locator('.tx');
  if (action==='settle-rewards') {
   await page.getByText('What changes',{exact:true}).waitFor();
-  assert.equal(await page.getByText('All 3',{exact:true}).count(),1);
+  assert.equal(await page.getByText('3',{exact:true}).count(),1);
  } else {
   await preview.getByText('Local fork',{exact:true}).waitFor();
   assert.equal(await preview.locator('[title="'+a+'"]').count(),1);

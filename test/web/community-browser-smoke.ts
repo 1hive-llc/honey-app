@@ -60,7 +60,7 @@ try {
   await page.locator('#forum-new button').click();
   await page.getByRole('heading', { name: 'A first discussion' }).waitFor();
   await page.locator('#forum-reply textarea').fill('A synthetic reply.');
-  await page.locator('#forum-reply button').click();
+  await page.locator('#forum-reply button[type=submit]').click();
   await page.getByText('A synthetic reply.', { exact: true }).waitFor();
 
   await page.goto(base + '/#/wiki/new');

@@ -12,7 +12,7 @@ const { chromium } = require('playwright');
     await page.route('**/api/networks', r => r.fulfill({ json: { selected: 'deployment', networks: [{id:'deployment',label:'Local fork',enabled:true}] } }));
     await page.route('**/api/identity-actors', r => r.fulfill({ json: { actors: state === 'verified' ? { verifiedKeeper: address } : { pendingApplicant: address } } }));
     await page.route('**/api/identity?*', r => fail ? r.fulfill({ status: 503, json: { error: { message: 'unavailable' } } }) : r.fulfill({ json: { mode: 'profile', chainId: 31337, block: '42', identity: { account: address, applicationId: state === 'none' ? '0' : '12', disputeId: '0', applicationStatus: state, challengeDeadline: '1893456000', verified: state === 'verified' } } }));
-    const cases = { none: 'Not verified', pending: 'Pending', 'ready-to-finalize': 'Ready to complete verification', challenged: 'Challenged', verified: 'Verified member', rejected: 'Rejected', unavailable: 'Could not load the verification status.' };
+    const cases = { none: 'Not verified', pending: 'Pending', 'ready-to-finalize': 'Verification unfinished', challenged: 'Challenged', verified: 'Verified member', rejected: 'Rejected', unavailable: 'Could not load the verification status.' };
     for (const [key, copy] of Object.entries(cases)) for (const route of ['', '/attest']) {
       state = key; fail = key === 'unavailable';
       await page.goto(`${url}/#/u/${address}${route}`); await page.locator('#main').getByText(copy, { exact: !fail }).first().waitFor();

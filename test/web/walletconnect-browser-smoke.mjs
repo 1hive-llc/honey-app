@@ -167,7 +167,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
       json = {tx:checked, simulation:checked.simulation, calls:remainingCalls()};
     } else if (path === 'signing-receipt') {
       receipts.push(input);
-      json = { hash: input.hash, block: '2', ...(input.intent.kind === create.kind && identifyProposal && { proposalId: '42' }) };
+      json = { status: 'success', hash: input.hash, block: '2', ...(input.intent.kind === create.kind && identifyProposal && { proposalId: '42' }) };
     } else if (path === 'wallet-balance') json = { balanceRaw: '20000000000000000000', token };
     else if (path === 'index-status') json = {};
     else if (path === 'community-profile') json = { profiles: {} };
@@ -237,7 +237,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
 
   const status = page.locator('.tx-status');
   const applyWalletApproval = () => page.evaluate(() => window.honeyFixture.approveTransaction());
-  await page.getByText('3 wallet confirmations', {exact:true}).waitFor();
+  await page.getByText('3 wallet requests planned', {exact:true}).waitFor();
   await start.click();
   for (const [index, label] of ['deposit 10 DEMOHNY', 'allow the Agreement to use 10 DEMOHNY as a deposit', 'create signaling proposal'].entries()) {
     await status.getByText(`Step ${index + 1} of 3: ${label}. Approve it in your wallet.`, {exact:true}).waitFor();
@@ -272,7 +272,7 @@ await withSyntheticBrowser({}, async ({ page, open }) => {
   for (const label of ['Deposit 10 DEMOHNY', 'Allow the Agreement to use 10 DEMOHNY as a deposit', 'Create signaling proposal']) {
     await page.getByText(label, {exact:true}).waitFor();
   }
-  await page.getByText('1 wallet confirmation', {exact:true}).waitFor();
+  await page.getByText('1 wallet request planned', {exact:true}).waitFor();
   await start.click();
   await status.getByText('Approve all the listed steps in your wallet.', {exact:true}).waitFor();
   await applyWalletApproval();

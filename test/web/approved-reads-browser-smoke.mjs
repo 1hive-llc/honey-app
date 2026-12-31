@@ -52,12 +52,12 @@ for(const width of [1280,390]) for(const theme of ['dark','light']) for(const [n
  }
  if (name === 'dispute') {
   await page.getByText('2 of 3 seats',{exact:true}).waitFor();
-  await page.locator('.forum-status-card').getByText('Keepers voting').waitFor();
+  await page.locator('.forum-opener').getByText('Keepers voting').waitFor();
   await page.locator('time[datetime="2023-11-14T22:13:20.000Z"]').waitFor();
   await page.locator('.forum-status-card').getByRole('link',{name:'Evidence',exact:true}).click();
   await page.getByRole('heading',{name:'Evidence',exact:true}).waitFor();
   await page.getByRole('link',{name:'Back to dispute',exact:true}).click();
-  await page.locator('.forum-status-card').getByText('Keepers voting').waitFor();
+  await page.locator('.forum-opener').getByText('Keepers voting').waitFor();
  }
  if (name === 'proposal-detail') { await page.locator('#support-form [data-max]').click(); if (await page.locator('#support-form [name=amount]').inputValue() !== '80') throw Error('Max did not include existing support'); await page.locator('#support-form [name=amount]').fill('0'); if (await page.locator('#support-form button[type=submit]').textContent() !== 'Withdraw all 7 HNY') throw Error('Zero must remove all support'); await page.locator('#support-form [name=amount]').fill('8'); await page.locator('#support-form button[type=submit]').click(); await page.locator('.signing-panel').getByText('7 → 8 HNY',{exact:true}).first().waitFor(); await page.locator('.signing-panel').getByText('25 → 26 HNY',{exact:true}).waitFor(); }
  await page.close();

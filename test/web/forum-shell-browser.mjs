@@ -16,7 +16,7 @@ const posts = ['Funding request','A signal','A decision','Should â€œA challengeâ
   return {
     id:`0000000${index + 1}-0000-4000-8000-000000000000`,
     title, author, authorName:index === 0 ? longName : author === proposer ? 'Avery' : null, body:'Synthetic forum body', kind:'self',
-    votes:[18,7,23,-2,0][index], createdAt:1600000000000, replies:[],
+    votes:[18,7,23,-2,0][index], createdAt:Date.now() - 86_400_000, replies:[],
     link:index < 4 ? {type:['proposal','proposal','decision','dispute'][index],href:routes[index]} : undefined,
   };
 });
@@ -75,6 +75,7 @@ try {
     const base = `http://127.0.0.1:${server.address().port}/`;
     await page.goto(base + '#/forum');
     const feed = page.getByRole('region', {name:'Feed',exact:true});
+    await page.waitForFunction(() => !document.body.classList.contains('is-loading') && !document.querySelector('.feed-updating'));
     for (const post of posts) {
       const row = feed.locator('.forum-row').filter({has:page.getByRole('heading',{name:post.title,exact:true})});
       await row.getByRole('button',{name:/^Upvote post/}).waitFor();
