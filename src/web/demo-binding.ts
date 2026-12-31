@@ -2,9 +2,12 @@ import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { createPublicClient, getAddress, http, type Hex, type PublicClient } from 'viem';
 import { assertReviewedForkSource, bindLocalForkDeployment } from '@1hive/honey-sdk/deployments';
+import { checkReader } from '@1hive/honey-sdk/check-reader';
 import { forkReader, parseManifest, validateFork } from '@1hive/honey-sdk/manifest';
 import { validateRpcUrl } from '@1hive/honey-sdk/onehive/clients/rpc-url';
+import type { HexAddress } from '@1hive/honey-sdk/onehive/schemas';
 import { parseTestDaoManifest, testDaoDeployment, testDaoReader, verifyTestDaoManifest } from '@1hive/honey-sdk/test-dao-manifest';
+import { verifiedTestDaoDrawRng } from '@1hive/honey-sdk/web/draw-trust';
 import { verifyCurrentForkBinding } from '@1hive/honey-sdk/web/shared-policy';
 import { parseProfile } from './profile.js';
 import { countedFetch, RpcMetrics } from './rpc-metrics.js';
@@ -37,7 +40,7 @@ export function preparePilot(input: unknown, rpcUrl: string, env: NodeJS.Process
   if (env.HONEY_SUBGRAPH_URL) validateRpcUrl(env.HONEY_SUBGRAPH_URL);
 
   const contracts = manifest.contracts;
-  const profile = {
+  const profile: ReturnType<typeof parseProfile> & { drawRng?: HexAddress; drawRngCodeHash?: Hex } = {
     ...parseProfile({
       HONEY_WEB_CHAIN_ID: '100', GNOSIS_RPC_URL: rpcUrl,
       ONEHIVE_DAO_KERNEL: contracts.Agreement!.proxy!.kernel,
@@ -60,15 +63,36 @@ export function preparePilot(input: unknown, rpcUrl: string, env: NodeJS.Process
   };
   validateRpcUrl(profile.logsRpcUrl);
   const reader = testDaoReader(verificationClient);
-  let verifiedBinding: { client: PublicClient; deployment: ReturnType<typeof testDaoDeployment> } | undefined;
+  let verifiedBinding: { client: PublicClient; deployment: ReturnType<typeof testDaoDeployment>; publicCourt?: 'web' } | undefined;
   return {
     profile, metrics, routes: new Map<string, AppRoute>(),
     async verify() {
-      const current = await verifyTestDaoManifest(manifest, reader, await verificationClient.getBlockNumber({ cacheTime: 0 }));
-      if (verifiedBinding && JSON.stringify(current.contracts) !== JSON.stringify(verifiedBinding.deployment.contracts)) {
-        throw Error('DAO binding changed.');
+      try {
+        const blockNumber = await verificationClient.getBlockNumber({ cacheTime: 0 });
+        const current = await verifyTestDaoManifest(manifest, reader, blockNumber);
+        if (verifiedBinding && JSON.stringify(current.contracts) !== JSON.stringify(verifiedBinding.deployment.contracts)) {
+          throw Error('DAO binding changed.');
+        }
+        // Verify chain-100 test-dao draw RNG against the reviewed pin (never client or env).
+        // Fail closed (omit pin and publicCourt) on any mismatch or read failure; rest of test-dao stays usable.
+        const drawRng = await verifiedTestDaoDrawRng(current, checkReader(verificationClient, current), blockNumber);
+        if (drawRng) {
+          profile.drawRng = drawRng.address;
+          profile.drawRngCodeHash = drawRng.codeHash;
+        } else {
+          delete profile.drawRng;
+          delete profile.drawRngCodeHash;
+        }
+        return verifiedBinding = {
+          client: verificationClient,
+          deployment: verifiedBinding?.deployment ?? current,
+          ...(drawRng ? { publicCourt: 'web' as const } : {}),
+        };
+      } catch (error) {
+        delete profile.drawRng;
+        delete profile.drawRngCodeHash;
+        throw error;
       }
-      return verifiedBinding ??= { client: verificationClient, deployment: current };
     },
   };
 }

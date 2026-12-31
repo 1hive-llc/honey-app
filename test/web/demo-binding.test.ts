@@ -53,9 +53,13 @@ it('maps the verified test DAO and checks current pins on the same client', asyn
   expect(binding.profile).toMatchObject({ adapter: addresses.adapter, identityRegistry: addresses.registry, proposalFromBlock: '42', logsPageBlocks: 123 });
   expect(verified.deployment.agreementStakingFactory).toBe(addresses.factory);
   expect(verified.client).toBe(client);
+  expect(verified.publicCourt).toBeUndefined();
+  expect(binding.profile.drawRng).toBeUndefined();
+  expect(binding.profile.drawRngCodeHash).toBeUndefined();
   expect(client.getCode).toHaveBeenCalledWith({ address: addresses.honey, blockNumber: 45n });
   client.getBlock.mockResolvedValue({ hash: `0x${'ff'.repeat(32)}` });
   await expect(binding.verify()).rejects.toThrow(/source block hash mismatch/);
+  expect(binding.profile.drawRng).toBeUndefined();
 });
 
 it('refuses invalid manifest inputs before querying the provider', async () => {

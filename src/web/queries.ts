@@ -29,7 +29,7 @@ import type { HexAddress } from '@1hive/honey-sdk/onehive/schemas';
 import { evidenceEvent, observeJury, previewBallot, readPartyEvidence, type Ballot, type JuryDeps, type JuryRequest } from '@1hive/honey-sdk/web/jury';
 import { readSettlement } from '@1hive/honey-sdk/web/settlement';
 import { readJuryTiming } from '@1hive/honey-sdk/web/jury-timing';
-import { keeperPeriodEvent, keeperRewardEvent, keeperStakeEvent, keeperTransferEvent, keeperVoteEvent, queryKeeperAction, readKeeperCase, readKeeperGroup, readKeeperStanding, type KeeperAction } from '@1hive/honey-sdk/web/keeper';
+import { discoverKeeperReopen, keeperPeriodEvent, keeperRewardEvent, keeperStakeEvent, keeperTransferEvent, keeperVoteEvent, queryKeeperAction, readKeeperCase, readKeeperGroup, readKeeperStanding, type KeeperAction } from '@1hive/honey-sdk/web/keeper';
 import { formatUnits, parseUnits } from 'viem';
 import { erc20Abi } from '@1hive/honey-sdk/abis/erc20';
 import { buildHoneyApprovalPreview } from '@1hive/honey-sdk/onehive/tools/honey';
@@ -46,12 +46,12 @@ import { coreAbi, classicAbi } from '@1hive/honey-sdk/kleros-abis';
 
 export { QueryFailure };
 export type ProposalInput = { from: HexAddress; beneficiary: HexAddress; title: string; link: string; amount: string; stable: boolean };
-export type Query = ({op:'account-proposals'; account:HexAddress; page:number} | {op:'escalation-approval'; input:EscalationPreview} | { op:'settle-preview'; input:{account:HexAddress; actionId:string} } | { op: 'retrieve-preview'; input: { account: HexAddress; amount: string } } | { op: 'action-deposit'; kind: Kind; id: string; account: HexAddress } | { op: 'agreement-deposits'; account: HexAddress } | { op: 'own-challenges'; account: HexAddress } | { op: 'identity-bond'; account: HexAddress } | { op: 'decision-account'; id: string; account: HexAddress } | { op: 'decisions'; page: number; account?: HexAddress } | { op: 'decision'; id: string; account?: HexAddress } | { op: 'decision-execute-preview'; input: DecisionExecutePreviewInput } | { op: 'conviction-execute-preview'; input: ConvictionExecuteInput } | { op: 'case-actions'; input: CaseActionQuote } | { op: 'case-action-preview'; input: CaseActionPreview } | { op: 'identity-flow'; input: IdentityFlow } | { op: 'challenge-approval'; input: { kind: Kind; id: string; account: HexAddress; blockHash?: string | undefined; offerHny: string; context: string } } | { op: 'conviction-preview'; input: { id: string; account: HexAddress; amount: string; direction?: 'withdraw' } } | { op: 'identity'; account: HexAddress } | { op: 'list'; area: Area; page: number; state?: IndexedState; includeResolved?: boolean } | { op: 'detail'; kind: Kind; id: string; account?: HexAddress } | { op: 'wallet-balance'; account: HexAddress } | { op: 'support-summary'; account: HexAddress } | { op: 'preview'; input: ProposalInput } | { op: 'jury'; input: JuryRequest } | { op: 'jury-preview'; input: Ballot } | { op: 'settlement'; kind: Kind; id: string } | { op: 'appeal'; kind: Kind; id: string } | { op: 'escalation'; input: EscalationQuote } | { op: 'escalation-preview'; input: EscalationPreview } | { op: 'evidence'; input: PartyEvidenceQuote } | { op: 'evidence-preview'; input: PartyEvidencePreview } | { op: 'challenge'; input: ChallengeQuote } | { op: 'challenge-preview'; input: ChallengePreview } | { op: 'decision-preview'; input: DecisionVotePreviewInput } | { op: 'stake-allowance'; input: StakeAllowancePreview } | { op: 'jury-inbox'; account: HexAddress; page: number } | { op: 'keeper-cases'; account: HexAddress; page: number } | { op: 'keeper'; account?: HexAddress } | { op: 'keeper-collect-preview'; input: KeeperAction } | { op: 'keeper-queue-preview'; input: KeeperAction } | { op: 'stake'; input: StakeRead } | { op: 'stake-preview'; input: StakePreview }) & {indexFloor?:string};
+export type Query = ({op:'account-proposals'; account:HexAddress; page:number} | {op:'escalation-approval'; input:EscalationPreview} | { op:'settle-preview'; input:{account:HexAddress; actionId:string} } | { op: 'retrieve-preview'; input: { account: HexAddress; amount: string } } | { op: 'action-deposit'; kind: Kind; id: string; account: HexAddress } | { op: 'agreement-deposits'; account: HexAddress } | { op: 'own-challenges'; account: HexAddress } | { op: 'identity-bond'; account: HexAddress } | { op: 'decision-account'; id: string; account: HexAddress } | { op: 'decisions'; page: number; account?: HexAddress } | { op: 'decision'; id: string; account?: HexAddress } | { op: 'decision-execute-preview'; input: DecisionExecutePreviewInput } | { op: 'conviction-execute-preview'; input: ConvictionExecuteInput } | { op: 'case-actions'; input: CaseActionQuote } | { op: 'case-action-preview'; input: CaseActionPreview } | { op: 'identity-flow'; input: IdentityFlow } | { op: 'challenge-approval'; input: { kind: Kind; id: string; account: HexAddress; blockHash?: string | undefined; offerHny: string; context: string } } | { op: 'conviction-preview'; input: { id: string; account: HexAddress; amount: string; direction?: 'withdraw' } } | { op: 'identity'; account: HexAddress } | { op: 'list'; area: Area; page: number; state?: IndexedState; includeResolved?: boolean } | { op: 'detail'; kind: Kind; id: string; account?: HexAddress } | { op: 'wallet-balance'; account: HexAddress } | { op: 'support-summary'; account: HexAddress } | { op: 'preview'; input: ProposalInput } | { op: 'jury'; input: JuryRequest } | { op: 'jury-preview'; input: Ballot } | { op: 'settlement'; kind: Kind; id: string } | { op: 'appeal'; kind: Kind; id: string } | { op: 'escalation'; input: EscalationQuote } | { op: 'escalation-preview'; input: EscalationPreview } | { op: 'evidence'; input: PartyEvidenceQuote } | { op: 'evidence-preview'; input: PartyEvidencePreview } | { op: 'challenge'; input: ChallengeQuote } | { op: 'challenge-preview'; input: ChallengePreview } | { op: 'decision-preview'; input: DecisionVotePreviewInput } | { op: 'stake-allowance'; input: StakeAllowancePreview } | { op: 'jury-inbox'; account: HexAddress; page: number } | { op: 'keeper-cases'; account: HexAddress; page: number } | { op: 'keeper'; account?: HexAddress; reopen?: true } | { op: 'keeper-collect-preview'; input: KeeperAction } | { op: 'keeper-queue-preview'; input: KeeperAction } | { op: 'keeper-reopen-preview'; input: KeeperAction } | { op: 'stake'; input: StakeRead } | { op: 'stake-preview'; input: StakePreview }) & {indexFloor?:string};
 type Candidate = { kind: Kind; id: string; title: string; state: string; link?: string };
 type DecisionStart = { creator: HexAddress; context: `0x${string}`; executionScript: `0x${string}` };
 type KeeperCase = Awaited<ReturnType<typeof readKeeperCase>>;
 type KeeperHistory = { dates: Record<string, string>; reasons: string[]; amounts: { lostRaw: string; feeRaw?: string; stakeShareRaw?: string; walletShareRaw?: string } | null };
-type Deps = { keeperHistory?: (view: Awaited<ReturnType<typeof observeJury>>, summary: KeeperCase, account: Address, block: bigint) => Promise<KeeperHistory>; proposalMetadata?: (id: bigint, block: bigint, floor?: bigint) => Promise<{title:string;link:string;submitter:Address;amount:bigint;stable:boolean;beneficiary:Address;actionId:bigint;createdAt?:string} | null>; accountChallenges?: (agreement: HexAddress, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint; logIndex: number }[]>; decisionExecuted?: (id: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<bigint | null>; decisionStart?: (id: bigint, block: bigint, observedBlock: bigint, floor?: bigint) => Promise<DecisionStart | null>; stakeHistoryEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly StakeHistoryLog[]>; stakeCountEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint) => Promise<readonly StakeHistoryLog[]>; challengeEvents?: (agreement: HexAddress, actionId: bigint, challengeId: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint }[]>; client: ChainClient; canonical?: (block:number,hash:string)=>Promise<boolean>; index: typeof listGardenProposals; jury?: JuryDeps; juryClock?: (block: bigint) => Promise<bigint | undefined>; stake?: StakeDeps };
+type Deps = { keeperHistory?: (view: Awaited<ReturnType<typeof observeJury>>, summary: KeeperCase, account: Address, block: bigint) => Promise<KeeperHistory>; proposalMetadata?: (id: bigint, block: bigint, floor?: bigint) => Promise<{title:string;link:string;submitter:Address;amount:bigint;stable:boolean;beneficiary:Address;actionId:bigint;createdAt?:string} | null>; accountChallenges?: (agreement: HexAddress, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint; logIndex: number }[]>; decisionExecuted?: (id: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<bigint | null>; decisionStart?: (id: bigint, block: bigint, observedBlock: bigint, floor?: bigint) => Promise<DecisionStart | null>; stakeHistoryEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint, head?:bigint, floor?:bigint) => Promise<readonly StakeHistoryLog[]>; stakeCountEvents?: (address: HexAddress, proposalId: bigint, from: bigint, to: bigint) => Promise<readonly StakeHistoryLog[]>; challengeEvents?: (agreement: HexAddress, actionId: bigint, challengeId: bigint, from: bigint, to: bigint, floor?: bigint) => Promise<readonly { actionId: bigint; challengeId: bigint; blockNumber: bigint }[]>; client: ChainClient; drawCode?: (address: Address, blockHash: string) => Promise<string | undefined>; canonical?: (block:number,hash:string)=>Promise<boolean>; index: typeof listGardenProposals; jury?: JuryDeps; juryClock?: (block: bigint) => Promise<bigint | undefined>; stake?: StakeDeps };
 type CourtAction = NonNullable<NonNullable<Awaited<ReturnType<typeof readAgreementCourtStatus>>['data']>['action']>;
 
 const logBudget = new AsyncLocalStorage<{ remaining: number }>();
@@ -145,8 +145,20 @@ export function liveDependencies(p: Profile, options: {
           }
           return left;
         };
-        const executionStart = await firstMatching(first, async blockNumber =>
-          (await rpc.getBlock({ blockNumber })).timestamp >= BigInt(summary.periodStartedAt));
+        const periodStartedAt = BigInt(summary.periodStartedAt);
+        let searchFrom = first;
+        // Verified private test DAO fork (31337) only: when the verified fork pin block is strictly
+        // earlier than Execution period start (summary.periodStartedAt), block-timestamp monotonicity
+        // proves executionStart > pinBlock, so no settlement reward event can exist at or before the
+        // pin. Otherwise (pre-pin execution), keep searchFrom = first so pre-pin history is never truncated.
+        const localStart = p.verifiedTestDao && p.chainId === 31337 && p.localProposalFromBlock !== undefined
+          ? BigInt(p.localProposalFromBlock) : undefined;
+        if (localStart !== undefined && localStart > first && localStart <= toBlock) {
+          const pinBlock = await rpc.getBlock({ blockNumber: localStart - 1n });
+          if (pinBlock.timestamp < periodStartedAt) searchFrom = localStart;
+        }
+        const executionStart = await firstMatching(searchFrom, async blockNumber =>
+          (await rpc.getBlock({ blockNumber })).timestamp >= periodStartedAt);
         const cursor = async (blockNumber: bigint) =>
           (await client.readContract<{ repartitions: bigint }>({
             address: core, abi: coreAbi, functionName: 'getRoundInfo', args: [coreId, 0n], blockNumber
@@ -258,15 +270,22 @@ export function liveDependencies(p: Profile, options: {
     }, fallback) : null;
     return indexed ?? fallback(from, to);
   };
-  return { keeperHistory, client, canonical, jury, stake, proposalMetadata: async (id,block,floor=0n) => {
+  // Pinned randomness code at an exact (canonical) quote block, on the same bounded transport as the quote reads.
+  const drawCode = (address: Address, blockHash: string) => rpc.request({ method: 'eth_getCode', params: [address, { blockHash, requireCanonical: true }] as never }) as Promise<string | undefined>;
+  return { keeperHistory, client, canonical, jury, stake, drawCode, proposalMetadata: async (id,block,floor=0n) => {
     if (p.subgraph) { const indexed = await indexedProposal(p.subgraph,id,block,boundedFetch,floor,indexDeployment,canonical); if (indexed) return indexed; }
     const event = parseAbiItem('event ProposalAdded(address indexed entity,uint256 indexed id,uint256 indexed actionId,string title,bytes link,uint256 amount,bool stable,address beneficiary)');
     const minimum = p.proposalFromBlock !== undefined && BigInt(p.proposalFromBlock) <= block ? BigInt(p.proposalFromBlock) : block > 9999n ? block - 9999n : 0n;
     const boundedStart = block - logPageSize * BigInt(maxScanCalls) + 1n;
-    const matchingLogs = await scan({
-      address: indexDeployment.convictionVoting, event, args: { id }, strict: true,
-      fromBlock: minimum > boundedStart ? minimum : boundedStart, toBlock: block,
-    });
+    const historyStart = minimum > boundedStart ? minimum : boundedStart;
+    const filter = { address: indexDeployment.convictionVoting, event, args: { id }, strict: true as const, toBlock: block };
+    // Verified private test DAO fork (31337) only: a proposal created after the verified fork pin is read from the strict
+    // post-pin part of the same bounded window first. Exactly one event is used; more than one is refused; none falls
+    // through to the unchanged history lookup, whose scan reuses the post-pin range already read.
+    const localStart = p.verifiedTestDao && p.chainId === 31337 && p.localProposalFromBlock !== undefined ? BigInt(p.localProposalFromBlock) : undefined;
+    let matchingLogs = localStart !== undefined && localStart > historyStart && localStart <= block ? await scan({ ...filter, fromBlock: localStart }) : [];
+    if (matchingLogs.length > 1) return null;
+    if (matchingLogs.length === 0) matchingLogs = await scan({ ...filter, fromBlock: historyStart });
     if (matchingLogs.length !== 1) return null;
     const a = matchingLogs[0]!.args;
     try { let createdAt: string | undefined; if (matchingLogs[0]!.blockNumber !== null) try { createdAt=String((await rpc.getBlock({blockNumber:matchingLogs[0]!.blockNumber})).timestamp); } catch { /* Metadata remains useful if the timestamp is unavailable. */ } return {title:a.title.slice(0,160),link:hexToString(a.link),submitter:a.entity,amount:a.amount,stable:a.stable,beneficiary:a.beneficiary,actionId:a.actionId,...(createdAt ? {createdAt} : {})}; } catch { return null; }
@@ -301,6 +320,25 @@ export function liveDependencies(p: Profile, options: {
   }) };
 }
 
+// the pinned randomness code must be the trusted code at this exact block hash. Missing hash/reader or any mismatch or read
+// failure is untrusted (shared by case-action draw steps and Keeper reopen-staking).
+async function trustedDrawCode(p: Profile, deps: Deps, blockHash: string | undefined) {
+  const pinAddress = p.drawRng, pinHash = p.drawRngCodeHash, readCode = deps.drawCode;
+  if (!pinAddress || !pinHash || !readCode || !blockHash) return false;
+  try { const code = await readCode(pinAddress, blockHash);
+    return Boolean(code && code !== '0x' && keccak256(code as `0x${string}`) === pinHash.toLowerCase()); } catch { return false; }
+}
+const reopenProfile = (p: Profile) => Boolean(p.verifiedTestDao && p.jurySimulation && (p.chainId === 31337 || p.chainId === 100) && p.drawRng && p.drawRngCodeHash);
+// reopen-api: block-pinned discovery on verified test-dao / fork pinned-RNG profiles; null (fail soft) on missing trust or read failure. Independent of waitingChanges.
+async function keeperReopen(p: Profile, account: HexAddress, deps: Deps) {
+  if (!deps.stake || !reopenProfile(p)) return null;
+  try {
+    const found = await discoverKeeperReopen(p, { account }, deps.stake);
+    if (!await trustedDrawCode(p, deps, found.blockHash)) return null;
+    return { action: found.action, block: found.block, blockHash: found.blockHash, available: found.available, phase: found.phase, disputesWithoutJurors: found.disputesWithoutJurors,
+      ...('reason' in found && found.reason ? { reason: found.reason } : {}) };
+  } catch { return null; }
+}
 async function snapshot(p: Profile, client: ChainClient) {
   if (await client.getChainId() !== p.chainId) throw new QueryFailure('wrong-chain');
   if (!client.getBlockNumber) throw new QueryFailure('unavailable');
@@ -600,7 +638,17 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
   if (q.op === 'conviction-execute-preview') return previewConvictionExecution(p,q.input,client);
   if (q.op === 'case-actions' || q.op === 'case-action-preview') {
     if (!deps.stake) throw new QueryFailure('case-action-not-ready');
-    return queryCaseActions(p,q.input,deps.stake);
+    const result = await queryCaseActions(p,q.input,deps.stake);
+    // No jury-draw step is offered unless the pinned randomness code is the trusted code at this quote's block.
+    // Missing hash/reader or any mismatch or read failure fails closed to 'unsupported'; other case actions are untouched.
+    const draw = 'draw' in result ? result.draw : undefined;
+    if (!draw || draw.step === 'unsupported') return result;
+    const drawActions = ['pass-phase', 'draw', 'start-voting'];
+    if (!await trustedDrawCode(p, deps, result.blockHash)) {
+      if ('action' in result && drawActions.includes(result.action)) throw new QueryFailure('case-action-not-ready');
+      return { ...result, actions: result.actions.filter(a => !drawActions.includes(a)), draw: { scope: 'court' as const, step: 'unsupported' as const, reason: 'randomness-unpinned' } };
+    }
+    return result;
   }
   if (q.op === 'identity-flow') {
     if (!deps.stake) throw new QueryFailure('identity-not-ready');
@@ -689,13 +737,24 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
   }
   if (q.op === 'jury-inbox' || q.op === 'keeper-cases') return juryInbox(p, q, deps);
   if (q.op === 'keeper') {
-    const snap = await snapshot(p, client);
+    // reopen-api: optional private-only discovery (server sets reopen only for the approved private actor). Fails soft to
+    // null on any missing trust; when present, group/standing are read at the SAME block as the reopen discovery.
+    const reopen = q.reopen && q.account ? await keeperReopen(p, q.account, deps) : null;
+    const snap = await snapshot(reopen ? { ...p, checkpoint: reopen.block as never } : p, client);
+    if (reopen && String(snap.block) !== reopen.block) throw new QueryFailure('unavailable');
     const group = await readKeeperGroup(p, snap.client);
-    return { block: snap.block, ...group.view, standing: q.account ? await readKeeperStanding(p, snap.client, group, q.account) : null };
+    return { block: snap.block, ...group.view, standing: q.account ? await readKeeperStanding(p, snap.client, group, q.account) : null, ...(q.reopen ? { reopen } : {}) };
   }
   if (q.op === 'keeper-collect-preview' || q.op === 'keeper-queue-preview') {
     if (!deps.stake) throw new QueryFailure('stake-not-configured');
     return queryKeeperAction(p, q.input, deps.stake);
+  }
+  if (q.op === 'keeper-reopen-preview') {
+    // reopen-api: explicit reopen-staking preview; same verified test-dao / fork pinned-RNG trust as discovery, code checked at the quote block hash.
+    if (!deps.stake || !reopenProfile(p)) throw new QueryFailure('stake-not-ready');
+    const result = await queryKeeperAction(p, { ...q.input, action: 'reopen-staking' }, deps.stake);
+    if (!await trustedDrawCode(p, deps, (result as { blockHash: string }).blockHash)) throw new QueryFailure('stake-not-ready');
+    return result;
   }
   if (q.op === 'stake' || q.op === 'stake-preview') {
     if (!deps.stake) throw new QueryFailure('stake-not-configured');

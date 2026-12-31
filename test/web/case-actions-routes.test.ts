@@ -21,7 +21,7 @@ describe('Disputes action route boundary', () => {
     const server = webServer(profile, async () => { throw new QueryFailure('simulation'); }, 'fixture');
     const response = await request(server, '/api/preview/case-action', {id:'21',account:actor,action:'open-appeal',blockHash:'0x'+'a5'.repeat(32)});
     expect(response.status).toBe(422);
-    expect(response.json().error.message).toBe('This action could not go through. Check your balance and the action details, then try again.');
+    expect(response.json().error.message).toBe('This action could not go through. Review the action details, then reload the page to check the current state.');
   });
   it('accepts only a case ID, account and a declared action with a block hash', async () => {
     const seen:unknown[] = [];

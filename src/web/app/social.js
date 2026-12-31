@@ -23,7 +23,7 @@ export function renderSocial(main, data, api, e, card, panel, getProvider) {
   const preview = tx => `<div class="tx social-preview"><div class="tx-h"><span>Action details</span><span>Unsigned</span></div><div class="tx-b"><div><span>Action</span><span>${e(tx.decoded.method)}</span></div>${tx.decoded.args.depositRaw ? `<div><span>Deposit</span><span>${amount(tx.decoded.args.depositRaw)}</span></div>` : ''}</div></div><p class="wiki-warning"><strong>Practice only.</strong> No signing, submission or transfer occurs.</p>`;
   const rerender = () => window.dispatchEvent(new HashChangeEvent('hashchange'));
   const voteHint = actor && data.voteVerified === false ? `<p class="note forum-vote-hint">Verified members' votes count ${e((data.voteWeights?.verified ?? 3)/(data.voteWeights?.other ?? 1))}×. <a href="#/u/${e(actor)}/attest">Get verified</a></p>` : '';
-  const voteLabel = p => `${p.votes} · ${p.voteBreakdown?.verified ?? 0} verified, ${p.voteBreakdown?.others ?? 0} others`;
+  const voteLabel = p => p.votes == null ? 'Vote count unavailable' : `${p.votes} · ${p.voteBreakdown?.verified ?? 0} verified, ${p.voteBreakdown?.others ?? 0} others`;
   const voteControls = p => `<button type="button" data-vote="${e(p.id)}" data-direction="up" aria-label="Upvote ${e(p.title)}" aria-pressed="${p.voteState==='up'}" ${actor?'':'disabled title="Connect your wallet to vote"'}>▲</button><b role="img" tabindex="0" title="${e(voteLabel(p))}" aria-label="${e(voteLabel(p))}">${p.votes}</b><button type="button" data-vote="${e(p.id)}" data-direction="down" aria-label="Downvote ${e(p.title)}" aria-pressed="${p.voteState==='down'}" ${actor?'':'disabled title="Connect your wallet to vote"'}>▼</button>`;
   const postRow = p => {
     let domain = '';

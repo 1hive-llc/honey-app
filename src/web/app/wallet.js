@@ -45,7 +45,18 @@ const GNOSIS_NETWORK = {
   blockExplorerUrls: ['https://gnosisscan.io'],
 };
 
-export async function switchNetwork(provider, binding, { addGnosis = false } = {}) {
+// Optional private dev fork origin (unset on public deployments).
+export const HONEY_DEV_ORIGIN = '';
+const HONEY_DEV_NETWORK = {
+  chainId: '0x7a69',
+  chainName: 'Honey Dev',
+  nativeCurrency: { name: 'xDAI', symbol: 'xDAI', decimals: 18 },
+  rpcUrls: [],
+};
+// 4902: the wallet does not know the chain. Some wallets nest the provider code under data.originalError.
+export const unknownChain = error => error?.code === 4902 || error?.data?.originalError?.code === 4902;
+
+export async function switchNetwork(provider, binding, { addGnosis = false, addHoneyDevOn = null } = {}) {
   if (!validBinding(binding)) throw Error(REFUSAL);
   if (!provider) throw Error('No injected wallet found. Install or unlock a wallet.');
   const chainId = '0x' + binding.chainId.toString(16);
@@ -53,8 +64,9 @@ export async function switchNetwork(provider, binding, { addGnosis = false } = {
   try {
     return await provider.request(request);
   } catch (error) {
-    if (error?.code !== 4902 || !addGnosis || chainId !== GNOSIS_NETWORK.chainId) throw error;
-    await provider.request({ method: 'wallet_addEthereumChain', params: [GNOSIS_NETWORK] });
+    const honeyDev = addHoneyDevOn === HONEY_DEV_ORIGIN && binding.chainId === 31337 && unknownChain(error);
+    if (!honeyDev && (error?.code !== 4902 || !addGnosis || chainId !== GNOSIS_NETWORK.chainId)) throw error;
+    await provider.request({ method: 'wallet_addEthereumChain', params: [honeyDev ? { ...HONEY_DEV_NETWORK, rpcUrls: [...HONEY_DEV_NETWORK.rpcUrls] } : GNOSIS_NETWORK] });
     const chain = await provider.request({ method: 'eth_chainId' });
     if (BigInt(chain) !== BigInt(chainId)) await provider.request(request);
   }
