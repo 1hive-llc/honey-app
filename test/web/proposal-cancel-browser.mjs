@@ -148,7 +148,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     await status(type + ' · Cancelled');
     assert.equal(await control.count(), 0);
     assert.equal(await panel.isVisible(), false);
-    await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
+    await card.getByText('Cancelled', {exact:true}).waitFor();
     assert.equal(await support.count(), 0);
   };
 
@@ -170,7 +170,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
 
     await open('proposal/10');
     await status('Signaling · Cancelled');
-    await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
+    await card.getByText('Cancelled', {exact:true}).waitFor();
     await card.getByText('125 HNY', {exact:true}).waitFor();
     assert.equal(await support.count(), 0);
     await capture('cancelled');
@@ -178,7 +178,7 @@ await withSyntheticBrowser({}, async ({page, open}) => {
     if (width === 1280 && theme === 'light') {
       await open('proposal/14');
       await status('Funding · Cancelled');
-      await card.getByText('Cancelled by the proposer', {exact:true}).waitFor();
+      await card.getByText('Cancelled', {exact:true}).waitFor();
       await support.getByRole('button', {name:'Withdraw 12 HNY', exact:true}).waitFor();
       await support.getByText('Withdraw this support to use it elsewhere.', {exact:true}).waitFor();
       await capture('cancelled-with-support');

@@ -2397,7 +2397,9 @@ async function detail(id, supplied, request) {
     if (id !== '1') return `<nav class="crumbs"><a href="#/">Proposals</a></nav><h1>Abstain unavailable</h1><p>This reserved option is not supported on this deployment.</p>`;
     return `${journeyCrumbs}<div class="d-head journey-head abstain-heading"><div class="d-title"><div class="line1">${journeyPill('Always open')}<span class="meta">Not a proposal</span></div><h1>Abstain</h1></div></div><div class="d-grid journey-grid"><div class="col">${card("Abstain", `${abstainMeter(d)}${journeyStats(d)}${network === 'deployment' ? '' : supportWikiLink()}`)}</div><aside class="rail">${request ? requestActionControl(request, d.tokens?.support?.symbol) : signingAllowed ? supportControl({...d,id}) : ''}<section class="journey-where" data-journey-where></section></aside></div>`;
   }
-  const link = proposalLink(d.metadata?.link || list.find(row => row.id === id)?.link);
+  if (!d.metadata?.title && !list.length) list = (await api('proposals').catch(() => null))?.rows || [];
+  const listRow = list.find(row => row.id === id);
+  const link = proposalLink(d.metadata?.link || listRow?.link);
   const postId = linkedPostId(link);
   const discussion = await linkedDiscussion('proposal', id, supplied, postId);
   const success = creationReceipt?.proposalId === id ? `<section role="status" class="proposal-success"><strong>Proposal created</strong><span>Confirmed by your wallet network</span><a download="${e(creationReceipt.hash)}.json" href="data:application/json,${encodeURIComponent(JSON.stringify(creationReceipt))}">Transaction receipt</a></section>` : '';
@@ -2430,7 +2432,6 @@ async function detail(id, supplied, request) {
   const cancel = canCancel || cancelRequest ? `<section class="panel cancel-panel" id="cancel-result" hidden><div id="cancel-preview"></div><button type="button" class="text-action" data-keep-proposal>Keep proposal</button></section>` : '';
   const action = !inDispute && (signingAllowed || network === 'offline') && p.status === 'Active' && challenge === 'Unchallenged' ? `<a class="textlink" href="#/challenge/${e(id)}">Challenge</a>` : '';
   const side = summary + carry + control + cancel + '<section class="journey-where" data-journey-where></section>' + (action ? `<p>${action}</p>` : '');
-  if (!d.metadata?.title && !list.length) list = (await api('proposals').catch(() => null))?.rows || [];
   const title = d.metadata?.title || titleFor(id);
   const fallback = {title, author:d.creator || p.submitter, createdAt:postDate(d.metadata?.createdAt), body:`Proposal #${id}`};
   let body = '';
