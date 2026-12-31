@@ -5,11 +5,11 @@ const { query, liveDependencies, QueryFailure } = await tsImport('./queries.ts',
 const profile = workerData;
 const countRpc = rpcMethod => parentPort.postMessage({ rpcMethod });
 const deps = liveDependencies(profile, { cacheDisplayMetadata: true, countRpc });
-const freshDeps = liveDependencies(profile, { countRpc });
-const displayOps = new Set(['list','decisions','decision','detail','keeper','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox']);
+const freshDeps = liveDependencies(profile, { batchRpc: true, countRpc });
+const displayOps = new Set(['list','decisions','decision','detail','keeper','keeper-cases','support-summary','account-proposals','own-challenges','identity','identity-bond','agreement-deposits','jury-inbox','appeal','settlement','action-deposit','decision-account','case-actions','jury','evidence']);
 const displayBlockTtlMs = 12_000;
 function isCacheableDisplay(request) {
-  if (request.op === 'list') return true;
+  if (request.op === 'list' || request.op === 'identity') return true;
   if ((request.op === 'decisions' || request.op === 'decision' || request.op === 'detail') && !request.account) return true;
   if (request.op === 'keeper' && !request.account && !request.reopen) return true;
   return false;
