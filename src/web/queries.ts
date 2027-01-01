@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { boundedFetch, createLogHistory, maxRequestLogCalls, maxScanCalls, type HistoryScan } from './log-history.js';
 import { countedFetch, type CountRpc } from './rpc-metrics.js';
-import { indexedProposal, indexedProposalPage, indexedDecision, indexedSupport, indexedSupportHistory, indexedCaseCandidates, indexedAccountProposals, indexedChallengeEvents } from '@1hive/honey-sdk/web/subgraph';
+import { indexedProposal, indexedProposalPage, indexedDecision, indexedSupport, indexedSupportHistory, indexedCaseCandidates, indexedAccountProposals, indexedChallengeEvents, indexedCourtEvidence, indexedCourtHistory } from '@1hive/honey-sdk/web/subgraph';
 import { buildIntent } from '@1hive/honey-sdk/intents';
 import { agreementAddress, buildSettleActionPreview } from '@1hive/honey-sdk/onehive/tools/celeste';
 import { readIdentityBond, readDecisionAccount, readOwnChallenges, readAgreementDeposits, readActionDeposit, readAccountProposalPage } from '@1hive/honey-sdk/account';
@@ -116,6 +116,7 @@ type KeeperRewardLog = {
   blockHash: Hex | null;
   transactionHash: Hex;
   logIndex: number;
+  timestamp?: string;
   args: { _account: Address; _amountPnk: bigint; _amountFee: bigint; _feeToken: Address };
 };
 type SettledHistoryEntry = { end: bigint; endHash: string; settledDate: string | null; rewards: readonly KeeperRewardLog[] };
@@ -238,26 +239,94 @@ export function liveDependencies(p: Profile, options: {
       if (entry.settledDate) result.dates.settled = entry.settledDate;
       return entry.rewards;
     };
-    const [periods, votes, rewards] = await Promise.all([
-      canReadHistory ? scan({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock: first, toBlock }).catch(() => []) : [],
-      canReadHistory && jury.seats.some(seat => seat.voted) ? scan({ address: kit, event: keeperVoteEvent, strict: true, args: { _coreDisputeID: coreId, _juror: account }, fromBlock: first, toBlock }).catch(() => []) : [],
-      summary.settled ? rewardLogPages().catch(() => null) : null
-    ]);
     const timestamp = async (log: { blockNumber: bigint | null; blockHash: Hex | null }) => {
       if (log.blockNumber === null || !log.blockHash || !await canonical(Number(log.blockNumber), log.blockHash)) return null;
       return (await rpc.getBlock({ blockHash: log.blockHash })).timestamp.toString();
     };
-    await Promise.all(periods.slice(-5).map(async log => {
-      const date = await timestamp(log).catch(() => null);
-      const phase = ['evidence', 'commit', 'vote', 'appeal', 'execution'][log.args._period];
-      if (date && phase) result.dates[phase] = date;
-    }));
-    for (const vote of votes.slice(-16)) {
-      if (vote.args._justification.length <= 500 && vote.args._voteIDs.every(id => jury.seats.some(seat => seat.voteId === String(id) && seat.choice === String(vote.args._choice))) &&
-          vote.blockHash && vote.blockNumber !== null && await canonical(Number(vote.blockNumber), vote.blockHash)) result.reasons.push(vote.args._justification);
+    const indexedHistory = p.subgraph
+      ? await indexedCourtHistory(p.subgraph, coreId, 0n, account, first, toBlock, toBlock, indexDeployment, boundedFetch, 0n, canonical)
+      : null;
+    let rewards: readonly KeeperRewardLog[] | null = null;
+    if (indexedHistory && indexedHistory.indexBlock >= first) {
+      const tailFrom = indexedHistory.indexBlock + 1n;
+      const hasTail = tailFrom <= toBlock;
+      const [tailPeriods, tailVotes, tailRewards] = await Promise.all([
+        hasTail ? scan({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock: tailFrom, toBlock }).catch(() => []) : Promise.resolve([]),
+        hasTail && jury.seats.some(seat => seat.voted) ? scan({ address: kit, event: keeperVoteEvent, strict: true, args: { _coreDisputeID: coreId, _juror: account }, fromBlock: tailFrom, toBlock }).catch(() => []) : Promise.resolve([]),
+        hasTail && summary.settled ? (scan({ address: core, event: keeperRewardEvent, strict: true, args: { _disputeID: coreId, _roundID: 0n }, fromBlock: tailFrom, toBlock }).catch(() => null) as Promise<readonly KeeperRewardLog[] | null>) : Promise.resolve([] as readonly KeeperRewardLog[]),
+      ]);
+      const tailPeriodDates = await Promise.all(tailPeriods.slice(-5).map(async log => ({
+        period: log.args._period,
+        date: await timestamp(log).catch(() => null),
+      })));
+      const allPeriodDates = [
+        ...indexedHistory.periods.map(entry => ({ period: entry.period, date: String(entry.timestamp) })),
+        ...tailPeriodDates,
+      ];
+      for (const entry of allPeriodDates.slice(-5)) {
+        const phase = ['evidence', 'commit', 'vote', 'appeal', 'execution'][entry.period];
+        if (entry.date && phase) result.dates[phase] = entry.date;
+      }
+      const combinedVotes: { justification: string; voteIds: readonly bigint[]; choice: bigint; canonicalVerified: boolean; blockNumber: bigint | null; blockHash: Hex | null }[] = [
+        ...indexedHistory.votes.map(v => ({ justification: v.justification, voteIds: v.voteIds, choice: v.choice, canonicalVerified: true, blockNumber: v.blockNumber, blockHash: null })),
+        ...tailVotes.map(v => ({ justification: v.args._justification, voteIds: v.args._voteIDs, choice: v.args._choice, canonicalVerified: false, blockNumber: v.blockNumber, blockHash: v.blockHash })),
+      ];
+      for (const vote of combinedVotes.slice(-16)) {
+        if (vote.justification.length <= 500 && vote.voteIds.every(id => jury.seats.some(seat => seat.voteId === String(id) && seat.choice === String(vote.choice))) &&
+            (vote.canonicalVerified || (vote.blockHash && vote.blockNumber !== null && await canonical(Number(vote.blockNumber), vote.blockHash)))) {
+          result.reasons.push(vote.justification);
+        }
+      }
+      if (summary.settled) {
+        if (tailRewards === null) {
+          rewards = await rewardLogPages().catch(() => null);
+        } else {
+          const indexedRewardLogs: KeeperRewardLog[] = indexedHistory.rewards.map(entry => ({
+            blockNumber: entry.blockNumber,
+            blockHash: null,
+            transactionHash: entry.transactionHash,
+            logIndex: entry.logIndex,
+            timestamp: String(entry.timestamp),
+            args: { _account: entry.account, _amountPnk: entry.amountPnk, _amountFee: entry.amountFee, _feeToken: entry.feeToken },
+          }));
+          const combined = [...indexedRewardLogs, ...tailRewards];
+          if (combined.length > 0) {
+            rewards = combined;
+          } else {
+            rewards = await rewardLogPages().catch(() => null);
+          }
+        }
+      }
+    } else {
+      const [periods, votes, fallbackRewards] = await Promise.all([
+        canReadHistory ? scan({ address: core, event: keeperPeriodEvent, strict: true, args: { _disputeID: coreId }, fromBlock: first, toBlock }).catch(() => []) : [],
+        canReadHistory && jury.seats.some(seat => seat.voted) ? scan({ address: kit, event: keeperVoteEvent, strict: true, args: { _coreDisputeID: coreId, _juror: account }, fromBlock: first, toBlock }).catch(() => []) : [],
+        summary.settled ? rewardLogPages().catch(() => null) : null
+      ]);
+      rewards = fallbackRewards;
+      await Promise.all(periods.slice(-5).map(async log => {
+        const date = await timestamp(log).catch(() => null);
+        const phase = ['evidence', 'commit', 'vote', 'appeal', 'execution'][log.args._period];
+        if (date && phase) result.dates[phase] = date;
+      }));
+      for (const vote of votes.slice(-16)) {
+        if (vote.args._justification.length <= 500 && vote.args._voteIDs.every(id => jury.seats.some(seat => seat.voteId === String(id) && seat.choice === String(vote.args._choice))) &&
+            vote.blockHash && vote.blockNumber !== null && await canonical(Number(vote.blockNumber), vote.blockHash)) result.reasons.push(vote.args._justification);
+      }
     }
     if (!rewards?.length || rewards.length > 128) return result;
-    if (!(await Promise.all(rewards.map(log => log.blockHash && log.blockNumber !== null && canonical(Number(log.blockNumber), log.blockHash)))).every(Boolean)) return result;
+    if (!(await Promise.all(rewards.map(log => log.timestamp !== undefined ? true : (log.blockHash && log.blockNumber !== null ? canonical(Number(log.blockNumber), log.blockHash) : false)))).every(Boolean)) return result;
+    if (!result.dates.settled) {
+      let latestSettled: bigint | null = null;
+      for (const log of rewards) {
+        const raw = log.timestamp ?? await timestamp(log).catch(() => null);
+        if (raw !== null) {
+          const ts = BigInt(raw);
+          if (latestSettled === null || ts > latestSettled) latestSettled = ts;
+        }
+      }
+      if (latestSettled !== null) result.dates.settled = String(latestSettled);
+    }
     const actual = rewards.filter(log => log.args._account.toLowerCase() === account.toLowerCase());
     if (!actual.length) return result;
     const lost = actual.reduce((sum, log) => sum + (log.args._amountPnk < 0n ? -log.args._amountPnk : 0n), 0n);
@@ -271,7 +340,12 @@ export function liveDependencies(p: Profile, options: {
         const module = await client.readContract<Address>({ address: core, abi: coreAbi, functionName: 'sortitionModule', blockNumber: toBlock });
         for (const log of positive) {
           const receipt = await rpc.getTransactionReceipt({ hash: log.transactionHash });
-          if (receipt.blockHash !== log.blockHash || receipt.status !== 'success') throw Error();
+          if (receipt.status !== 'success') throw Error();
+          if (log.blockHash !== null) {
+            if (receipt.blockHash !== log.blockHash) throw Error();
+          } else {
+            if (log.blockNumber === null || receipt.blockNumber !== log.blockNumber || !receipt.blockHash || !await canonical(Number(receipt.blockNumber), receipt.blockHash)) throw Error();
+          }
           const preceding = receipt.logs.find(item => item.logIndex === log.logIndex - 1);
           if (!preceding) throw Error();
           if (preceding.address.toLowerCase() === module.toLowerCase()) {
@@ -294,6 +368,20 @@ export function liveDependencies(p: Profile, options: {
   const jury: JuryDeps = {
     evidence: (address, disputeId, fromBlock, toBlock) =>
       scan({ address, event: evidenceEvent, strict: true, args: { disputeId }, fromBlock, toBlock }),
+    ...(p.subgraph ? {
+      indexedEvidence: (address, disputeId, fromBlock, toBlock) =>
+        indexedRange(fromBlock, toBlock,
+          async request => {
+            const rows = await indexedCourtEvidence(p.subgraph!, disputeId, fromBlock, toBlock, toBlock, indexDeployment, request, 0n, canonical);
+            return rows ? rows.map(row => ({
+              args: { submitter: row.submitter, evidence: row.evidence },
+              transactionHash: row.transactionHash,
+              blockNumber: row.blockNumber,
+            })) : null;
+          },
+          (start, end) => scan({ address, event: evidenceEvent, strict: true, args: { disputeId }, fromBlock: start, toBlock: end }),
+        ),
+    } : {}),
     async simulateBallot(to, account, args, blockNumber) {
       await rpc.call({ to, account, data: encodeFunctionData({ abi: classicAbi, functionName: 'castVote', args }), blockNumber });
     }
