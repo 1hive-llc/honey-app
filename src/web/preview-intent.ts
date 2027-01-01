@@ -53,6 +53,9 @@ export function intentFor(q: Query, data: any): { intent: unknown; fundingIntent
         case 'fund-fee': return { intent: { kind: 'identity.fundFee', amount: input.amount } };
         case 'deposit': return { intent: { kind: 'identity.deposit', amount: input.amount } };
         case 'approve-manager': return { intent: { kind: 'identity.approveManager', amount: input.amount } };
+        case 'approve-and-apply': return { intent: { kind: 'identity.approveAndApply', amount: input.amount, evidenceHash: input.evidenceHash } };
+        case 'deposit-and-apply': return { intent: { kind: 'identity.depositAndApply', evidenceHash: input.evidenceHash } };
+        case 'approve-registry': return { intent: { kind: 'token.approve', funding: 'identity.depositAndApply', amount: input.amount }, fundingIntent: { kind: 'identity.depositAndApply', evidenceHash: input.evidenceHash } };
         case 'apply': return { intent: { kind: 'identity.apply', evidenceHash: input.evidenceHash } };
         case 'challenge-member': return { intent: { kind: 'identity.challengeMember', member: input.member, evidenceHash: input.evidenceHash } };
         case 'challenge-application': return { intent: { kind: 'identity.challengeApplication', id: input.id, evidenceHash: input.evidenceHash } };

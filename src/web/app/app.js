@@ -15,7 +15,7 @@ import { formatGovernanceAmount, neededSupportRaw, supportBuildTime, supportChan
 const formatAmount = (value, token) => formatGovernanceAmount(value, token, formatExactAmount);
 import { renderWiki } from "./wiki.js";
 import { renderSocial } from "./social.js";
-import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityLockAmount, identityLockLabel, identityLockNote, identityPresentation, identityPath, identityStepCopy, identityJourney, identityNext, identityReadOnlyNext, identityMeaning, identityNextFromQuote, identityDefenseRow, identityMoney, identityFollowing } from "./identity.js";
+import { showAuthorIdentities, formatDuration, evidenceDigest, identityActions, identityDate, identityEvidenceRefusal, identityLockAmount, identityLockLabel, identityLockNote, identitySingleTxMode, identityPresentation, identityPath, identityStepCopy, identityJourney, identityNext, identityReadOnlyNext, identityMeaning, identityNextFromQuote, identityDefenseRow, identityMoney, identityFollowing } from "./identity.js";
 import { connect, switchNetwork, signPreview, trackReceipt, walletBatchMode, trackWalletBatch, checkDeployment, validResponseSource, STALE_REFUSAL, HONEY_DEV_ORIGIN, unknownChain } from "./wallet.js";
 import { pairWalletConnect, walletConnectAdapter } from './walletconnect.js';
 const { FORUM_TEXT_LIMIT } = limits;
@@ -910,7 +910,7 @@ async function signStep(owner, target, tx, label, rebuild, next = [], applicatio
     if (!target.isConnected || context.generation !== walletGeneration) return;
     calls = plan.calls;
     const token = context.response.walletBalance?.token ?? context.observation?.value?.token ?? context.response.support?.token ?? context.response.token;
-    const labels = {'token.approve':'Approve','identity.deposit':'Deposit','identity.apply':'Apply for verification','keeper.stake':'Set Keeper stake to','conviction.stake':'Support with','agreement.challenge':'Challenge','agreement.dispute':'Open Dispute'};
+    const labels = {'token.approve':'Approve','identity.deposit':'Deposit','identity.apply':'Apply for verification','identity.approveAndApply':'Apply for verification','identity.depositAndApply':'Apply for verification','keeper.stake':'Set Keeper stake to','conviction.stake':'Support with','agreement.challenge':'Challenge','agreement.dispute':'Open Dispute'};
     steps = calls.map(({intent},i) => {
       const amount = intent.amount ?? intent.target ?? intent.offer;
       const value = amount !== undefined && token ? formatExactAmount(amount,token).text : '';
@@ -1663,7 +1663,12 @@ function attachSigning(target, tx, description, rebuild, revalidate = async () =
         cancel.textContent = "Close";
         cancel.disabled = true;
       } else {
-        progress("Your transaction is complete.");
+        const autoResolve = tx.intent?.kind === 'case.deliverRuling' ? checkedReceipt?.agreementAutoResolve : null;
+        progress(autoResolve?.status === 'resolved'
+          ? 'Ruling delivered and Agreement challenge resolved automatically.'
+          : autoResolve?.status === 'failed'
+            ? 'Ruling delivered. Automatic Agreement resolution did not complete — use Resolve Agreement challenge to finish.'
+            : 'Your transaction is complete.');
         if (currentStep?.querySelector("small")) currentStep.querySelector("small").textContent = "Done";
         linkStep(currentStep);
         cancel.hidden = false;
@@ -4108,12 +4113,19 @@ async function wireIdentityFlow(address, initialStatus) {
           if (chosen.action !== 'apply' || chosen.id !== undefined || !canApplyPrivately(address) || !noApplicationFor(record?.identity, address) || !privateApplyQuote(q, address)) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
         } else if (!fullSigning() && (!canFinalizeIdentity(address) || chosen.action !== 'finalize' || !q.application || String(q.application.id) !== String(chosen.id))) throw Error('Verification finalization is unavailable on this deployment.');
         if (!identityActions(q).some(item => item.action === chosen.action && item.id === chosen.id)) throw Error('The identity state changed. Refresh the profile before preparing this action.');
+        const singleTx = identitySingleTxMode(chosen.action, q);
         const bond = chosen.action === 'apply' ? BigInt(q.applicationBond) : chosen.action.startsWith('challenge-') ? BigInt(q.challengeBond) : chosen.action.startsWith('defend-') ? BigInt(q.responseBond) : 0n;
         const need = bond > BigInt(q.available) ? bond - BigInt(q.available) : 0n;
         const lock = identityLockAmount(chosen.action, q), lockLabel = lock && identityLockLabel(fmt(lock));
         const input = {account:actor, action:chosen.action};
         let label = chosen.label;
-        if (need > 0n) {
+        if (singleTx) {
+          input.evidenceHash = await evidenceDigest(statement, link);
+          if (singleTx.mode === 'approve-and-apply') { input.action = 'approve-and-apply'; input.amount = String(singleTx.bond); }
+          else if (singleTx.mode === 'deposit-and-apply') { input.action = 'deposit-and-apply'; }
+          else if (singleTx.mode === 'clear-then-approve-and-apply' || singleTx.mode === 'clear-then-deposit-and-apply') { input.action = 'approve-registry'; input.amount = '0'; label = 'Clear an earlier token permission for verification'; }
+          else { input.action = 'approve-registry'; input.amount = String(singleTx.bond); label = `Allow Honey verification to take ${fmt(String(singleTx.bond))}`; }
+        } else if (need > 0n) {
           if (BigInt(q.allowance) < need) { input.action = 'approve'; input.amount = BigInt(q.allowance) ? '0' : String(need); input.fundingAmount = String(need); label = input.amount === '0' ? 'Clear an earlier token permission' : `Allow a transfer of ${fmt(String(need))}`; }
           else { input.action = 'deposit'; input.amount = String(need); label = `Deposit ${fmt(String(need))}`; }
         } else if (lock) {
@@ -4126,8 +4138,8 @@ async function wireIdentityFlow(address, initialStatus) {
           if (chosen.action === 'challenge-member') input.member = address;
           if (chosen.evidence) input.evidenceHash = await evidenceDigest(statement, link);
         }
-        // privately, only the four steps of a self-application are ever prepared, each for this account with quote amounts.
-        if (privateApply && !fullSigning() && (input.account !== actor || !['approve','deposit','approve-manager','apply'].includes(input.action) || (input.action === 'approve-manager' && input.amount !== q.applicationBond) || (input.action === 'apply' && !/^0x[0-9a-f]{64}$/.test(input.evidenceHash || '')))) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
+        // privately, only the self-application steps are ever prepared, each for this account with quote amounts.
+        if (privateApply && !fullSigning() && (input.account !== actor || !['approve','deposit','approve-manager','apply','approve-and-apply','deposit-and-apply','approve-registry'].includes(input.action) || ((input.action === 'approve-manager' || input.action === 'approve-and-apply') && input.amount !== q.applicationBond) || (['apply','approve-and-apply','deposit-and-apply','approve-registry'].includes(input.action) && !/^0x[0-9a-f]{64}$/.test(input.evidenceHash || '')))) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
         const result = await api('preview/identity', input);
         if (!mount.isConnected || revision !== version || actor !== account) return;
         if (privateApply && !fullSigning() && (!canApplyPrivately(address) || result.tx?.deployment !== 'test-dao-fork' || result.tx?.chainId !== 31337 || String(result.tx?.from || '').toLowerCase() !== actor.toLowerCase())) throw Error('Applying for verification is unavailable for this account right now. Refresh the profile to check it.');
@@ -4136,7 +4148,7 @@ async function wireIdentityFlow(address, initialStatus) {
         const select = record => ({
           eligible: identityActions(record).some(item => item.action === chosen.action && item.id === chosen.id),
           token:record.token, available:record.available, balance:record.balance, allowance:record.allowance,
-          ...(chosen.action === 'apply' ? {applicationBond:record.applicationBond, lock:identityLockAmount('apply', record)} : {}),
+          ...(chosen.action === 'apply' ? {applicationBond:record.applicationBond, lock:identityLockAmount('apply', record), singleTx:identitySingleTxMode('apply', record)?.mode ?? null, registryAllowance:record.registryAllowance ?? null} : {}),
           ...(chosen.action.startsWith('challenge-') ? {challengeBond:record.challengeBond} : {}),
           ...(chosen.action.startsWith('defend-') ? {responseBond:record.responseBond} : {}),
           ...(feeAction ? {feeCost:record.feeCost,feeBalance:record.feeBalance} : {})
@@ -4156,6 +4168,15 @@ async function wireIdentityFlow(address, initialStatus) {
           if (input.action === 'approve' && intent.kind === 'token.approve' && t.contract === 'Honey' && amount && word(1, ledger, 2) && (input.fundingAmount === undefined ? t.fundingIntent === undefined : intent.funding === 'identity.deposit' && t.fundingIntent?.kind === 'identity.deposit' && String(t.fundingIntent.amount) === input.fundingAmount)) {
             if (input.amount === '0') rows.push(['Permission cleared for', 'Identity stake registry', 'Clears an earlier permission. Grants nothing and moves no tokens.', ['Identity stake registry contract', ledger]]);
             else rows.push(['May transfer', 'Identity stake registry', 'It may move up to this exact amount from your wallet into your deposit. Nothing moves yet. If you stop here, the permission stays in place unused.', ['Identity stake registry contract', ledger]]);
+          } else if (input.action === 'approve-registry' && intent.kind === 'token.approve' && intent.funding === 'identity.depositAndApply' && t.contract === 'Honey' && amount && word(1, registry, 2) && t.fundingIntent?.kind === 'identity.depositAndApply' && typeof t.fundingIntent.evidenceHash === 'string' && t.fundingIntent.evidenceHash === input.evidenceHash) {
+            if (input.amount === '0') rows.push(['Permission cleared for', 'Identity registry', 'Clears an earlier permission. Grants nothing and moves no tokens.', ['Identity registry contract', registry]]);
+            else rows.push(['May transfer', 'Identity registry', 'It may move up to this exact amount from your wallet for verification. Nothing moves yet. If you stop here, the permission stays in place unused.', ['Identity registry contract', registry]]);
+          } else if (input.action === 'approve-and-apply' && intent.kind === 'identity.approveAndApply' && t.contract === 'Honey' && amount && input.amount === q.applicationBond && typeof intent.evidenceHash === 'string' && /^0x[0-9a-f]{64}$/.test(intent.evidenceHash) && intent.evidenceHash === input.evidenceHash && Boolean(registry) && /^0x[0-9a-f]+$/.test(data) && data.length === 10 + 64 * 5 && data.slice(10, 74) === '000000000000000000000000' + registry.slice(2).toLowerCase() && data.slice(10 + 64 * 4) === intent.evidenceHash.slice(2).toLowerCase()) {
+            rows.push(['Locked by', 'Identity registry', 'Moves and locks this amount from your wallet in one transaction while your application is open.', ['Identity registry contract', registry]]);
+            rows.push(['Recorded publicly', 'Statement fingerprint', 'A fingerprint of your statement is recorded with your application. It is public and permanent. Anyone who has or guesses the same statement can match it. Honey sends only the fingerprint.', ['Statement fingerprint (SHA-256)', intent.evidenceHash]]);
+          } else if (input.action === 'deposit-and-apply' && intent.kind === 'identity.depositAndApply' && t.contract === 'IdentityRegistry' && dest(registry) && typeof intent.evidenceHash === 'string' && /^0x[0-9a-f]{64}$/.test(intent.evidenceHash) && intent.evidenceHash === input.evidenceHash) {
+            rows.push(['Locked by', 'Identity registry', 'Moves and locks this amount from your wallet while your application is open.', ['Identity registry contract', registry]]);
+            rows.push(['Recorded publicly', 'Statement fingerprint', 'A fingerprint of your statement is recorded with your application. It is public and permanent. Anyone who has or guesses the same statement can match it. Honey sends only the fingerprint.', ['Statement fingerprint (SHA-256)', intent.evidenceHash]]);
           } else if (input.action === 'deposit' && intent.kind === 'identity.deposit' && t.contract === 'IdentityStakeRegistry' && amount && dest(ledger)) {
             rows.push(['Deposit held by', 'Identity stake registry', 'Moves this amount from your wallet into your deposit. Nothing is locked until you apply.', ['Identity stake registry contract', ledger]]);
           } else if (input.action === 'approve-manager' && intent.kind === 'identity.approveManager' && t.contract === 'IdentityStakeRegistry' && amount && input.amount === q.applicationBond && dest(ledger) && word(2, registry, 3)) {
@@ -4180,7 +4201,7 @@ async function wireIdentityFlow(address, initialStatus) {
           }
           const next = mount.querySelector(`[data-action="${chosen.action}"]`);
           if (next) { next.dataset.expectedId = String(chosen.id ?? ''); next.form.requestSubmit(next); }
-        }, identityFollowing({chosen, input, need, lockLabel, quote:q, fmt, testDao:result.tx.deployment === 'test-dao'}), chosen.action === 'apply' && input.action !== 'apply' ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
+        }, identityFollowing({chosen, input, need, lockLabel, quote:q, fmt, testDao:result.tx.deployment === 'test-dao'}), chosen.action === 'apply' && !['apply','approve-and-apply','deposit-and-apply','approve-registry'].includes(input.action) ? {kind:'identity.apply',evidenceHash:await evidenceDigest(statement,link)} : undefined);
       } catch (err) {
         if (!mount.isConnected || revision !== version) return;
         output.textContent = err instanceof TypeError || err instanceof ReferenceError ? 'Could not prepare this identity action. Try again.' : displayError(err);

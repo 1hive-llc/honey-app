@@ -118,9 +118,21 @@ export function identityActions(quote) {
   return actions;
 }
 
+// v0.3.0 single-transaction verification apply mode when the wallet has no existing deposit.
+// Returns null on v0.2.0 deployments or whenever existing deposit balance is nonzero.
+export function identitySingleTxMode(action, quote) {
+  if (action !== 'apply' || quote?.singleTxApplySupported !== true) return null;
+  const bond = raw(quote.applicationBond), available = raw(quote.available), regAllowance = raw(quote.registryAllowance);
+  if (bond === null || bond <= 0n || available !== 0n || regAllowance === null) return null;
+  if (regAllowance >= bond) return { mode:'deposit-and-apply', bond, regAllowance };
+  if (regAllowance === 0n) return { mode:quote.approveAndCallSupported === true ? 'approve-and-apply' : 'approve-then-deposit-and-apply', bond, regAllowance };
+  return { mode:quote.approveAndCallSupported === true ? 'clear-then-approve-and-apply' : 'clear-then-deposit-and-apply', bond, regAllowance };
+}
+
 // A deposit pays tokens in. Locking it for an application is a separate permission that the
 // account gives the identity registry. It covers exactly the application deposit.
 export function identityLockAmount(action, quote) {
+  if (identitySingleTxMode(action, quote)) return null;
   return action === 'apply' && quote?.managerPermissionNeeded === true && /^\d+$/.test(String(quote.applicationBond ?? '')) ? String(quote.applicationBond) : null;
 }
 export const identityLockLabel = bond => `Allow Honey to lock ${bond} for verification`;
@@ -146,6 +158,18 @@ const raw = value => /^\d+$/.test(String(value ?? '')) ? BigInt(value) : null;
 // The personalised path for one action, from one chain reading. Every amount, skip and
 // step comes from that reading. It mirrors the order in which the steps are prepared.
 export function identityPath(action, quote) {
+  const singleTx = identitySingleTxMode(action, quote);
+  if (singleTx) {
+    const steps = [];
+    if (singleTx.mode === 'clear-then-approve-and-apply' || singleTx.mode === 'clear-then-deposit-and-apply') {
+      steps.push({key:'reset-registry', kind:'permission', state:'needed', amount:'0'});
+      if (singleTx.mode === 'clear-then-deposit-and-apply') steps.push({key:'approve-registry', kind:'permission', state:'needed', amount:String(singleTx.bond)});
+    } else if (singleTx.mode === 'approve-then-deposit-and-apply') {
+      steps.push({key:'approve-registry', kind:'permission', state:'needed', amount:String(singleTx.bond)});
+    }
+    steps.push({key:'submit', kind:'submit', state:'needed', amount:String(singleTx.bond), singleTx:singleTx.mode});
+    return { action, steps, remaining:steps.length, blocked:false, total:String(singleTx.bond), moves:String(singleTx.bond), locks:String(singleTx.bond), fee:null, available:'0' };
+  }
   const bond = raw(action === 'apply' ? quote?.applicationBond : action?.startsWith('challenge-') ? quote?.challengeBond : action?.startsWith('defend-') ? quote?.responseBond : '0');
   const available = raw(quote?.available), allowance = raw(quote?.allowance);
   const steps = [], add = (key, kind, needed, amount, reason) => steps.push({key, kind, state:needed ? 'needed' : 'skipped', amount:amount === null ? null : String(amount), ...(needed ? {} : {reason})});
@@ -191,11 +215,13 @@ export function identityStepCopy(step, path, fmt, label) {
   const skipped = { covered:'Skipped. Your deposit already covers this.', allowed:'Skipped. This permission is already in place.', 'no-allowance':'Skipped. There is no earlier permission to clear.', funded:'Skipped. The shared fee is already funded.', unavailable:'Unavailable. Honey cannot read this permission on this network, so applying is not available here.' }[step.reason];
   const copy = {
     reset: ['Clear an earlier token permission', 'Permission only. No tokens move. The token needs the earlier permission cleared before a new one is set.'],
+    'reset-registry': ['Clear an earlier token permission for verification', 'Permission only. No tokens move. The token needs the earlier permission cleared before applying.'],
     approve: [`Allow a transfer of ${amount}`, 'Permission only. No tokens move yet.'],
+    'approve-registry': [`Allow Honey verification to take ${amount}`, 'Permission only. No tokens move yet.'],
     deposit: [`Deposit ${amount}`, `Moves ${amount} from your wallet into your deposit.`],
     lock: [identityLockLabel(amount), 'Permission only. It covers exactly this deposit.'],
     fee: [`Fund ${amount} for the shared Disputes fee`, 'Sent to the shared Disputes fee pool. Honey shows no way to get it back.'],
-    submit: [label, path.locks !== '0' ? `Uses ${fmt(path.locks)} of your deposit.` : 'No tokens move.'],
+    submit: [label, step.singleTx ? `Moves and locks ${fmt(path.locks)} from your wallet in one transaction.` : path.locks !== '0' ? `Uses ${fmt(path.locks)} of your deposit.` : 'No tokens move.'],
   }[step.key];
   return { title:copy[0], detail:step.state === 'needed' ? copy[1] : skipped, kind:step.state === 'unavailable' ? 'Unavailable' : {permission:'Permission', moves:'Moves tokens', locks:'Permission', fee:'Fee', submit:path.locks !== '0' ? 'Locks deposit' : 'Final step'}[step.kind] };
 }
@@ -357,7 +383,14 @@ export function identityDefenseRow(quote) {
 // The steps still to come after the one being confirmed, in the order they are prepared.
 // The shared fee stays listed through the permission and deposit steps.
 export function identityFollowing({ chosen, input, need, lockLabel, quote, fmt, testDao = false }) {
-  if (input.action === chosen.action) return [];
+  if (input.action === chosen.action || ['approve-and-apply', 'deposit-and-apply'].includes(input.action)) return [];
+  if (input.action === 'approve-registry') {
+    const singleTx = identitySingleTxMode(chosen.action, quote);
+    return [
+      ...(input.amount === '0' && singleTx?.mode === 'clear-then-deposit-and-apply' ? [`Allow Honey verification to take ${fmt(String(singleTx.bond))}`] : []),
+      chosen.label,
+    ];
+  }
   const feeShort = ['challenge-application','defend-member'].includes(chosen.action) && BigInt(quote.feeBalance) < BigInt(quote.feeCost);
   return [
     ...(input.action === 'approve' ? [...(input.amount === '0' ? [`Allow a transfer of ${fmt(String(need))}`] : []), `Deposit ${fmt(String(need))}`] : []),
