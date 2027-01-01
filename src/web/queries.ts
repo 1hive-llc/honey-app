@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { boundedFetch, createLogHistory, maxRequestLogCalls, maxScanCalls, type HistoryScan } from './log-history.js';
 import { countedFetch, type CountRpc } from './rpc-metrics.js';
-import { indexedProposal, indexedProposalPage, indexedDecision, indexedSupportHistory, indexedCaseCandidates, indexedAccountProposals, indexedChallengeEvents } from '@1hive/honey-sdk/web/subgraph';
+import { indexedProposal, indexedProposalPage, indexedDecision, indexedSupport, indexedSupportHistory, indexedCaseCandidates, indexedAccountProposals, indexedChallengeEvents } from '@1hive/honey-sdk/web/subgraph';
 import { buildIntent } from '@1hive/honey-sdk/intents';
 import { agreementAddress, buildSettleActionPreview } from '@1hive/honey-sdk/onehive/tools/celeste';
 import { readIdentityBond, readDecisionAccount, readOwnChallenges, readAgreementDeposits, readActionDeposit, readAccountProposalPage } from '@1hive/honey-sdk/account';
@@ -563,8 +563,8 @@ async function juryInbox(p: Profile, q: Extract<Query, { op: 'jury-inbox' | 'kee
   if (p.source === 'none' && !p.verifiedTestDao) return { ...emptyPage, coverage: 'no-list-source' };
   // shortcut: use the bounded governance page, not a global juror index.
   const pinned = p.verifiedTestDao || p.source === 'chain' ? await snapshot(p, deps.client) : undefined;
-  // The active-case index cannot supply settled assignments for the Keeper roster.
-  const indexedCases=!keeper && p.subgraph && pinned ? await indexedCaseCandidates(p.subgraph,BigInt(pinned.block),{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},q.page,boundedFetch,BigInt(q.indexFloor || 0),deps.canonical) : null;
+  // Pass includeResolved when building the Keeper roster so settled assignments stay indexed too.
+  const indexedCases = p.subgraph && pinned ? await indexedCaseCandidates(p.subgraph, BigInt(pinned.block), indexAddresses(p), q.page, boundedFetch, BigInt(q.indexFloor || 0), deps.canonical, { includeResolved: keeper }) : null;
   const { items, scanned, unknown: malformed, hasNext, indexBlock, indexingErrors } =
     indexedCases ?? await candidates(p, { op: 'list', area: 'cases', page: q.page }, deps, pinned);
   const snap = pinned ?? (items.length ? await snapshot(p, deps.client) : null);
@@ -939,7 +939,10 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
     const token = await tokenMetadata(p, snap.client, 'stakeToken');
     if (!token || token.address.toLowerCase() !== p.honey.toLowerCase()) throw new QueryFailure('unavailable');
     const [support, balance] = await Promise.all([
-      readAccountSupport(snap.client,convictionVotingAddress(p.contracts.conviction),q.account,BigInt(snap.block)),
+      (p.subgraph
+        ? indexedSupport(p.subgraph, q.account, BigInt(snap.block), indexAddresses(p), boundedFetch, BigInt(q.indexFloor || 0), deps.canonical)
+        : Promise.resolve(null)
+      ).then(indexed => indexed ?? readAccountSupport(snap.client, convictionVotingAddress(p.contracts.conviction), q.account, BigInt(snap.block))),
       readTokenBalance(req => snap.client.readContract<bigint>({ ...req, args: [...req.args] }), token.address, q.account, BigInt(snap.block))
     ]);
     const total = BigInt(support.totalStakeRaw);
@@ -1073,7 +1076,7 @@ async function readQuery(p: Profile, q: Query, deps: Deps) {
   if (q.area === 'cases' && !p.adapter) return { ...emptyPage, coverage: 'no-adapter' };
   if (p.source === 'none' && !p.verifiedTestDao) return { ...emptyPage, coverage: 'no-list-source' };
   const pinned = p.verifiedTestDao || p.source === 'chain' ? await snapshot(p, client) : undefined;
-  const indexedCases = q.area==='cases' && !q.includeResolved && p.subgraph && pinned ? await indexedCaseCandidates(p.subgraph,BigInt(pinned.block),{convictionVoting:convictionVotingAddress(p.contracts.conviction),decisionVoting:decisionVotingAddress(p.contracts.decision),agreement:agreementAddress(p.contracts.agreement),honey:p.honey},q.page,boundedFetch,BigInt(q.indexFloor || 0),deps.canonical) : null;
+  const indexedCases = q.area === 'cases' && p.subgraph && pinned ? await indexedCaseCandidates(p.subgraph, BigInt(pinned.block), indexAddresses(p), q.page, boundedFetch, BigInt(q.indexFloor || 0), deps.canonical, { includeResolved: Boolean(q.includeResolved) }) : null;
   const { items, hasNext, scanned, indexBlock, indexingErrors, unknown: malformed } = indexedCases ?? await candidates(p, q, deps, pinned);
   const needsRpc = q.area === 'cases' || p.source === 'known-ids';
   const snap = pinned ?? (needsRpc && items.length ? await snapshot(p, client) : null);
