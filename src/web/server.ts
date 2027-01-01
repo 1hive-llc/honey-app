@@ -364,6 +364,9 @@ const identityHash = z.string().regex(/^0x[a-fA-F0-9]{64}$/).transform(s => s as
 const rawAmount = z.string().regex(/^(0|[1-9]\d{0,77})$/).refine(s => BigInt(s) > 0n && BigInt(s) < 2n ** 256n);
 const identityAction = z.union([
   z.strictObject({...allowanceSnapshot, action:z.literal('apply'), evidenceHash:identityHash}),
+  z.strictObject({...allowanceSnapshot, action:z.literal('approve-and-apply'), amount:rawAmount, evidenceHash:identityHash}),
+  z.strictObject({...allowanceSnapshot, action:z.literal('deposit-and-apply'), evidenceHash:identityHash}),
+  z.strictObject({...allowanceSnapshot, action:z.literal('approve-registry'), amount:z.union([z.literal('0'),rawAmount]), evidenceHash:identityHash}),
   z.strictObject({...allowanceSnapshot, action:z.literal('approve'), amount:z.union([z.literal('0'),rawAmount]), fundingAmount:rawAmount.optional()}),
   ...(['deposit', 'fund-fee', 'approve-manager'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), amount:rawAmount})),
   ...(['finalize', 'resolve-application', 'resolve-member', 'default-application', 'default-member'] as const).map(action => z.strictObject({...allowanceSnapshot, action:z.literal(action), id})),
@@ -428,24 +431,32 @@ async function preview(req: IncomingMessage, path: string): Promise<Query> {
   catch { throw new HttpError('invalid'); }
 }
 
-// enroll: the private fork may sign only the member's own enrollment sequence (approve exact shortfall or clear, deposit exact
-// shortfall, approve the registry for exact bond, apply). Everything else identity-related keeps its existing route and refusals.
-type EnrollStep = { action: 'approve' | 'deposit' | 'approve-manager' | 'apply'; amount?: string; fundingAmount?: string };
+// enroll: the private fork may sign only the member's own enrollment sequence (v0.3.0 single-tx approveAndCall /
+// depositAndApply or legacy approve exact shortfall or clear, deposit exact shortfall, approve the registry for exact bond,
+// apply). Everything else identity-related keeps its existing route and refusals.
+type EnrollStep = { action: 'approve' | 'deposit' | 'approve-manager' | 'apply' | 'approve-and-apply' | 'deposit-and-apply' | 'approve-registry'; amount?: string; fundingAmount?: string };
 function identityEnrollStep(intent: unknown, funding: unknown, batch: boolean): EnrollStep | undefined {
   const i = (intent && typeof intent === 'object' ? intent : {}) as { kind?: unknown; amount?: unknown; funding?: unknown };
-  if (!(i.kind === 'identity.deposit' || i.kind === 'identity.approveManager' || i.kind === 'identity.apply' || (i.kind === 'token.approve' && i.funding === 'identity.deposit'))) return undefined;
+  if (!(i.kind === 'identity.deposit' || i.kind === 'identity.approveManager' || i.kind === 'identity.apply' || i.kind === 'identity.approveAndApply' || i.kind === 'identity.depositAndApply' || (i.kind === 'token.approve' && (i.funding === 'identity.deposit' || i.funding === 'identity.depositAndApply')))) return undefined;
   if (batch) throw new HttpError('wallet-actions-disabled');
   if (i.kind === 'token.approve') {
     const f = (funding && typeof funding === 'object' ? funding : {}) as { kind?: unknown; amount?: unknown };
+    if (i.funding === 'identity.depositAndApply') {
+      if (f.kind !== 'identity.depositAndApply' || Object.keys(f).length !== 2) throw new HttpError('wallet-actions-disabled');
+      return { action: 'approve-registry', amount: String(i.amount) };
+    }
     if (f.kind !== 'identity.deposit' || Object.keys(f).length !== 2) throw new HttpError('wallet-actions-disabled');
     return { action: 'approve', amount: String(i.amount), fundingAmount: String(f.amount) };
   }
   if (funding !== undefined) throw new HttpError('wallet-actions-disabled');
+  if (i.kind === 'identity.approveAndApply') return { action: 'approve-and-apply', amount: String(i.amount) };
+  if (i.kind === 'identity.depositAndApply') return { action: 'deposit-and-apply' };
   return i.kind === 'identity.apply' ? { action: 'apply' } : { action: i.kind === 'identity.deposit' ? 'deposit' : 'approve-manager', amount: String(i.amount) };
 }
 function identityEnrollPreview(input: { action?: unknown; amount?: unknown; fundingAmount?: unknown }): EnrollStep | undefined {
-  if (input.action !== 'approve' && input.action !== 'deposit' && input.action !== 'approve-manager' && input.action !== 'apply') return undefined;
+  if (input.action !== 'approve' && input.action !== 'deposit' && input.action !== 'approve-manager' && input.action !== 'apply' && input.action !== 'approve-and-apply' && input.action !== 'deposit-and-apply' && input.action !== 'approve-registry') return undefined;
   if (input.action === 'approve' && input.fundingAmount === undefined) throw new HttpError('wallet-actions-disabled');
+  if ((input.action === 'approve-and-apply' || input.action === 'approve-registry') && input.amount === undefined) throw new HttpError('wallet-actions-disabled');
   return { action: input.action, ...(input.amount !== undefined && { amount: String(input.amount) }), ...(input.fundingAmount !== undefined && { fundingAmount: String(input.fundingAmount) }) };
 }
 // A fresh SDK identity-flow quote for the session account (never a client value). Fresh members only; a missing or foreign
@@ -458,9 +469,13 @@ async function checkEnrollQuote(run: (q: Query, signal: AbortSignal) => Promise<
     bond === undefined || bond <= 0n || available === undefined || balance === undefined || allowance === undefined || manager === undefined) throw new HttpError('identity-not-ready');
   const shortfall = bond > available ? bond - available : 0n;
   const amount = step.amount === undefined ? undefined : BigInt(step.amount);
+  const singleTx = quote.singleTxApplySupported === true, approveAndCall = quote.approveAndCallSupported === true, regAllowance = n(quote.registryAllowance);
   // A partial nonzero allowance must be cleared to 0 first (no direct partial -> full change; clearing only removes permission).
   // Only a zero allowance may be raised, only to the exact shortfall, and only when the member's balance can fund that deposit now.
-  const ok = step.action === 'approve' ? shortfall > 0n && allowance < shortfall && step.fundingAmount !== undefined && BigInt(step.fundingAmount) === shortfall &&
+  const ok = step.action === 'approve-and-apply' ? singleTx && approveAndCall && available === 0n && regAllowance === 0n && balance >= bond && amount === bond
+    : step.action === 'deposit-and-apply' ? singleTx && available === 0n && regAllowance !== undefined && regAllowance >= bond && balance >= bond && amount === undefined
+    : step.action === 'approve-registry' ? singleTx && available === 0n && regAllowance !== undefined && regAllowance < bond && (regAllowance === 0n ? !approveAndCall && amount === bond && balance >= bond : amount === 0n)
+    : step.action === 'approve' ? shortfall > 0n && allowance < shortfall && step.fundingAmount !== undefined && BigInt(step.fundingAmount) === shortfall &&
       (allowance === 0n ? amount === shortfall && balance >= shortfall : amount === 0n)
     : step.action === 'deposit' ? shortfall > 0n && balance >= shortfall && allowance >= shortfall && amount === shortfall
     : step.action === 'approve-manager' ? shortfall === 0n && manager < bond && amount === bond
