@@ -48,6 +48,7 @@ services:
       postgres_db: graph-node
       ipfs: ipfs:5001
       ethereum: gnosis:${GRAPH_ETHEREUM_RPC:?Set GRAPH_ETHEREUM_RPC}
+      GRAPH_ETHEREUM_CLEANUP_BLOCKS: ${GRAPH_ETHEREUM_CLEANUP_BLOCKS:-true}
       GRAPH_LOG: info
     cpus: 2.0
     mem_limit: 3072m
