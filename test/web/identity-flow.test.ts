@@ -99,3 +99,30 @@ it('does not mark a refusal to rule as resolvable by the registry', async () => 
     disputes:[19n,true,0n,99n], getRuling:[true,0n]});
   expect(await identityFlow(p,{account},rpc)).toMatchObject({memberChallenge:{rulingReady:false}});
 });
+
+it('exposes v0.3.0 single-tx capabilities from honey-sdk v0.6.0 and keeps v0.2.0 fallback', async () => {
+  const v2 = await identityFlow(p, { account }, mock());
+  expect(v2).toMatchObject({ singleTxApplySupported: false, approveAndCallSupported: false, registryAllowance: null });
+
+  const v3Abi = parseAbi([
+    ...abi.map(item => `${item.type} ${item.name}(${(item.inputs || []).map(i => i.type).join(',')})${item.stateMutability === 'view' ? ' view' : ''}${item.outputs?.length ? ` returns (${item.outputs.map(o => o.type).join(',')})` : ''}`),
+    'function receiveApproval(address,uint256,address,bytes)',
+    'function depositAndAllocate(address,bytes32,bytes32,uint256)',
+    'function approveAndCall(address,uint256,bytes) returns (bool)'
+  ]);
+  const call = vi.fn<StakeDeps['call']>(async ({ from, data }) => {
+    const decoded = decodeFunctionData({ abi: v3Abi, data });
+    if (!from && decoded.functionName === 'receiveApproval') throw { data: '0xc1ab6dc1' };
+    if (!from && decoded.functionName === 'depositAndAllocate') throw { data: '0xc0fc8a8a' };
+    if (!from && decoded.functionName === 'approveAndCall') throw { data: '0x2c5211c6' };
+    if (from && decoded.functionName === 'approveAndCall') return encodeFunctionResult({ abi: v3Abi, functionName: 'approveAndCall', result: true } as never);
+    if (decoded.functionName === 'allowance') return encodeFunctionResult({ abi: v3Abi, functionName: 'allowance', result: 0n } as never);
+    const values: Record<string, unknown> = { symbol:'DEMOHNY', decimals:18, stakeRegistry:ledger, contextManager:registry, managerAllowance:0n, arbitrator:registry, activeMemberChallengeOf:0n, latestApplicationOf:0n, isVerified:false, feeToken:p.honey, arbitrationCost:8n, stakeToken:p.honey, applicationBond:10n, challengeBond:20n, responseBond:30n, challengeDuration:40, responseDuration:50, withdrawableBalanceOf:0n, balanceOf:100n };
+    return encodeFunctionResult({ abi: v3Abi, functionName: decoded.functionName, result: values[decoded.functionName] } as never);
+  });
+  const rpc = { chain: async () => 31337, block: async () => ({ hash, number: 1n, timestamp: 100n }), call };
+  const quote = await identityFlow(p, { account }, rpc);
+  expect(quote).toMatchObject({ singleTxApplySupported: true, approveAndCallSupported: true, registryAllowance: '0' });
+  const result = await identityFlow(p, { account, action: 'approve-and-apply', amount: '10', evidenceHash: evidence }, rpc);
+  expect('tx' in result && result.tx).toMatchObject({ to: p.honey, from: account, value: '0' });
+});
